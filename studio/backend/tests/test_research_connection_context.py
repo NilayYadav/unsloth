@@ -24,9 +24,8 @@ WINDOW = 4_096
 MODEL = "qwen3:1.7b"
 
 
-@pytest.fixture
-def research_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path))
+def _studio_home(path, monkeypatch) -> None:
+    monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(path))
     monkeypatch.setattr(studio_db, "_schema_ready", set())
     # Other test modules leave a mock transport on the shared client.
     monkeypatch.setattr(external_provider, "_http_client", httpx.AsyncClient(trust_env = False))
@@ -50,6 +49,11 @@ def research_home(tmp_path, monkeypatch):
             "createdAt": 2,
         }
     )
+
+
+@pytest.fixture
+def research_home(tmp_path, monkeypatch):
+    _studio_home(tmp_path, monkeypatch)
     return tmp_path
 
 
@@ -166,7 +170,7 @@ def _prompt_chars(
     async def fake_stream_completion(run, messages, **kwargs):
         phase = kwargs.get("phase")
         if contexts is not None:
-            contexts.setdefault(phase, []).append(_conversation_context(messages[-1]["content"]))
+            contexts.setdefault(phase, []).append(messages[-1]["content"])
         chars = sum(len(message["content"]) for message in messages)
         longest[phase] = max(longest.get(phase, 0), chars)
         if phase == "planning":
@@ -275,9 +279,9 @@ _HISTORY = [
 ]
 
 
-def _add_follow_up_history() -> None:
+def _add_follow_up_history(history: list[dict[str, str]] = _HISTORY) -> None:
     previous = None
-    for number, turn in enumerate(_HISTORY):
+    for number, turn in enumerate(history):
         studio_db.upsert_chat_message(
             {
                 "id": f"history-{number}",
@@ -316,7 +320,7 @@ def test_research_decisions_keep_recent_complete_turns_within_the_served_window(
     with _server(_llama_server(8_192)) as url:
         _prompt_chars(monkeypatch, "llama_cpp", url + "/v1", contexts = phases)
 
-    first, *later = map(_recent_turns, phases["decision"])
+    first, *later = (_recent_turns(_conversation_context(p)) for p in phases["decision"])
     assert len(first) >= 2
     assert all(turns for turns in later)
     assert any(len(turns) < len(first) for turns in later)
@@ -328,10 +332,10 @@ def test_research_report_prompts_keep_the_latest_complete_turns(research_home, m
     with _server(_llama_server(16_384)) as url:
         _prompt_chars(monkeypatch, "llama_cpp", url + "/v1", contexts = phases)
 
-    [audit] = map(_recent_turns, phases["synthesis_audit"])
+    [audit] = (_recent_turns(_conversation_context(p)) for p in phases["synthesis_audit"])
     assert audit
-    for context in phases["synthesis"]:
-        _recent_turns(context)
+    for prompt in phases["synthesis"]:
+        _recent_turns(_conversation_context(prompt))
 
 
 def test_research_planning_keeps_the_latest_complete_turns(research_home, monkeypatch):
@@ -340,5 +344,25 @@ def test_research_planning_keeps_the_latest_complete_turns(research_home, monkey
     with _server(_llama_server(WINDOW)) as url:
         _prompt_chars(monkeypatch, "llama_cpp", url + "/v1", contexts = phases, planned = False)
 
-    [planning] = map(_recent_turns, phases["planning"])
+    [planning] = (_recent_turns(_conversation_context(p)) for p in phases["planning"])
     assert 0 < len(planning) < len(_HISTORY)
+
+
+def test_research_decisions_give_history_they_cannot_fit_to_evidence(research_home, monkeypatch):
+    _add_follow_up_history([{"role": "assistant", "content": "pump " * 800}])
+    with_history = {}
+    with _server(_llama_server(8_192)) as url:
+        _prompt_chars(monkeypatch, "llama_cpp", url + "/v1", contexts = with_history)
+    _studio_home(research_home / "without-history", monkeypatch)
+    without_history = {}
+    with _server(_llama_server(8_192)) as url:
+        _prompt_chars(monkeypatch, "llama_cpp", url + "/v1", contexts = without_history)
+
+    dropped = [
+        position
+        for position, prompt in enumerate(with_history["decision"])
+        if _conversation_context(prompt) == "[]"
+    ]
+    assert dropped
+    for position in dropped:
+        assert with_history["decision"][position] == without_history["decision"][position]

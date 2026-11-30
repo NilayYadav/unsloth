@@ -2656,12 +2656,14 @@ class ResearchSupervisor:
                     min(len(conversation_context), _MAX_CONTEXT_CHARS),
                     min(len(evidence), _MAX_SYNTHESIS_EVIDENCE_CHARS),
                 ]
-                context_chars, evidence_chars = _water_fill(
-                    section_lengths,
-                    _trimmable_budget(decision_total, decision_scaffold, sum(section_lengths)),
+                decision_room = _trimmable_budget(
+                    decision_total, decision_scaffold, sum(section_lengths)
                 )
                 decision_context = _fit_recent_conversation_context(
-                    conversation_context, context_chars
+                    conversation_context, _water_fill(section_lengths, decision_room)[0]
+                )
+                evidence_chars = min(
+                    section_lengths[1], max(0, decision_room - len(decision_context))
                 )
                 (
                     decision,
