@@ -99,12 +99,23 @@ def _web_results(step: int) -> str:
     )
 
 
+def _conversation_context(prompt: str) -> str:
+    if prompt.startswith("Conversation context JSON:\n"):
+        return prompt.split("Conversation context JSON:\n", 1)[1].split("\n\nQuestion:", 1)[0]
+    if prompt.startswith("Prior conversation context as JSON"):
+        return prompt.split(":\n", 1)[1].split("\n\nLatest research request:", 1)[0]
+    return prompt.split("<conversation_context_json>\n", 1)[1].split(
+        "\n</conversation_context_json>", 1
+    )[0]
+
+
 def _prompt_chars(
     monkeypatch,
     provider_type: str,
     base_url: str,
     extra_headers: dict[str, str] | None = None,
-    decision_contexts: list[str] | None = None,
+    contexts: dict[str, list[str]] | None = None,
+    planned: bool = True,
 ) -> dict[str, int]:
     from core import research_runs as worker
 
@@ -142,27 +153,24 @@ def _prompt_chars(
             },
         },
     )
-    planned = research_db.set_plan(
-        "run-1",
-        {
-            "title": "Pump",
-            "steps": [{"title": f"pump {step}", "query": f"pump {step}"} for step in range(STEPS)],
-        },
-    )
-    research_db.approve("run-1", planned["planRevision"], planned["planHash"])
+    plan = {
+        "title": "Pump",
+        "steps": [{"title": f"pump {step}", "query": f"pump {step}"} for step in range(STEPS)],
+    }
+    if planned:
+        result = research_db.set_plan("run-1", plan)
+        research_db.approve("run-1", result["planRevision"], result["planHash"])
     searches = iter(range(STEPS))
     longest: dict[str, int] = {}
 
     async def fake_stream_completion(run, messages, **kwargs):
         phase = kwargs.get("phase")
-        if phase == "decision" and decision_contexts is not None:
-            prompt = messages[-1]["content"]
-            context = prompt.split("Conversation context JSON:\n", 1)[1].split("\n\nQuestion:", 1)[
-                0
-            ]
-            decision_contexts.append(context)
+        if contexts is not None:
+            contexts.setdefault(phase, []).append(_conversation_context(messages[-1]["content"]))
         chars = sum(len(message["content"]) for message in messages)
         longest[phase] = max(longest.get(phase, 0), chars)
+        if phase == "planning":
+            return json.dumps(plan), "", "stop", None
         if phase == "synthesis":
             return "## Findings\n\nThe pump moves water.", "", "stop", None
         return "not json", "", "stop", None
@@ -172,7 +180,9 @@ def _prompt_chars(
     )
     monkeypatch.setattr(supervisor, "_stream_completion", fake_stream_completion)
     asyncio.run(supervisor._process(research_db.claim_next(supervisor.worker_id)))
-    assert research_db.get_run("run-1")["status"] == "completed"
+    assert research_db.get_run("run-1")["status"] == (
+        "completed" if planned else "awaiting_approval"
+    )
     return longest
 
 
@@ -258,25 +268,27 @@ def test_hosted_connection_keeps_the_full_budget(research_home, monkeypatch):
     assert longest["synthesis"] > 20_000
 
 
-def test_research_decisions_keep_recent_complete_turns_within_the_served_window(
-    research_home, monkeypatch
-):
+_HISTORY = [
+    {"role": "user", "content": "old " * 1_000},
+    {"role": "assistant", "content": "earlier " * 500},
+    {"role": "user", "content": "Use the test date August 12."},
+]
+
+
+def _add_follow_up_history() -> None:
     previous = None
-    for number, text in enumerate(
-        ["old " * 1_000, "earlier " * 500, "Use the test date August 12."]
-    ):
-        message_id = f"history-{number}"
+    for number, turn in enumerate(_HISTORY):
         studio_db.upsert_chat_message(
             {
-                "id": message_id,
+                "id": f"history-{number}",
                 "threadId": "thread-1",
-                "role": "user" if number != 1 else "assistant",
-                "content": [{"type": "text", "text": text}],
+                "role": turn["role"],
+                "content": [{"type": "text", "text": turn["content"].strip()}],
                 "createdAt": number + 2,
                 "parentId": previous,
             }
         )
-        previous = message_id
+        previous = f"history-{number}"
     studio_db.upsert_chat_message(
         {
             "id": "user-1",
@@ -287,12 +299,46 @@ def test_research_decisions_keep_recent_complete_turns_within_the_served_window(
             "parentId": previous,
         }
     )
-    contexts = []
-    with _server(_llama_server(8_192)) as url:
-        _prompt_chars(monkeypatch, "llama_cpp", url + "/v1", decision_contexts = contexts)
 
-    first, *later = map(json.loads, contexts)
-    assert first[-1] == {"role": "user", "content": "Use the test date August 12."}
+
+def _recent_turns(context: str) -> list[dict[str, str]]:
+    turns = json.loads(context)
+    history = [{**turn, "content": turn["content"].strip()} for turn in _HISTORY]
+    assert turns == history[len(history) - len(turns) :]
+    return turns
+
+
+def test_research_decisions_keep_recent_complete_turns_within_the_served_window(
+    research_home, monkeypatch
+):
+    _add_follow_up_history()
+    phases = {}
+    with _server(_llama_server(8_192)) as url:
+        _prompt_chars(monkeypatch, "llama_cpp", url + "/v1", contexts = phases)
+
+    first, *later = map(_recent_turns, phases["decision"])
     assert len(first) >= 2
-    assert all(turns and turns == first[-len(turns) :] for turns in later)
+    assert all(turns for turns in later)
     assert any(len(turns) < len(first) for turns in later)
+
+
+def test_research_report_prompts_keep_the_latest_complete_turns(research_home, monkeypatch):
+    _add_follow_up_history()
+    phases = {}
+    with _server(_llama_server(16_384)) as url:
+        _prompt_chars(monkeypatch, "llama_cpp", url + "/v1", contexts = phases)
+
+    [audit] = map(_recent_turns, phases["synthesis_audit"])
+    assert audit
+    for context in phases["synthesis"]:
+        _recent_turns(context)
+
+
+def test_research_planning_keeps_the_latest_complete_turns(research_home, monkeypatch):
+    _add_follow_up_history()
+    phases = {}
+    with _server(_llama_server(WINDOW)) as url:
+        _prompt_chars(monkeypatch, "llama_cpp", url + "/v1", contexts = phases, planned = False)
+
+    [planning] = map(_recent_turns, phases["planning"])
+    assert 0 < len(planning) < len(_HISTORY)
