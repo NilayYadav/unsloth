@@ -4783,6 +4783,7 @@ export function ChatPage({
       exportType: lora.exportType,
       sizeBytes: lora.sizeBytes,
       audioType: lora.audioType,
+      ggufBase: lora.ggufBase,
     }));
     return [...fromLoras, ...localModels];
   }, [lorasFromStore, localModels]);

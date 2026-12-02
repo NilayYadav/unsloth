@@ -29,6 +29,8 @@ export interface LoraModelOption extends ModelOption {
   exportType?: "lora" | "merged" | "gguf";
   sizeBytes?: number | null;
   audioType?: string | null;
+  /** Set when a LoRA adapter GGUF's base is found: loads directly, no variant list. */
+  ggufBase?: string | null;
 }
 
 export interface ExternalModelOption extends ModelOption {
