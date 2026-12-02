@@ -959,19 +959,24 @@ def test_write_codex_config_profile(tmp_path, monkeypatch):
     assert config["model_providers"]["unsloth_api"]["env_key"] == "UNSLOTH_STUDIO_AUTH_TOKEN"
 
 
+@pytest.mark.parametrize(
+    "window, limit", [(8_192, 512), (16_384, 1024), (131_072, 4096), (None, 1024)]
+)
 @pytest.mark.parametrize("modern_codex", [False, True])
 def test_codex_lean_profile_and_stock_profile_use_separate_catalogs(
-    tmp_path, monkeypatch, modern_codex
+    tmp_path, monkeypatch, window, limit, modern_codex
 ):
     monkeypatch.setattr(start, "_codex_supports_model_catalog", lambda: True)
     monkeypatch.setattr(start, "_codex_supports_patch_line_endings", lambda: True)
     monkeypatch.setattr(start, "_agent_version_at_least", lambda *_: modern_codex)
-    lean_profile = start.write_codex_config(BASE, MODEL, tmp_path, lean = True)
-    stock_profile = start.write_codex_config(BASE, MODEL, tmp_path)
+    model = {**MODEL, "context_length": window}
+    lean_profile = start.write_codex_config(BASE, model, tmp_path, lean = True)
+    stock_profile = start.write_codex_config(BASE, model, tmp_path)
     assert lean_profile == "unsloth_api_lean"
     assert stock_profile == "unsloth_api"
     settings = _parse_toml((tmp_path / f"{lean_profile}.config.toml").read_text())
     stock = _parse_toml((tmp_path / f"{stock_profile}.config.toml").read_text())
+    assert settings["tool_output_token_limit"] == limit
     assert settings["web_search"] == "disabled"
     assert settings["model_provider"] == stock["model_provider"] == "unsloth_api"
     assert settings["features"]["apply_patch_preserve_line_endings"] is True
@@ -989,6 +994,7 @@ def test_codex_lean_profile_and_stock_profile_use_separate_catalogs(
         start._CODEX_LEAN_PROMPT.read_text(encoding = "utf-8")
     )
 
+    assert "tool_output_token_limit" not in stock
     assert "web_search" not in stock
     assert stock["features"] == {"apply_patch_preserve_line_endings": True}
     assert json.loads(stock_catalog.read_text())["models"][0]["base_instructions"] == (
@@ -8846,12 +8852,12 @@ def test_codex_lean_script_uses_native_profile(fake_studio, monkeypatch):
         return 0
 
     monkeypatch.setattr(start, "_launch", launch)
-    args = ["exec", "--skip-git-repo-check", "hi"]
+    args = ["exec", "-c", "tool_output_token_limit=2048", "hi"]
     result = CliRunner().invoke(start.start_app, ["codex", "--lean", *args])
     assert result.exit_code == 0, result.output
     assert recorded["command"][:4] == ["codex", "--oss", "--profile", "unsloth_api_lean"]
     assert recorded["command"][-len(args) :] == args
-    assert recorded["profile"]["web_search"] == "disabled"
+    assert recorded["profile"]["tool_output_token_limit"] == 1024
 
 
 def test_opencode_v2_prompt_fits_where_v1_does_not(fake_studio, launched, monkeypatch):
