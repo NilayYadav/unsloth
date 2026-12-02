@@ -501,7 +501,8 @@ _LEAN_OPTION = typer.Option(
     rich_help_panel = _PANEL_SESSION,
     help = (
         "Use a smaller prompt for local coding. Claude Code exposes Bash, Read, Edit and Write. "
-        "Codex uses shorter instructions and fewer optional tools."
+        "Codex uses shorter instructions, fewer optional tools and a tool output limit scaled "
+        "to the served context."
     ),
 )
 _AS_SUBAGENT_OPTION = typer.Option(
@@ -3946,7 +3947,13 @@ def write_codex_config(
     if window:
         profile_text += f"model_context_window = {int(window)}\n"
     if lean:
-        profile_text += 'web_search = "disabled"\nfeatures.view_image = false\n'
+        # Set a native Codex history budget. Explicit Codex config overrides still win.
+        output_limit = max(512, min(4096, int(window) // 16)) if window else 1024
+        profile_text += (
+            f"tool_output_token_limit = {output_limit}\n"
+            'web_search = "disabled"\n'
+            "features.view_image = false\n"
+        )
         if _agent_version_at_least("codex", _CODEX_AGENTS_ENABLED_MIN_VERSION):
             profile_text += "agents.enabled = false\nfeatures.multi_agent_v2.enabled = false\n"
         else:
