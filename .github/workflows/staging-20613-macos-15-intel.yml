@@ -1,0 +1,73 @@
+name: "staging-20613 macos-15-intel"
+on:
+  push:
+    branches: ["pr-20613-intel-install-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest packaging uv
+      - run: python -m pytest --noconftest -q tests/studio/install/test_sentencepiece_intel_mac_wheel.py
+      - name: Reproduce and fix the Intel Mac dependency installation without CMake
+        run: |
+          python - <<'PY'
+          import os
+          import platform
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          assert (platform.system(), platform.machine()) == ("Darwin", "x86_64")
+          uv = shutil.which("uv")
+          assert uv
+          manifest = Path('studio/backend/requirements/no-torch-runtime.txt')
+          head_requirements = [line for line in manifest.read_text().splitlines() if line.startswith("sentencepiece")]
+          assert len(head_requirements) == 2
+          with tempfile.TemporaryDirectory() as scratch:
+              work = Path(scratch)
+              tools = work / "bin"
+              tools.mkdir()
+              for name in ("bash", "sh", "uname", "mkdir", "dirname", "basename", "sed", "grep", "cat", "head", "tail", "xcrun", "sysctl"):
+                  if executable := shutil.which(name):
+                      (tools / name).symlink_to(executable)
+              env = dict(os.environ, PATH=str(tools), UV_NO_CACHE="1")
+              assert shutil.which("cmake", path=env["PATH"]) is None
+              for arm, inputs in (("base", ['sentencepiece>=0.2.0']), ("head", head_requirements)):
+                  target = work / arm
+                  requirements = work / "requirements.txt"
+                  requirements.write_text("\n".join(inputs) + "\n")
+                  result = subprocess.run(
+                      [uv, "pip", "install", "--python", sys.executable, "--target", str(target), "--no-deps", "-r", str(requirements)],
+                      env=env, capture_output=True, text=True,
+                  )
+                  print(arm, result.stderr, flush=True)
+                  if arm == "base":
+                      assert result.returncode and "Failed to build" in result.stderr and "cmake" in result.stderr
+                  else:
+                      assert result.returncode == 0 and (target / "sentencepiece-0.2.2.dist-info").is_dir()
+                      subprocess.run([sys.executable, "-c", "import sentencepiece; assert sentencepiece.__version__ == '0.2.2'"], env=dict(os.environ, PYTHONPATH=str(target)), check=True)
+          print("PASS native Intel macOS installation with CMake absent")
+          PY
