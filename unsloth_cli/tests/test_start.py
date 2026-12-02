@@ -963,19 +963,22 @@ def test_write_codex_config_profile(tmp_path, monkeypatch):
     "window, limit", [(8_192, 512), (16_384, 1024), (131_072, 4096), (None, 1024)]
 )
 @pytest.mark.parametrize("modern_codex", [False, True])
-def test_codex_lean_profile_bounds_output_and_stock_launch_restores_config(
+def test_codex_lean_profile_and_stock_profile_use_separate_catalogs(
     tmp_path, monkeypatch, window, limit, modern_codex
 ):
     monkeypatch.setattr(start, "_codex_supports_model_catalog", lambda: True)
     monkeypatch.setattr(start, "_codex_supports_patch_line_endings", lambda: True)
     monkeypatch.setattr(start, "_agent_version_at_least", lambda *_: modern_codex)
-    profile = tmp_path / "unsloth_api.config.toml"
-    catalog = tmp_path / "model-catalog.json"
     model = {**MODEL, "context_length": window}
-    start.write_codex_config(BASE, model, tmp_path, lean = True)
-    settings = _parse_toml(profile.read_text())
+    lean_profile = start.write_codex_config(BASE, model, tmp_path, lean = True)
+    stock_profile = start.write_codex_config(BASE, model, tmp_path)
+    assert lean_profile == "unsloth_api_lean"
+    assert stock_profile == "unsloth_api"
+    settings = _parse_toml((tmp_path / f"{lean_profile}.config.toml").read_text())
+    stock = _parse_toml((tmp_path / f"{stock_profile}.config.toml").read_text())
     assert settings["tool_output_token_limit"] == limit
     assert settings["web_search"] == "disabled"
+    assert settings["model_provider"] == stock["model_provider"] == "unsloth_api"
     assert settings["features"]["apply_patch_preserve_line_endings"] is True
     assert settings["features"]["view_image"] is False
     if modern_codex:
@@ -984,16 +987,17 @@ def test_codex_lean_profile_bounds_output_and_stock_launch_restores_config(
         assert "multi_agent" not in settings["features"]
     else:
         assert settings["features"]["multi_agent"] is False
-    assert json.loads(catalog.read_text())["models"][0]["base_instructions"] == (
+    lean_catalog = tmp_path / settings["model_catalog_json"]
+    stock_catalog = tmp_path / stock["model_catalog_json"]
+    assert lean_catalog != stock_catalog
+    assert json.loads(lean_catalog.read_text())["models"][0]["base_instructions"] == (
         start._CODEX_LEAN_PROMPT.read_text(encoding = "utf-8")
     )
 
-    start.write_codex_config(BASE, model, tmp_path)
-    settings = _parse_toml(profile.read_text())
-    assert "tool_output_token_limit" not in settings
-    assert "web_search" not in settings
-    assert settings["features"] == {"apply_patch_preserve_line_endings": True}
-    assert json.loads(catalog.read_text())["models"][0]["base_instructions"] == (
+    assert "tool_output_token_limit" not in stock
+    assert "web_search" not in stock
+    assert stock["features"] == {"apply_patch_preserve_line_endings": True}
+    assert json.loads(stock_catalog.read_text())["models"][0]["base_instructions"] == (
         start._CODEX_FALLBACK_PROMPT.read_text(encoding = "utf-8")
     )
 
@@ -2855,6 +2859,25 @@ def test_connect_codex_no_launch(fake_studio, tmp_path):
     assert (home / "unsloth_api.config.toml").exists()
 
 
+def test_codex_no_launch_recipes_keep_their_mode(fake_studio, tmp_path):
+    runner = CliRunner()
+    stock = runner.invoke(start.start_app, ["codex", "--no-launch"])
+    lean = runner.invoke(start.start_app, ["codex", "--lean", "--no-launch"])
+    assert stock.exit_code == lean.exit_code == 0, stock.output + lean.output
+    assert "codex --oss --profile unsloth_api" in stock.output
+    assert "codex --oss --profile unsloth_api_lean" in lean.output
+
+    home = tmp_path / "agents" / "codex"
+    lean_profile = home / "unsloth_api_lean.config.toml"
+    stock_profile = home / "unsloth_api.config.toml"
+    lean_settings = _parse_toml(lean_profile.read_text())
+    assert lean_settings["web_search"] == "disabled"
+    assert "web_search" not in _parse_toml(stock_profile.read_text())
+    stock_again = runner.invoke(start.start_app, ["codex", "--no-launch"])
+    assert stock_again.exit_code == 0, stock_again.output
+    assert _parse_toml(lean_profile.read_text()) == lean_settings
+
+
 def test_codex_keeps_the_users_mcp_servers(fake_studio, tmp_path, monkeypatch):
     tomllib = pytest.importorskip("tomllib")
     source_home = tmp_path / "user-codex"
@@ -4514,6 +4537,21 @@ def test_codex_too_old_for_profile_files_stops_before_launch(
         assert "Codex 0.134.0 or newer is needed, but /bin/codex is 0.133.0" in result.output
         assert "Update it the way it was installed, or remove it" in result.output
         assert not any(call[1].endswith("/api/inference/load") for call in fake_studio)
+
+
+@pytest.mark.parametrize("flags", [[], ["--no-launch"]])
+def test_codex_lean_requires_image_tool_feature_before_connecting(
+    flags, fake_studio, launched, monkeypatch
+):
+    monkeypatch.setattr(start, "_which_with_install_dirs", lambda name: "/bin/codex")
+    monkeypatch.setattr(start, "_require_agent_for_launch", lambda *args: "/bin/codex")
+    monkeypatch.setattr(start, "_codex_executable_version", lambda _: (0, 146, 0))
+    monkeypatch.setattr(start, "_codex_update_hint", lambda _: None)
+    result = CliRunner().invoke(start.start_app, ["codex", "--lean", *flags])
+    assert result.exit_code == 1, result.output
+    assert "Codex 0.147.0 or newer is needed for --lean" in result.output
+    assert not fake_studio
+    assert not launched
 
 
 @pytest.mark.parametrize("after, launches", [((0, 134, 0), True), ((0, 133, 0), False)])
@@ -8788,7 +8826,7 @@ def test_codex_lean_script_uses_native_profile(fake_studio, monkeypatch):
 
     def launch(command, env, **kwargs):
         recorded["command"] = command
-        profile = Path(env["CODEX_HOME"]) / "unsloth_api.config.toml"
+        profile = Path(env["CODEX_HOME"]) / "unsloth_api_lean.config.toml"
         recorded["profile"] = _parse_toml(profile.read_text())
         return 0
 
@@ -8796,6 +8834,7 @@ def test_codex_lean_script_uses_native_profile(fake_studio, monkeypatch):
     args = ["exec", "-c", "tool_output_token_limit=2048", "hi"]
     result = CliRunner().invoke(start.start_app, ["codex", "--lean", *args])
     assert result.exit_code == 0, result.output
+    assert recorded["command"][:4] == ["codex", "--oss", "--profile", "unsloth_api_lean"]
     assert recorded["command"][-len(args) :] == args
     assert recorded["profile"]["tool_output_token_limit"] == 1024
 
