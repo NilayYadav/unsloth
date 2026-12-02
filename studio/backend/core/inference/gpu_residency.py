@@ -553,6 +553,68 @@ def _metal_pool() -> tuple[Optional[dict[int, dict]], Optional[str]]:
     return {0: {"free_mib": min(wired, available) // (1024 * 1024), "metal": True}}, None
 
 
+_SYSFS_ROOT = "/sys"
+
+
+def _linux_rocm_apu_ids() -> set[int]:
+    """Physical ids of the visible ROCm APUs on Linux, by the classifier llama.cpp's loader uses. Empty elsewhere."""
+    if not sys.platform.startswith("linux"):
+        return set()
+    try:
+        from core.inference.llama_cpp import LlamaCppBackend
+        return set(LlamaCppBackend._rocm_unified_memory_gpu_ids())
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _amd_apu_pool(gpu: int) -> Optional[dict]:
+    """A Linux AMD APU priced as one pool: free carve-out VRAM plus free GTT capped at available RAM.
+
+    All three readings are system wide, so they already exclude what loaded models hold, llama-server's Vulkan
+    buffers included. GTT is host memory, so RAM other processes take shrinks it as well; the carve-out is not.
+    None (still default-deny) unless every reading is known."""
+    from pathlib import Path
+
+    try:
+        from core.inference.llama_cpp import LlamaCppBackend
+        from core.inference.video_minimax_h3 import (
+            _sysfs_int,
+            _sysfs_pci_slot,
+            amdgpu_gtt_reading,
+            amdgpu_vram_reading,
+        )
+        from utils.hardware.hardware import _rocm_kfd_gpu_pci_ids
+
+        pci_ids = _rocm_kfd_gpu_pci_ids()
+        if not 0 <= gpu < len(pci_ids):
+            return None
+        slot = pci_ids[gpu].lower()
+        gtt_free, gtt_known = amdgpu_gtt_reading(slot, _SYSFS_ROOT)
+        vram_free, vram_total = amdgpu_vram_reading(slot, _SYSFS_ROOT)
+        gtt_total = next(
+            (
+                _sysfs_int(path)
+                for path in Path(_SYSFS_ROOT, "class", "drm").glob(
+                    "card*/device/mem_info_gtt_total"
+                )
+                if _sysfs_pci_slot(path.parent) == slot
+            ),
+            None,
+        )
+        available = LlamaCppBackend._available_system_memory_mib()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("gpu_residency: AMD APU memory probe failed: %s", exc)
+        return None
+    if gtt_free is None or not gtt_known or vram_free is None or not gtt_total or available is None:
+        return None
+    mib = 1024 * 1024
+    return {
+        "free_mib": vram_free // mib + min(gtt_free // mib, max(int(available), 0)),
+        "total_mib": (vram_total + gtt_total) // mib,
+        "apu_pool": True,
+    }
+
+
 def _free_mib_by_gpu() -> tuple[Optional[dict[int, dict]], Optional[str]]:
     """{physical id: {free_mib, total_mib}} or (None, reason) when the host can't be priced."""
     try:
@@ -569,8 +631,13 @@ def _free_mib_by_gpu() -> tuple[Optional[dict[int, dict]], Optional[str]]:
     if util.get("index_kind") != "physical":
         return None, "unmapped_gpus"
     rows: dict[int, dict] = {}
+    apus = _linux_rocm_apu_ids()
     for device in util.get("devices") or ():
         total_gb, used_gb = device.get("vram_total_gb"), device.get("vram_used_gb")
+        if device["index"] in apus:
+            # Whatever the telemetry row says, an APU's figures are not a VRAM ceiling: price the shared pool instead.
+            rows[device["index"]] = _amd_apu_pool(device["index"]) or {"unified": True}
+            continue
         if device.get("unified_memory") or device.get("shared_memory") or not total_gb:
             rows[device["index"]] = {"unified": True}
             continue
@@ -584,7 +651,13 @@ def _free_mib_by_gpu() -> tuple[Optional[dict[int, dict]], Optional[str]]:
     return rows, None
 
 
-def _keeps_transformer_resident(need: MediaNeed, gpu: int, free_mib: int, total_mib: int) -> bool:
+def _keeps_transformer_resident(
+    need: MediaNeed,
+    gpu: int,
+    free_mib: int,
+    total_mib: int,
+    memory_kind: str = "discrete_vram",
+) -> bool:
     """The diffusion planner's verdict for this load at the free memory left: "fits" never means streaming weights."""
     from core.inference.diffusion_memory import (
         DeviceMemory,
@@ -595,7 +668,7 @@ def _keeps_transformer_resident(need: MediaNeed, gpu: int, free_mib: int, total_
     ordinal = _ordinal_for_physical(gpu)
     plan = plan_diffusion_memory(
         target = SimpleNamespace(supports_model_cpu_offload = True),
-        device_memory = DeviceMemory("cuda", f"cuda:{ordinal}", "discrete_vram", free_mib, total_mib),
+        device_memory = DeviceMemory("cuda", f"cuda:{ordinal}", memory_kind, free_mib, total_mib),
         model_dense_mib = need.weights_mib,
         runtime_headroom_mib = need.headroom_mib,
         # Planned as auto whatever the load asks: Balanced and Low VRAM hold less than an auto plan that stays resident.
@@ -654,7 +727,11 @@ def can_load_alongside(owner: str, need_mib: Optional[dict]) -> tuple[bool, dict
     if getattr(need_mib, "kind", None) == "image":
         for gpu in [g for g in need_mib if not rows[g].get("metal")]:
             if not _keeps_transformer_resident(
-                need_mib, gpu, info["free_mib"][gpu], rows[gpu]["total_mib"]
+                need_mib,
+                gpu,
+                info["free_mib"][gpu],
+                rows[gpu]["total_mib"],
+                "unified_memory" if rows[gpu].get("apu_pool") else "discrete_vram",
             ):
                 info["reason"] = "would_stream"
                 return False, info
