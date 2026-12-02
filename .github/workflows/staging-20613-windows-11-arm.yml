@@ -1,0 +1,47 @@
+name: "staging-20613 windows-11-arm"
+on:
+  push:
+    branches: ["pr-20613-sentencepiece-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest packaging
+      - run: python -m pytest --noconftest -q tests/studio/install/test_sentencepiece_intel_mac_wheel.py
+      - name: Install the resolved SentencePiece requirement on Windows ARM64
+        run: |
+          python - <<'PY'
+          import pathlib, platform, subprocess, sys
+          from packaging.requirements import Requirement
+          assert platform.machine().lower() in {'arm64', 'aarch64'}, platform.machine()
+          source = pathlib.Path('studio/backend/requirements/no-torch-runtime.txt')
+          candidates = [Requirement(line) for line in source.read_text().splitlines() if line.startswith('sentencepiece')]
+          active = [str(req) for req in candidates if req.marker is None or req.marker.evaluate()]
+          assert len(active) == 1, active
+          subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', '--only-binary=:all:', active[0]], check=True)
+          from importlib.metadata import version
+          import sentencepiece
+          assert version('sentencepiece') == '0.2.3'
+          assert sentencepiece.SentencePieceProcessor().vocab_size() == 0
+          PY
