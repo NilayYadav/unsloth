@@ -8622,6 +8622,11 @@ _LLAMA_SERVER_HOST_MIB = 1024
 _PINNED_HOST_SAFE_FRAC = 0.5
 # Windows CUDA keeps less: the desktop compositor and the WDDM sysmem fallback share the same RAM.
 _PINNED_HOST_SAFE_FRAC_WINDOWS = 0.4
+# A memory-mapped MoE spill on Windows CUDA decodes at about half speed, so it may pin past the share cap
+# while max(4 GiB, 15% of RAM) stays free; "off" keeps the share cap.
+_WIN_MOE_PIN_ENV = "UNSLOTH_WIN_MOE_PIN"
+_WIN_MOE_PIN_FREE_MIB = 4096
+_WIN_MOE_PIN_FREE_FRAC = 0.15
 # Small cards default to one slot once weights spill to RAM; extra slots cost RAM, not VRAM.
 _SMALL_CARD_SINGLE_SLOT_MIB = 12 * 1024
 # Below this a prompt cache cannot hold a useful saved state; 0 turns it off instead.
@@ -19104,6 +19109,15 @@ class LlamaCppBackend:
         cache = max(0, int(state_bytes)) if prompt_cache_bytes is None else prompt_cache_bytes
         return max(0, cache) + _LLAMA_SERVER_HOST_MIB * 1024 * 1024
 
+    def _win_moe_pin_ignores_share(self) -> bool:
+        """Windows CUDA build, a MoE model and the switch not off."""
+        return (
+            sys.platform == "win32"
+            and (getattr(self, "_n_experts", None) or 0) > 1
+            and _moe_switch(_WIN_MOE_PIN_ENV) != "off"
+            and LlamaCppBackend._sysmem_fallback_risk()
+        )
+
     def _pinned_load_mode_keeps(
         self,
         fit_kwargs: Mapping[str, Any],
@@ -19141,6 +19155,24 @@ class LlamaCppBackend:
         total = self._host_memory_capacity_mib()
         if not total:
             return True
+        if LlamaCppBackend._win_moe_pin_ignores_share(self):
+            avail = fit_kwargs.get("avail_mib")
+            if avail is None:
+                avail = self._available_system_memory_mib()
+            keep_free = max(_WIN_MOE_PIN_FREE_MIB, int(total * _WIN_MOE_PIN_FREE_FRAC))
+            if (
+                avail is not None
+                and self._fit_derived_load_mode(
+                    **{
+                        **fit_kwargs,
+                        "host_only_bytes": fit_kwargs.get("host_only_bytes", 0) + growth_bytes,
+                        "avail_mib": int(avail) - keep_free + _HOST_RAM_HEADROOM_MIB,
+                        "announce": False,
+                    }
+                )
+                == self._FIT_LOAD_MODE
+            ):
+                return True
         frac = _PINNED_HOST_SAFE_FRAC_WINDOWS if sys.platform == "win32" else _PINNED_HOST_SAFE_FRAC
         if (
             self._fit_derived_load_mode(
