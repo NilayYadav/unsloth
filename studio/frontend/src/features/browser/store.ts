@@ -265,6 +265,11 @@ export function currentEntry(tab: BrowserTab): BrowserEntry {
   return tab.history[tab.index] ?? { kind: "newtab" };
 }
 
+export function showsPinnedPage(tab: BrowserTab, page: { id: string; url: string }): boolean {
+  const entry = currentEntry(tab);
+  return tab.pinnedId === page.id && entry.kind === "web" && withoutFragment(tab.displayUrl ?? entry.url) === withoutFragment(page.url);
+}
+
 function webEntry(url: string, method?: "GET" | "POST", body?: string, from?: string, temporary?: boolean): BrowserEntry {
   const entry: Extract<BrowserEntry, { kind: "web" }> =
     method === "POST" ? { kind: "web", url, method, body } : { kind: "web", url: unwrapRedirect(url) };
@@ -698,7 +703,7 @@ export const useBrowserStore = create<BrowserState>((set, get) => {
       openTab(copy, false, tabId, chat ?? tab.chat);
     },
     openPinned: (pinnedId, url, title) => {
-      const shown = chatTabs(get()).find((tab) => tab.pinnedId === pinnedId);
+      const shown = chatTabs(get()).find((tab) => showsPinnedPage(tab, { id: pinnedId, url }));
       if (shown) {
         set((state) => ({ open: true, activeTabId: shown.id, openSequence: state.openSequence + 1 }));
         return;

@@ -56,7 +56,7 @@ export function PinnedPageRow({
   const t = useT();
   const navigate = useNavigate();
   const onChat = useRouterState({ select: (state) => state.location.pathname.startsWith("/chat") });
-  const tab = usePinnedTab(page.id);
+  const tab = usePinnedTab(page);
   const active = useBrowserStore((state) => state.open && tab !== undefined && state.activeTabId === tab.id);
   const [renaming, setRenaming] = useState(false);
   // Rename moves focus to the field; the closing menu mustn't take it back to its trigger.

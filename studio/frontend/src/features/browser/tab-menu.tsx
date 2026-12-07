@@ -45,7 +45,7 @@ import { hostOf } from "./address";
 import { callNative, useNativeBrowser } from "./native-support";
 import { nativeAction, hasNativeView } from "./native-view";
 import { type PinnedPage, usePinnedPagesStore } from "./pinned-pages-store";
-import { type BrowserTab, chatTabs, currentEntry, useBrowserStore } from "./store";
+import { type BrowserTab, chatTabs, currentEntry, showsPinnedPage, useBrowserStore } from "./store";
 import { useShallow } from "zustand/shallow";
 
 const ICON = "size-icon";
@@ -83,10 +83,12 @@ export function tabAddress(tab: BrowserTab | undefined): string | null {
   return entry?.kind === "web" ? (tab?.displayUrl ?? entry.url) : null;
 }
 
-export function usePinnedTab(pinnedId: string | undefined): BrowserTab | undefined {
-  return useBrowserStore((state) =>
-    pinnedId ? chatTabs(state).find((tab) => tab.pinnedId === pinnedId) : undefined,
-  );
+export function usePinnedTab(page: PinnedPage): BrowserTab | undefined {
+  return useBrowserStore((state) => chatTabs(state).find((tab) => showsPinnedPage(tab, page)));
+}
+
+function shownPinnedPage(tab: BrowserTab, pages: PinnedPage[]): PinnedPage | undefined {
+  return pages.find((page) => showsPinnedPage(tab, page));
 }
 
 function isNativePage(tab: BrowserTab): boolean {
@@ -120,7 +122,7 @@ export function unpinPage(pinnedId: string): void {
 
 export function renameTabTo(tab: BrowserTab | undefined, pinned: PinnedPage | undefined, title: string): void {
   if (tab) useBrowserStore.getState().renameTab(tab.id, title);
-  const pinnedId = pinned?.id ?? tab?.pinnedId;
+  const pinnedId = pinned?.id ?? (tab && shownPinnedPage(tab, usePinnedPagesStore.getState().pages)?.id);
   if (pinnedId) usePinnedPagesStore.getState().rename(pinnedId, title.trim() || tab?.title || "");
 }
 
@@ -189,8 +191,9 @@ export function TabMenuItems({
   const t = useT();
   const navigate = useNavigate();
   const tabs = useBrowserStore(useShallow(chatTabs));
+  const shownPin = usePinnedPagesStore((state) => (tab ? shownPinnedPage(tab, state.pages) : undefined));
   const url = (tab && tabAddress(tab)) ?? pinned?.url ?? null;
-  const pinnedId = pinned?.id ?? tab?.pinnedId ?? null;
+  const pinnedId = pinned?.id ?? shownPin?.id ?? null;
   const index = tab ? tabs.findIndex((other) => other.id === tab.id) : -1;
   const store = useBrowserStore.getState();
   const kind = tab ? currentEntry(tab).kind : null;
