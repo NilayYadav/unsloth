@@ -52467,6 +52467,48 @@ def _response_format_beside_tools(payload, tools):
     return _extract_response_format(payload)
 
 
+def _response_format_json_schema(response_format) -> Optional[dict]:
+    if response_format.get("type") == "json_object":
+        return response_format.get("schema") or {"type": "object"}
+    wrapper = response_format.get("json_schema")
+    schema = wrapper.get("schema") if isinstance(wrapper, dict) else response_format.get("schema")
+    return (
+        schema
+        if response_format.get("type") == "json_schema" and isinstance(schema, dict)
+        else None
+    )
+
+
+def _final_reply_misses_set_aside_schema(payload, body, data, allowed_tools) -> bool:
+    if (
+        body.get("response_format") is not None
+        or not _response_format_constrains_decoding(payload)
+        or payload.tool_choice not in (None, "auto")
+    ):
+        return False
+    schema = _response_format_json_schema(_extract_response_format(payload))
+    choices = data.get("choices") or []
+    if schema is None or len(choices) != 1:
+        return False
+    choice = choices[0]
+    message = choice.get("message") or {}
+    content = message.get("content")
+    if (
+        choice.get("finish_reason") != "stop"
+        or message.get("tool_calls")
+        or not isinstance(content, str)
+        or (allowed_tools and response_has_promotable_calls(data, allowed_tools, body.get("tools")))
+    ):
+        return False
+    import jsonschema
+
+    try:
+        jsonschema.validate(json.loads(content), schema)
+    except (ValueError, jsonschema.ValidationError, jsonschema.SchemaError):
+        return True
+    return False
+
+
 def _build_openai_passthrough_body(
     payload,
     backend_ctx = None,
@@ -53688,6 +53730,40 @@ async def _openai_passthrough_non_streaming_upstream(
             raise
         except (httpx.RequestError, ValueError) as exc:
             logger.warning("tool-call nudge retry failed; keeping original: %s", exc)
+
+    # Tools set the schema aside; a final reply that misses it gets one schema decode without tools.
+    if _final_reply_misses_set_aside_schema(payload, body, data, _allowed_tools):
+        remaining = body["max_tokens"] - ((data.get("usage") or {}).get("completion_tokens") or 0)
+        if remaining <= 0:
+            data["choices"][0]["finish_reason"] = "length"
+        else:
+            repair_body = {
+                **body,
+                "tool_choice": "none",
+                "max_tokens": remaining,
+                "response_format": _llama_compatible_response_format(
+                    _response_format_for_llama_server(_extract_response_format(payload))
+                ),
+            }
+            try:
+                async with upstream:
+                    repair_resp = await upstream.post(
+                        repair_body, timeout = _llama_non_streaming_generation_timeout()
+                    )
+            except asyncio.CancelledError:
+                api_monitor.finish(monitor_id, "cancelled")
+                raise
+            except httpx.RequestError as e:
+                api_monitor.fail(monitor_id, _friendly_error(e))
+                raise HTTPException(status_code = 502, detail = _friendly_error(e))
+            if repair_resp.status_code != 200:
+                api_monitor.fail(monitor_id, repair_resp.text[:500])
+                raise _openai_passthrough_error(repair_resp.status_code, repair_resp.text)
+            repair_data = repair_resp.json()
+            data = _sum_passthrough_attempt_stats(data, repair_data, repair_data)
+            reasoning_sources = [*reasoning_sources, repair_data]
+        _allowed_tools = None
+        usage_aggregated = True
 
     changed = usage_aggregated
     if _context_was_truncated and isinstance(data, dict):

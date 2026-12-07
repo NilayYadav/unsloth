@@ -1043,6 +1043,246 @@ class TestNudgeRetryOpenai:
         asyncio.run(_run())
 
 
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "strict": True,
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": False,
+        },
+    },
+}
+WEATHER_ANSWER = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "WeatherAnswer",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {"forecast": {"type": "string"}, "confidence": {"type": "integer"}},
+            "required": ["forecast", "confidence"],
+            "additionalProperties": False,
+        },
+    },
+}
+WEATHER_JSON = '{"forecast": "Paris is 12 degrees and rainy.", "confidence": 90}'
+WEATHER_PROSE = "The current weather in Paris is 12 degrees and rainy."
+
+
+def _weather_loop_payload(**kwargs):
+    defaults = dict(
+        messages = [
+            ChatMessage(role = "user", content = "Use get_weather for Paris."),
+            ChatMessage(
+                role = "assistant",
+                content = None,
+                tool_calls = [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+                    }
+                ],
+            ),
+            ChatMessage(role = "tool", tool_call_id = "call_1", content = "12 degrees and rainy."),
+        ],
+        tools = [WEATHER_TOOL],
+        response_format = WEATHER_ANSWER,
+        max_completion_tokens = 600,
+    )
+    defaults.update(kwargs)
+    return _payload(**defaults)
+
+
+def _usage(completion_tokens):
+    return {
+        "prompt_tokens": 90,
+        "completion_tokens": completion_tokens,
+        "total_tokens": 90 + completion_tokens,
+    }
+
+
+class TestFinalReplyUnderSetAsideSchema:
+    def test_a_prose_final_reply_is_redecoded_under_the_schema(self, monkeypatch):
+        async def _run():
+            client, data = await _drive_non_streaming(
+                monkeypatch,
+                _weather_loop_payload(),
+                [
+                    _upstream_message(WEATHER_PROSE, usage = _usage(14)),
+                    _upstream_message(WEATHER_JSON, usage = _usage(20)),
+                ],
+            )
+            first, repair = client.posts
+            assert "response_format" not in first
+            assert first["tools"] and first["tool_choice"] == "auto"
+            assert repair["messages"] == first["messages"]
+            assert repair["tool_choice"] == "none"
+            assert (
+                repair["response_format"]["json_schema"]["schema"]
+                == (WEATHER_ANSWER["json_schema"]["schema"])
+            )
+            assert repair["max_tokens"] == 600 - 14
+            choice = data["choices"][0]
+            assert json.loads(choice["message"]["content"])["confidence"] == 90
+            assert choice["finish_reason"] == "stop"
+            assert not choice["message"].get("tool_calls")
+            assert data["usage"]["completion_tokens"] == 34
+
+        asyncio.run(_run())
+
+    @pytest.mark.parametrize(
+        "upstream",
+        [
+            _upstream_message(WEATHER_JSON),
+            _upstream_message(
+                None,
+                tool_calls = [
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city":"Lyon"}'},
+                    }
+                ],
+                finish_reason = "tool_calls",
+            ),
+            _upstream_message(
+                '<tool_call>{"name":"get_weather","arguments":{"city":"Lyon"}}</tool_call>'
+            ),
+            _upstream_message('{"forecast": "rain', finish_reason = "length"),
+        ],
+        ids = ["valid_reply", "native_tool_call", "text_tool_call", "truncated_reply"],
+    )
+    def test_replies_that_need_no_repair_are_sent_once(self, monkeypatch, upstream):
+        async def _run():
+            client, data = await _drive_non_streaming(
+                monkeypatch, _weather_loop_payload(), [upstream, _upstream_message(WEATHER_JSON)]
+            )
+            assert len(client.posts) == 1
+            expected = upstream["choices"][0]
+            choice = data["choices"][0]
+            assert choice["finish_reason"] == (
+                "tool_calls"
+                if "tool_call" in str(expected["message"])
+                else expected["finish_reason"]
+            )
+            if expected["message"]["content"] == WEATHER_JSON:
+                assert choice["message"]["content"] == WEATHER_JSON
+
+        asyncio.run(_run())
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"tool_choice": "none"},
+            {"tools": None},
+            {"tool_choice": "required"},
+            {"response_format": {"type": "text"}},
+        ],
+        ids = ["tool_choice_none", "no_tools", "tool_choice_required", "text_format"],
+    )
+    def test_requests_without_a_set_aside_schema_are_sent_once(self, monkeypatch, fields):
+        async def _run():
+            client, data = await _drive_non_streaming(
+                monkeypatch,
+                _weather_loop_payload(**fields),
+                [_upstream_message(WEATHER_PROSE), _upstream_message(WEATHER_JSON)],
+            )
+            assert len(client.posts) == 1
+            assert data["choices"][0]["message"]["content"] == WEATHER_PROSE
+
+        asyncio.run(_run())
+
+    def test_an_exhausted_budget_reports_length_without_a_repair(self, monkeypatch):
+        async def _run():
+            client, data = await _drive_non_streaming(
+                monkeypatch,
+                _weather_loop_payload(max_completion_tokens = 14),
+                [_upstream_message(WEATHER_PROSE, usage = _usage(14))],
+            )
+            assert len(client.posts) == 1
+            assert data["choices"][0]["finish_reason"] == "length"
+
+        asyncio.run(_run())
+
+    def test_a_repair_cut_short_reports_length(self, monkeypatch):
+        async def _run():
+            client, data = await _drive_non_streaming(
+                monkeypatch,
+                _weather_loop_payload(max_completion_tokens = 20),
+                [
+                    _upstream_message(WEATHER_PROSE, usage = _usage(14)),
+                    _upstream_message('{"forecast": "Pa', finish_reason = "length", usage = _usage(6)),
+                ],
+            )
+            assert client.posts[1]["max_tokens"] == 6
+            assert data["choices"][0]["finish_reason"] == "length"
+            assert data["usage"]["completion_tokens"] == 20
+
+        asyncio.run(_run())
+
+    def test_a_repaired_reply_is_never_promoted_to_a_tool_call(self, monkeypatch):
+        call_shaped = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "Call",
+                "schema": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}},
+                    "required": ["name", "arguments"],
+                },
+            },
+        }
+        repaired = '<tool_call>{"name":"get_weather","arguments":{"city":"Lyon"}}</tool_call>'
+
+        async def _run():
+            client, data = await _drive_non_streaming(
+                monkeypatch,
+                _weather_loop_payload(response_format = call_shaped),
+                [_upstream_message(WEATHER_PROSE), _upstream_message(repaired)],
+            )
+            assert len(client.posts) == 2
+            message = data["choices"][0]["message"]
+            assert message["content"] == repaired
+            assert not message.get("tool_calls")
+            assert data["choices"][0]["finish_reason"] == "stop"
+
+        asyncio.run(_run())
+
+    def test_a_failed_repair_is_an_error_not_the_prose(self, monkeypatch):
+        import routes.inference as inf_mod
+        from fastapi import HTTPException
+
+        class FailingRepair(ScriptedClient):
+            async def post(
+                self,
+                _url,
+                json = None,
+                timeout = None,
+                headers = None,
+            ):
+                if self.posts:
+                    self.posts.append(json)
+                    return httpx.Response(500, json = {"error": {"message": "grammar failed"}})
+                return await super().post(_url, json = json)
+
+        async def _run():
+            client = FailingRepair([_upstream_message(WEATHER_PROSE)])
+            monkeypatch.setattr(inf_mod, "_cancelable_nonstreaming_client", lambda: client)
+            with pytest.raises(HTTPException) as excinfo:
+                await _openai_passthrough_non_streaming(
+                    _llama_backend(), _weather_loop_payload(), "gguf", monitor_id = None
+                )
+            assert excinfo.value.status_code == 500
+            assert len(client.posts) == 2
+
+        asyncio.run(_run())
+
+
 class TestNudgeRetryAnthropic:
     async def _drive(
         self,
