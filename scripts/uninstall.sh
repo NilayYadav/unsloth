@@ -374,6 +374,21 @@ _xdg_dir() {
     case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s\n' "$2" ;; esac
 }
 
+# Mirrors install.sh's Linux shortcut; XDG_DESKTOP_DIR="$HOME/" means no Desktop.
+_xdg_desktop_dir() {
+    _xd_file="$(_xdg_dir "${XDG_CONFIG_HOME:-}" "$HOME/.config")/user-dirs.dirs"
+    _xd="$HOME/Desktop"
+    if [ -f "$_xd_file" ]; then
+        _xd_val=$(sed -n 's/^XDG_DESKTOP_DIR="\(.*\)"[[:space:]]*$/\1/p' "$_xd_file" | tail -n 1)
+        case "$_xd_val" in
+            '$HOME'|'$HOME/'*) _xd="$HOME${_xd_val#\$HOME}" ;;
+            /*) _xd="$_xd_val" ;;
+        esac
+    fi
+    _xd="${_xd%/}"
+    if [ "$_xd" != "$HOME" ]; then printf '%s\n' "$_xd"; fi
+}
+
 # Root accepted only with an install-time owner marker (matches install.sh's env-mode guard).
 # Plain -f, following links: a relocated venv keeps a real marker behind a link.
 _is_owner_marker() { [ -f "$1" ]; }
@@ -1061,8 +1076,11 @@ _unsloth_uninstall_main() {
             _remove_path "$(_xdg_dir "${XDG_STATE_HOME:-}" "$HOME/.local/state")/$_bid"
             echo "Removing Linux .desktop entry..."
             _remove_path "$HOME/.local/share/applications/unsloth-studio.desktop"
-            # tauri-plugin-deep-link rewrites this on every launch and honours XDG_DATA_HOME.
             _un_appdir="$(_xdg_dir "${XDG_DATA_HOME:-}" "$HOME/.local/share")/applications"
+            _remove_path "$_un_appdir/unsloth-studio.desktop"
+            _un_desk="$(_xdg_desktop_dir)"
+            [ -n "$_un_desk" ] && _remove_path "$_un_desk/unsloth-studio.desktop"
+            # tauri-plugin-deep-link rewrites this on every launch and honours XDG_DATA_HOME.
             _remove_path "$_un_appdir/unsloth-studio-handler.desktop"
             if [ "$_un_appdir" != "$HOME/.local/share/applications" ]; then
                 _remove_path "$HOME/.local/share/applications/unsloth-studio-handler.desktop"

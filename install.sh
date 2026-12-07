@@ -2203,7 +2203,10 @@ LAUNCHER_EOF
 
     if [ "$_css_os" = "linux" ]; then
         # ── Linux: .desktop file ──
-        _css_app_dir="$HOME/.local/share/applications"
+        case "${XDG_DATA_HOME:-}" in
+            /*) _css_app_dir="$XDG_DATA_HOME/applications" ;;
+            *) _css_app_dir="$HOME/.local/share/applications" ;;
+        esac
         mkdir -p "$_css_app_dir"
 
         _css_desktop="$_css_app_dir/unsloth-studio.desktop"
@@ -2234,11 +2237,24 @@ Categories=Development;Science;
 DESKTOP_EOF
         chmod +x "$_css_desktop"
 
-        if [ -d "$HOME/Desktop" ]; then
-            cp "$_css_desktop" "$HOME/Desktop/unsloth-studio.desktop" 2>/dev/null || true
-            chmod +x "$HOME/Desktop/unsloth-studio.desktop" 2>/dev/null || true
+        _css_desk="$HOME/Desktop"
+        case "${XDG_CONFIG_HOME:-}" in
+            /*) _css_user_dirs="$XDG_CONFIG_HOME/user-dirs.dirs" ;;
+            *) _css_user_dirs="$HOME/.config/user-dirs.dirs" ;;
+        esac
+        if [ -f "$_css_user_dirs" ]; then
+            _css_xdg_desk=$(sed -n 's/^XDG_DESKTOP_DIR="\(.*\)"[[:space:]]*$/\1/p' "$_css_user_dirs" | tail -n 1)
+            case "$_css_xdg_desk" in
+                '$HOME'|'$HOME/'*) _css_desk="$HOME${_css_xdg_desk#\$HOME}" ;;
+                /*) _css_desk="$_css_xdg_desk" ;;
+            esac
+        fi
+        _css_desk="${_css_desk%/}"
+        if [ "$_css_desk" != "$HOME" ] && [ -d "$_css_desk" ]; then
+            cp "$_css_desktop" "$_css_desk/unsloth-studio.desktop" 2>/dev/null || true
+            chmod +x "$_css_desk/unsloth-studio.desktop" 2>/dev/null || true
             if command -v gio >/dev/null 2>&1; then
-                gio set "$HOME/Desktop/unsloth-studio.desktop" metadata::trusted true 2>/dev/null || true
+                gio set "$_css_desk/unsloth-studio.desktop" metadata::trusted true 2>/dev/null || true
             fi
         fi
 
