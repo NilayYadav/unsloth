@@ -585,6 +585,120 @@ def test_qwen_gguf_dimensions_keep_upstream_error(qwen_gguf_proxy):
     assert json.loads(response.body) == upstream.payload
 
 
+_QWEN_CONFIGURED_IDENTITY = f"llama-server:{_QWEN_EMBEDDING_REPO}:{_QWEN_EMBEDDING_REPO}:last"
+
+
+@pytest.fixture
+def qwen_configured_embedder(studio_embedder):
+    vectors = np.array(
+        [[3.0, 4.0] + [0.0] * 1021 + [12.0], [0.0, 5.0, 12.0] + [0.0] * 1020 + [5.0]]
+    )
+    vectors /= np.linalg.norm(vectors, axis = 1, keepdims = True)
+    served = SimpleNamespace(identity = _QWEN_CONFIGURED_IDENTITY)
+
+    def encode_with_identity(texts, **_kwargs):
+        return vectors[: len(texts)].astype(np.float32), served.identity
+
+    studio_embedder.setattr(rag_config, "effective_embedding_model", lambda: _QWEN_EMBEDDING_REPO)
+    studio_embedder.setattr(rag_embeddings, "encode_with_identity", encode_with_identity)
+    studio_embedder.setattr(rag_embeddings, "dim", lambda model_name = None: 1024)
+    return vectors, served
+
+
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("encoding_format", ["float", "base64"])
+@pytest.mark.parametrize("dimensions", [32, 256, 1023, 1024])
+def test_configured_qwen_embedder_honors_dimensions(
+    qwen_configured_embedder, studio_embedder, named, encoding_format, dimensions
+):
+    vectors, _ = qwen_configured_embedder
+    studio_embedder.setattr(
+        inference_route,
+        "get_llama_cpp_backend",
+        lambda: SimpleNamespace(is_loaded = named, is_embedding_gguf = False),
+    )
+    body = {
+        "input": ["alpha", "beta"],
+        "encoding_format": encoding_format,
+        "dimensions": dimensions,
+    }
+    if named:
+        body["model"] = _QWEN_EMBEDDING_REPO
+
+    payload = _call(body)
+    assert payload["model"] == _QWEN_CONFIGURED_IDENTITY
+    assert [row["index"] for row in payload["data"]] == [0, 1]
+    for row, vector in zip(payload["data"], vectors):
+        result = row["embedding"]
+        if encoding_format == "base64":
+            result = np.frombuffer(base64.b64decode(result, validate = True), dtype = "<f4")
+        expected = vector[:dimensions]
+        np.testing.assert_allclose(result, expected / np.linalg.norm(expected), atol = 1e-6)
+
+
+def test_configured_qwen_embedder_from_cache_supports_shortening(
+    qwen_configured_embedder, studio_embedder, tmp_path
+):
+    from hub.utils import hf_cache_state
+
+    _, served = qwen_configured_embedder
+    repo = tmp_path / "models--Qwen--Qwen3-Embedding-0.6B-GGUF"
+    blob = repo / "blobs" / "weights"
+    blob.parent.mkdir(parents = True)
+    blob.touch()
+    snapshot = repo / "snapshots" / "revision" / "Qwen3-Embedding-0.6B-f16.gguf"
+    snapshot.parent.mkdir(parents = True)
+    snapshot.symlink_to(blob)
+    studio_embedder.setattr(hf_cache_state, "hf_cache_roots", lambda scan_errors: [tmp_path])
+    served.identity = f"llama-server:{snapshot}:{snapshot}:last"
+    studio_embedder.setattr(
+        inference_route, "get_llama_cpp_backend", lambda: SimpleNamespace(is_loaded = False)
+    )
+
+    payload = _call({"input": ["alpha", "beta"], "dimensions": 128})
+    assert [len(row["embedding"]) for row in payload["data"]] == [128, 128]
+
+
+def test_connection_embedder_rejects_a_qwen_width_before_encoding(
+    qwen_configured_embedder, studio_embedder
+):
+    def encode_with_identity(*_args, **_kwargs):
+        raise AssertionError("a saved connection must not be called for a width it cannot serve")
+
+    studio_embedder.setattr(
+        rag_config, "effective_embedding_model", lambda: "connection:Scheduler/bge-m3"
+    )
+    studio_embedder.setattr(rag_embeddings, "encode_with_identity", encode_with_identity)
+    studio_embedder.setattr(
+        inference_route, "get_llama_cpp_backend", lambda: SimpleNamespace(is_loaded = False)
+    )
+    assert _http_error({"input": "alpha", "dimensions": 256}).status_code == 400
+
+
+@pytest.mark.parametrize(
+    "identity, dimensions",
+    [
+        (_QWEN_CONFIGURED_IDENTITY, 31),
+        (_QWEN_CONFIGURED_IDENTITY, 1025),
+        (_QWEN_CONFIGURED_IDENTITY, "256"),
+        (_QWEN_CONFIGURED_IDENTITY, True),
+        (f"llama-server:{_QWEN_EMBEDDING_REPO}:other/Qwen3-Embedding-0.6B-GGUF:last", 256),
+        (f"sentence-transformers:{_QWEN_EMBEDDING_REPO}", 256),
+    ],
+)
+def test_configured_embedder_shortens_only_official_qwen(
+    qwen_configured_embedder, studio_embedder, identity, dimensions
+):
+    _, served = qwen_configured_embedder
+    served.identity = identity
+    studio_embedder.setattr(
+        inference_route, "get_llama_cpp_backend", lambda: SimpleNamespace(is_loaded = False)
+    )
+    error = _http_error({"input": "alpha", "dimensions": dimensions})
+    assert error.status_code == 400
+    assert "'dimensions' is not supported" in error.detail
+
+
 @pytest.mark.parametrize("ubatch, n_ctx", _OVERFLOW_LIMITS)
 def test_resident_embedding_gguf_truncates_an_oversized_input(studio_embedder, ubatch, n_ctx):
     client, embedded, _ = _llama_overflow_server(ubatch, n_ctx)

@@ -43422,6 +43422,11 @@ async def _studio_embeddings(
         encoding_format = "float"
     dimensions = body.get("dimensions")
     model_name = model_name or rag_config.effective_embedding_model()
+    shorter_qwen_width = (
+        type(dimensions) is int
+        and _QWEN3_EMBEDDING_MIN_WIDTH <= dimensions < _QWEN3_EMBEDDING_NATIVE_WIDTH
+        and not rag_config.is_connection_model(model_name)
+    )
     # Same rule as chat: an API key must not spend a saved connection's credential.
     if rag_config.is_connection_model(model_name) and not _request_may_use_saved_provider_key(
         request
@@ -43449,7 +43454,12 @@ async def _studio_embeddings(
                 "Embedding input over the %d-token limit of %s truncated to fit", limit, label
             )
             token_counts = rag_embeddings._many(count, inputs)
-        if dimensions is not None and dimensions != rag_embeddings.dim(model_name):
+        width = rag_embeddings.dim(model_name)
+        if (
+            dimensions is not None
+            and dimensions != width
+            and not (shorter_qwen_width and width == _QWEN3_EMBEDDING_NATIVE_WIDTH)
+        ):
             raise HTTPException(
                 status_code = 400, detail = f"'dimensions' is not supported by {label}."
             )
@@ -43543,6 +43553,15 @@ async def _studio_embeddings(
             "model": _public_embedding_identity(identity, model_name, label),
             "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
         }
+        if shorter_qwen_width:
+            from utils.paths import is_local_path
+
+            served = [rag_config._unescape_identity_segment(s) for s in identity.split(":")]
+            repo = served[2] if served[0] == "llama-server" and len(served) > 2 else None
+            local = repo is not None and is_local_path(repo)
+            return payload, _shorten_qwen_embedding_response(
+                payload, dimensions, None if local else repo, repo if local else None
+            )
         # json.dumps(payload) holds the GIL for the whole body; per row, the loop gets it back between rows.
         rows = ", ".join([json.dumps(row) for row in payload["data"]])
         content = json.dumps({**payload, "data": []}).replace('"data": []', f'"data": [{rows}]', 1)
@@ -43553,6 +43572,10 @@ async def _studio_embeddings(
     except asyncio.CancelledError:
         api_monitor.finish(monitor_id, "cancelled")
         raise
+    if content is None:
+        detail = f"'dimensions' is not supported by {label}."
+        api_monitor.fail(monitor_id, detail)
+        raise HTTPException(status_code = 400, detail = detail)
     # The gauge only makes sense for a single input; prompt_tokens sums the batch.
     _monitor_openai_chunk(monitor_id, payload, limit if len(texts) == 1 else None)
     api_monitor.finish(monitor_id)
