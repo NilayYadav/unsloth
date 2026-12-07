@@ -4442,7 +4442,7 @@ export const tr = {
         "Belgeler, sürüm notları, geri bildirim ve derleme bilgileri.",
       studioVersion: "Unsloth Sürümü",
       packageVersion: "Paket Sürümü",
-      desktopAppVersion: "Masaüstü Uygulaması Sürümü",
+      backendVersion: "Arka uç sürümü",
       desktopAppVersionUnavailable: "Kullanılamıyor",
       llamaCppVersion: "llama.cpp Sürümü",
       audioCppVersion: "audio.cpp Sürümü",

@@ -4225,7 +4225,7 @@ export const he = {
       description: "תיעוד, הערות גרסה, משוב ופרטי Build.",
       studioVersion: "גרסת Unsloth",
       packageVersion: "גרסת חבילה",
-      desktopAppVersion: "גרסת אפליקציית Desktop",
+      backendVersion: "גרסת השרת",
       desktopAppVersionUnavailable: "לא זמין",
       llamaCppVersion: "גרסת llama.cpp",
       audioCppVersion: "גרסת audio.cpp",
