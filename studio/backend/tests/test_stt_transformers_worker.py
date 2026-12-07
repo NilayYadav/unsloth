@@ -1084,3 +1084,53 @@ def test_child_load_fails_when_the_backports_cannot_be_installed(monkeypatch):
     with pytest.raises(ImportError):
         worker_module.load_whisper("/cached/model", "cpu", "float32")
     assert calls == []
+
+
+_SOT, _PREV = 50258, 50361
+
+
+class _PromptProcessor(_RecordingProcessor):
+    def get_prompt_ids(self, text):
+        return np.array([_PREV, *range(1, len(text.split()) + 1)])
+
+
+@pytest.mark.parametrize("words, sent", [(3, [_PREV, 1, 2, 3]), (300, [_PREV, *range(78, 301)])])
+def test_child_passes_the_prompt_as_whisper_prompt_ids(monkeypatch, words, sent):
+    model = _FakeModel()
+    model.config = SimpleNamespace(max_target_positions = 448)
+    processor = _PromptProcessor()
+    _install_fake_transformers(monkeypatch, model = model, processor = processor)
+    monkeypatch.setattr(
+        __import__("sys").modules["torch"],
+        "tensor",
+        lambda ids, device: (ids, device),
+        raising = False,
+    )
+    pcm = np.zeros(4, dtype = np.float32).tobytes()
+
+    worker_module.transcribe_window(model, processor, pcm, {"prompt": " ".join(["w"] * words)})
+
+    assert model.generate_kwargs["prompt_ids"] == (sent, "cuda")
+    assert "prompt" not in model.generate_kwargs
+
+
+def test_child_keeps_the_prompt_out_of_a_timestamped_transcript(monkeypatch):
+    prompt_ids = [_PREV, 1, 2, 3]
+    body = [_SOT, 50259, 50359, _at(0), 11, 22, _at(2.0)]
+    model = _TimestampedModel(prompt_ids + body + [_EOS])
+    model.config = SimpleNamespace(max_target_positions = 448)
+    processor = _PromptProcessor()
+    _install_fake_transformers(monkeypatch, model = model, processor = processor)
+    monkeypatch.setattr(
+        __import__("sys").modules["torch"],
+        "tensor",
+        lambda ids, device: (ids, device),
+        raising = False,
+    )
+    pcm = np.zeros(480000, dtype = np.float32).tobytes()
+
+    worker_module.transcribe_window(
+        model, processor, pcm, {"return_timestamps": True, "prompt": "a b c"}
+    )
+
+    assert processor.decoded == [[_at(0), 11, 22, _at(2.0)]]

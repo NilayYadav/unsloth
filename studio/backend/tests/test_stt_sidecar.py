@@ -371,6 +371,16 @@ def test_translation_asks_whisper_for_its_translate_task(monkeypatch):
     assert "language" not in infer.generate_kwargs
 
 
+def test_a_prompt_reaches_whisper_generation(monkeypatch):
+    sidecar = WhisperSttSidecar()
+    infer = _CaptureInference()
+    monkeypatch.setattr(sidecar, "_transcribe_decoded", infer)
+
+    sidecar.transcribe(b"encoded audio", prompt = "Zelkova, Unsloth")
+
+    assert infer.generate_kwargs["prompt"] == "Zelkova, Unsloth"
+
+
 def test_english_only_model_refuses_to_translate_before_decode(monkeypatch, tmp_path):
     # Its generation config pins the transcribe task, so the request would quietly transcribe.
     (tmp_path / "config.json").write_text('{"model_type": "whisper"}')

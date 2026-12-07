@@ -445,3 +445,41 @@ def test_the_inventory_does_not_offer_a_checkpoint_that_ships_its_own_code(mlx_h
     metadata = _cached_model_local_metadata(snapshot.parent.parent, snapshot)
     assert "_mlx_stt" not in metadata
     assert "_hidden_stt" not in metadata
+
+
+def test_a_prompt_reaches_qwen3_asr_on_mlx_as_its_context(monkeypatch):
+    seen = {}
+
+    class Model:
+        config = SimpleNamespace(support_languages = ["English"])
+
+        def generate(self, audio, **kwargs):
+            seen.update(kwargs)
+            return SimpleNamespace(text = "ok")
+
+    monkeypatch.setattr(
+        worker_module, "load_mlx_stt", lambda *_a, **_k: worker_module._MlxSttModel(Model())
+    )
+    cmd_queue: queue.Queue = queue.Queue()
+    resp_queue: queue.Queue = queue.Queue()
+    for command in (
+        {
+            "type": "load",
+            "snapshot_path": "/s",
+            "device": "cpu",
+            "dtype": "float32",
+            "runtime": "mlx",
+        },
+        {
+            "type": "transcribe",
+            "audio": np.zeros(160, dtype = np.float32).tobytes(),
+            "generate_kwargs": {"language": "en", "prompt": "Zelkova, Unsloth"},
+        },
+        {"type": "shutdown"},
+    ):
+        cmd_queue.put(command)
+    worker_module.run_stt_worker(
+        cmd_queue = cmd_queue, resp_queue = resp_queue, cancel_event = threading.Event()
+    )
+
+    assert seen == {"language": "English", "system_prompt": "Zelkova, Unsloth"}

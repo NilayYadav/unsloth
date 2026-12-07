@@ -1789,6 +1789,7 @@ class WhisperSttSidecar:
         cancel_event: Optional[threading.Event] = None,
         on_progress = None,
         task: str = "transcribe",
+        prompt: Optional[str] = None,
     ) -> dict:
         """Accepts any container PyAV can decode; task=translate returns English text."""
         if cancel_event is not None and cancel_event.is_set():
@@ -1835,6 +1836,8 @@ class WhisperSttSidecar:
         if fast:
             # Short voiced clips: greedy decoding drops beam search for latency.
             generate_kwargs["num_beams"] = 1
+        if prompt:
+            generate_kwargs["prompt"] = prompt
         with self._lock:
             try:
                 if on_progress is not None:

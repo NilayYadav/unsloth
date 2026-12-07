@@ -1020,3 +1020,84 @@ def test_audio_cpp_verbose_json_needs_no_language_when_the_model_reports_one(
     assert resp.status_code == status, resp.text
     if status == 200:
         assert resp.json()["language"] == "English"
+
+
+_PROMPT = "Spell these names: Unsloth, Zelkova, Qwen."
+
+
+def test_prompt_reaches_a_saved_connection(monkeypatch):
+    cli, sidecar_calls = _make_client(monkeypatch)
+    _client_args, transcription_calls, _creds = _install_external(monkeypatch)
+    data = {"provider_id": "conn-1", "model": "whisper-1", "language": "en", "prompt": _PROMPT}
+    resp = _post(cli, data = data)
+    assert resp.status_code == 200
+    assert transcription_calls[-1]["prompt"] == _PROMPT
+    assert sidecar_calls == []
+
+
+def test_prompt_reaches_a_local_qwen3_asr_model(monkeypatch):
+    cli, calls = _make_client(monkeypatch)
+    resp = _post(cli, data = {"model": "qwen3-asr-0.6b", "language": "en", "prompt": _PROMPT})
+    assert resp.status_code == 200
+    assert calls[0]["engine"] == "mtmd"
+    assert calls[0]["prompt"] == _PROMPT
+
+
+def test_prompt_reaches_the_default_local_whisper(monkeypatch):
+    cli, calls = _make_client(monkeypatch)
+    resp = _post(cli, data = {"model": "whisper-1", "prompt": _PROMPT})
+    assert resp.status_code == 200
+    assert calls[0]["prompt"] == _PROMPT
+
+
+class _PromptSidecar:
+    loaded_model = None
+
+    def __init__(self):
+        self.calls = []
+
+    def transcribe(
+        self,
+        raw,
+        model,
+        language,
+        fast,
+        cancel_event = None,
+        **kwargs,
+    ):
+        self.calls.append(kwargs)
+        return {"text": "hi", "language": "en", "duration": 1.0, "model": "m"}
+
+
+@pytest.mark.parametrize(
+    "engine, forwarded",
+    [("transformers", True), ("mtmd", True), ("audiocpp", False), ("gguf", False)],
+)
+def test_each_engine_gets_the_prompt_only_if_it_can_read_it(monkeypatch, engine, forwarded):
+    sidecar = _PromptSidecar()
+    monkeypatch.setattr(routes_module, "_stt_sidecar_for", lambda _engine: sidecar)
+    monkeypatch.setattr(routes_module, "_resolve_serving_stt_engine", lambda value: value)
+    monkeypatch.setattr(
+        routes_module, "_stt_lifecycle", lambda: (lambda *_args, **_kwargs: None, None)
+    )
+    monkeypatch.setattr(routes_module, "_prepare_runtime_fallback_checkpoint", lambda *_args: None)
+    monkeypatch.setattr(routes_module.account_access, "managed_account", lambda: False)
+
+    result = asyncio.run(
+        routes_module._transcribe_audio_result(
+            b"RIFFfake", None, "en", False, engine, prompt = _PROMPT
+        )
+    )
+
+    assert result["text"] == "hi"
+    assert (sidecar.calls[0].get("prompt") == _PROMPT) is forwarded
+
+
+def test_a_blank_prompt_is_no_prompt(monkeypatch):
+    cli, calls = _make_client(monkeypatch)
+    _client_args, transcription_calls, _creds = _install_external(monkeypatch)
+    assert _post(cli, data = {"model": "whisper-1", "prompt": "  "}).status_code == 200
+    assert calls[0].get("prompt") is None
+    data = {"provider_id": "conn-1", "model": "whisper-1", "prompt": ""}
+    assert _post(cli, data = data).status_code == 200
+    assert "prompt" not in transcription_calls[-1]

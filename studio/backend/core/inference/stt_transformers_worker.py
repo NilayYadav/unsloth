@@ -119,6 +119,14 @@ def transcribe_window(
     segment = np.frombuffer(pcm, dtype = np.float32)
     kwargs = dict(generate_kwargs)
     return_timestamps = bool(kwargs.get("return_timestamps"))
+    prompt = kwargs.pop("prompt", None)
+    prompt_ids = None
+    if prompt:
+        ids = [int(token) for token in processor.get_prompt_ids(prompt)]
+        # Whisper reads only the last half-context of a prompt, as OpenAI's reference decoder does.
+        keep = model.config.max_target_positions // 2 - 1
+        prompt_ids = ids[:1] + ids[1:][-keep:]
+        kwargs["prompt_ids"] = torch.tensor(prompt_ids, device = model.device)
     if return_timestamps:
         kwargs["force_unique_generate_call"] = True
     if cancel_event is not None:
@@ -145,6 +153,9 @@ def transcribe_window(
         row = generated[0]
         # One host copy: iterating an accelerator tensor syncs once per token.
         raw_tokens = row.tolist() if hasattr(row, "tolist") else [int(token) for token in row]
+        if prompt_ids is not None:
+            # The single generate call keeps the prompt ahead of the transcript.
+            raw_tokens = raw_tokens[len(prompt_ids) :]
         indices, end = _complete_segment_indices(raw_tokens, model.generation_config)
         if end:
             consumed = end * _TARGET_SAMPLE_RATE // _TIMESTAMPS_PER_SECOND
@@ -193,12 +204,16 @@ def transcribe_mlx_window(
     engine: _MlxSttModel,
     pcm: bytes,
     language: Optional[str] = None,
+    prompt: Optional[str] = None,
 ) -> tuple:
     import numpy as np
 
     segment = np.frombuffer(pcm, dtype = np.float32)
     hint = _mlx_language(engine.model, language)
-    result = engine.model.generate(segment, **({"language": hint} if hint else {}))
+    kwargs = {"language": hint} if hint else {}
+    if prompt:
+        kwargs["system_prompt"] = prompt
+    result = engine.model.generate(segment, **kwargs)
     text = getattr(result, "text", result)
     return (text if isinstance(text, str) else ""), len(segment)
 
@@ -325,10 +340,12 @@ def run_stt_worker(
                     raise SttWorkerError("The dictation worker has no model loaded.")
                 cancellable = bool(command.get("cancellable"))
                 if isinstance(engine, _MlxSttModel):
+                    generate_kwargs = command.get("generate_kwargs") or {}
                     text, consumed = transcribe_mlx_window(
                         engine,
                         command["audio"],
-                        (command.get("generate_kwargs") or {}).get("language"),
+                        generate_kwargs.get("language"),
+                        generate_kwargs.get("prompt"),
                     )
                 else:
                     text, consumed = transcribe_window(

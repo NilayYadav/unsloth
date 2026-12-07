@@ -27954,6 +27954,7 @@ async def openai_audio_transcriptions(
     encrypted_api_key: Optional[str] = Form(None),
     timestamp_granularities: Optional[list[str]] = Form(None, alias = "timestamp_granularities[]"),
     device: Optional[Literal["auto", "cpu", "gpu"]] = Form(None),
+    prompt: Optional[str] = Form(None),
     current_subject: str = Depends(get_current_subject),
 ):
     """OpenAI-compatible speech-to-text (POST /v1/audio/transcriptions).
@@ -27973,6 +27974,7 @@ async def openai_audio_transcriptions(
                 "Use 'json', 'text', 'verbose_json' or 'diarized_json'."
             ),
         )
+    prompt = prompt if isinstance(prompt, str) and prompt.strip() else None
     # Bounded read: an unbounded read materializes the whole upload in memory before the size check; one byte past the limit rejects it.
     raw = await file.read(_MAX_AUDIO_RAW_BYTES + 1)
     if isinstance(provider_id, str):
@@ -27995,6 +27997,7 @@ async def openai_audio_transcriptions(
                 timestamp_granularities = timestamp_granularities,
                 encrypted_api_key = encrypted_api_key,
                 request = request,
+                prompt = prompt,
             )
             api_monitor.set_reply(monitor_id, _external_transcript_preview(response))
         return response
@@ -28075,6 +28078,7 @@ async def openai_audio_transcriptions(
                 device = device,
                 source_path = path,
                 timestamps = bool(granularities),
+                prompt = prompt,
             )
         finally:
             if path is not None:
@@ -29031,6 +29035,10 @@ async def _transcribe_audio_result(
         transcribe = functools.partial(transcribe, context_length = context_length, prompt = prompt)
     elif serving_engine == "gguf" and timestamps:
         transcribe = functools.partial(transcribe, timestamps = True)
+    if prompt and serving_engine == "transformers":
+        transcribe = functools.partial(transcribe, prompt = prompt)
+    elif prompt and serving_engine != "mtmd":
+        logger.info("STT engine %s takes no prompt; transcribing without it", serving_engine)
     cancel_event = threading.Event() if request is not None or on_progress is not None else None
     disconnect_watcher = (
         asyncio.create_task(_await_stt_disconnect_then_cancel(request, sidecar, cancel_event))
