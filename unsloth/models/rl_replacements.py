@@ -7291,6 +7291,13 @@ def _unsloth_grpo_head_hooked(model):
         or getattr(_module, "_global_backward_pre_hooks", None)
     ):
         return True
+    if (
+        head.__dict__.get("_unsloth_vocab_parallel")
+        and type(weight).__name__ == "DTensor"
+        and not (head._forward_hooks or head._forward_pre_hooks or head._backward_hooks)
+    ):
+        # tp_native sets head.forward, which the check below would read as a hook; this head is not hooked.
+        return False
     if "forward" in vars(head) and not hasattr(head, "_hf_hook"):
         return True
     # An active unmerged adapter on the head (fused_label_smoothing._head_not_fusable): generate() samples with it.
