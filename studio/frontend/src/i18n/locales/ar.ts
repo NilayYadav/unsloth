@@ -1629,6 +1629,7 @@ export const ar = {
       personalization: "التخصيص",
       characters: "الشخصيات",
       connections: "الاتصالات",
+      connectors: "الموصلات",
       apiKeys: "API",
       remoteLan: "الوصول عن بُعد والشبكة المحلية",
       about: "حول",

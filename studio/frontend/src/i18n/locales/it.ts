@@ -1482,6 +1482,7 @@ export const it = {
       characters: "Personaggi",
       voice: "Voce",
       connections: "Connessioni",
+      connectors: "Connettori",
       data: "Dati e archivio",
       knowledge: "Conoscenza",
       apiKeys: "API",

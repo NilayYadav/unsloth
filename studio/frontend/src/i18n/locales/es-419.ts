@@ -1770,6 +1770,7 @@ export const es419 = {
       characters: "Personajes",
       voice: "Voz",
       connections: "Conexiones",
+      connectors: "Conectores",
       data: "Datos y archivo",
       knowledge: "Conocimiento",
       apiKeys: "API",

@@ -1749,6 +1749,7 @@ export const fa = {
       characters: "شخصیت‌ها",
       voice: "صدا",
       connections: "اتصال‌ها",
+      connectors: "اتصال‌دهنده‌ها",
       data: "داده‌ها و بایگانی",
       knowledge: "دانش",
       apiKeys: "API",

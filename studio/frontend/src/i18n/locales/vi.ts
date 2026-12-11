@@ -1760,6 +1760,7 @@ export const vi = {
       characters: "Nhân vật",
       voice: "Giọng nói",
       connections: "Kết nối",
+      connectors: "Trình kết nối",
       data: "Dữ liệu & lưu trữ",
       knowledge: "Tri thức",
       apiKeys: "API",

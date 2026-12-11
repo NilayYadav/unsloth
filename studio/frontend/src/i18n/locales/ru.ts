@@ -1633,6 +1633,7 @@ export const ru = {
       personalization: "Персонализация",
       characters: "Персонажи",
       connections: "Подключения",
+      connectors: "Коннекторы",
       apiKeys: "API",
       remoteLan: "Удалённый доступ и LAN",
       about: "О программе",

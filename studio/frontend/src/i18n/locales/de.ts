@@ -1639,6 +1639,7 @@ export const de = {
       personalization: "Personalisierung",
       characters: "Charaktere",
       connections: "Verbindungen",
+      connectors: "Konnektoren",
       apiKeys: "API",
       remoteLan: "Remote & LAN",
       about: "Info",

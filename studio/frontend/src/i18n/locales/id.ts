@@ -1758,6 +1758,7 @@ export const id = {
       characters: "Karakter",
       voice: "Suara",
       connections: "Koneksi",
+      connectors: "Konektor",
       data: "Data & Arsip",
       knowledge: "Pengetahuan",
       apiKeys: "API",
