@@ -15,6 +15,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import pytest
+import typer.testing
 from typer.testing import CliRunner
 
 import unsloth_cli.commands.start as start
@@ -1252,3 +1253,215 @@ def test_vscode_warns_when_the_context_is_too_small_for_agent_mode(
 
     assert result.exit_code == 0, result.output
     assert ("--context-length 32768" in result.output) is warned
+
+
+CLAUDE_PROFILE = "00000000-0000-4000-8000-756e736c6f74"
+USER_META = '{\n  "appliedId": "11111111-2222-4333-8444-555555555555",\n  "entries": [{"id": "11111111-2222-4333-8444-555555555555", "name": "Acme"}]\n}\n'
+
+
+@pytest.fixture
+def claude_app(studio, monkeypatch):
+    root = studio["home"] / ".config" / "Claude-3p"
+    monkeypatch.setattr(start, "_claude_app_root", lambda: root)
+    monkeypatch.setitem(MODEL, "context_length", 65536)
+    studio["pids"], studio["quit"] = [], []
+    monkeypatch.setattr(start, "_claude_app_pids", lambda: list(studio["pids"]))
+
+    def run(command, **kwargs):
+        if command[0] in ("osascript", "pkill", "taskkill"):
+            studio["quit"].append(command)
+            studio["pids"].clear()
+        return start.subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(start.subprocess, "run", run)
+    monkeypatch.setattr(start, "_open_claude_app", lambda: studio.__setitem__("opened", 1))
+    studio["library"] = root / "configLibrary"
+    return studio
+
+
+def _user_meta(claude_app) -> Path:
+    meta = claude_app["library"] / "_meta.json"
+    meta.parent.mkdir(parents = True)
+    meta.write_text(USER_META)
+    return meta
+
+
+def test_claude_app_switches_the_desktop_app_while_running_and_back_on_exit(claude_app):
+    meta = _user_meta(claude_app)
+    profile = claude_app["library"] / f"{CLAUDE_PROFILE}.json"
+    seen = {}
+
+    def while_running():
+        seen["meta"] = json.loads(meta.read_text())
+        seen["profile"] = json.loads(profile.read_text())
+        seen["private"] = _private(profile)
+
+    claude_app["while_running"] = while_running
+
+    result = CliRunner().invoke(start.start_app, ["claude", "--app"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["meta"]["appliedId"] == CLAUDE_PROFILE
+    assert [e["name"] for e in seen["meta"]["entries"]] == ["Acme", "Unsloth"]
+    assert seen["profile"]["inferenceProvider"] == "gateway"
+    assert seen["profile"]["inferenceGatewayBaseUrl"] == BASE
+    assert seen["profile"]["inferenceGatewayApiKey"] == APP_KEY
+    assert seen["profile"]["inferenceModels"] == [
+        {"name": "claude-unsloth", "labelOverride": MODEL["id"]}
+    ]
+    assert seen["profile"]["modelDiscoveryEnabled"] is False
+    assert "disableDeploymentModeChooser" not in seen["profile"]
+    assert seen["private"]
+    assert claude_app["opened"] == 1
+    assert meta.read_text() == USER_META
+    assert not profile.exists()
+    assert ("DELETE", f"{BASE}/api/auth/api-keys/7", None) in claude_app["calls"]
+    assert APP_KEY not in result.output
+    assert "Switched Claude Desktop back" in result.output
+
+
+def test_claude_app_removes_a_config_library_it_created(claude_app):
+    seen = {}
+    claude_app["while_running"] = lambda: seen.update(
+        files = sorted(os.listdir(claude_app["library"]))
+    )
+
+    assert CliRunner().invoke(start.start_app, ["claude", "--app"]).exit_code == 0
+
+    assert seen["files"] == [f"{CLAUDE_PROFILE}.json", "_meta.json"]
+    assert not claude_app["library"].exists()
+
+
+def test_claude_app_quits_claude_before_writing_and_before_restoring(claude_app, monkeypatch):
+    meta = _user_meta(claude_app)
+    claude_app["pids"].append(4242)
+    monkeypatch.setattr(typer.testing._NamedTextIOWrapper, "isatty", lambda self: True)
+
+    def while_running():
+        claude_app["pids"].append(4243)
+        claude_app["quit"].clear()
+
+    claude_app["while_running"] = while_running
+
+    result = CliRunner().invoke(start.start_app, ["claude", "--app"], input = "y\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Quit it to switch it to Unsloth?" in result.output
+    assert claude_app["quit"], "Claude was not quit before switching back"
+    assert meta.read_text() == USER_META
+
+
+def test_claude_app_never_writes_while_claude_runs_without_a_terminal(claude_app):
+    meta = _user_meta(claude_app)
+    claude_app["pids"].append(4242)
+
+    result = CliRunner().invoke(start.start_app, ["claude", "--app"])
+
+    assert result.exit_code == 1
+    assert "Claude Desktop is open. Quit it and re-run." in result.output
+    assert meta.read_text() == USER_META
+    assert not (claude_app["library"] / f"{CLAUDE_PROFILE}.json").exists()
+    assert claude_app["minted"] == 0
+    assert claude_app["quit"] == []
+
+
+def test_claude_app_recovers_only_when_app_is_passed(claude_app, monkeypatch, tmp_path):
+    meta = _user_meta(claude_app)
+    with monkeypatch.context() as crash:
+        crash.setattr(start, "_switch_claude_app_back", lambda *args: [])
+        assert CliRunner().invoke(start.start_app, ["claude", "--app"]).exit_code == 0
+    state_path = tmp_path / "agents" / "app" / "claude.json"
+    state = json.loads(state_path.read_text())
+    state["owner"] = {"pid": 2**22 + 4321, "started": 1.0}
+    state_path.write_text(json.dumps(state))
+    claude_app["pids"].append(4242)
+    claude_app["quit"].clear()
+
+    plain = CliRunner().invoke(start.start_app, ["claude", "--no-launch"])
+
+    assert plain.exit_code == 0, plain.output
+    assert claude_app["quit"] == []
+    assert json.loads(meta.read_text())["appliedId"] == CLAUDE_PROFILE
+    assert state_path.exists()
+
+    claude_app["pids"].clear()
+    result = CliRunner().invoke(start.start_app, ["claude", "--app"])
+
+    assert result.exit_code == 0, result.output
+    assert "did not exit cleanly" in result.output
+    assert meta.read_text() == USER_META
+    assert not (claude_app["library"] / f"{CLAUDE_PROFILE}.json").exists()
+    assert not state_path.exists()
+
+
+def test_claude_app_puts_back_only_its_own_keys_when_claude_rewrote_the_meta(claude_app):
+    meta = _user_meta(claude_app)
+    claude_app["while_running"] = lambda: meta.write_text(
+        json.dumps({**json.loads(meta.read_text()), "hybridPointer": None})
+    )
+
+    assert CliRunner().invoke(start.start_app, ["claude", "--app"]).exit_code == 0
+
+    assert json.loads(meta.read_text()) == {**json.loads(USER_META), "hybridPointer": None}
+
+
+@pytest.mark.parametrize("args", [[], ["--max-seq-length", "32768"]])
+def test_claude_app_needs_64k_context(claude_app, monkeypatch, args):
+    monkeypatch.setitem(MODEL, "context_length", 32768)
+
+    result = CliRunner().invoke(start.start_app, ["claude", "--app", *args])
+
+    assert result.exit_code == 1
+    assert "65,536" in result.output
+    assert not claude_app["library"].exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason = "creating a symlink needs admin rights on Windows")
+def test_claude_app_refuses_a_symlinked_meta(claude_app, tmp_path):
+    target = tmp_path / "dotfiles" / "meta.json"
+    target.parent.mkdir()
+    target.write_text(USER_META)
+    claude_app["library"].mkdir(parents = True)
+    (claude_app["library"] / "_meta.json").symlink_to(target)
+
+    result = CliRunner().invoke(start.start_app, ["claude", "--app"])
+
+    assert result.exit_code == 1
+    assert "symlink" in result.output
+    assert target.read_text() == USER_META
+    assert not (claude_app["library"] / f"{CLAUDE_PROFILE}.json").exists()
+    assert claude_app["minted"] == 0
+
+
+def test_claude_app_refuses_a_meta_it_cannot_parse(claude_app):
+    claude_app["library"].mkdir(parents = True)
+    (claude_app["library"] / "_meta.json").write_text("{not json")
+
+    result = CliRunner().invoke(start.start_app, ["claude", "--app"])
+
+    assert result.exit_code == 1
+    assert "Couldn't parse" in result.output
+    assert sorted(os.listdir(claude_app["library"])) == ["_meta.json"]
+
+
+@pytest.mark.parametrize(
+    "platform, name, parts",
+    [
+        ("darwin", "posix", ["Library", "Application Support", "Claude-3p"]),
+        ("linux", "posix", [".config", "Claude-3p"]),
+        ("win32", "nt", ["AppData", "Local", "Claude-3p"]),
+    ],
+)
+def test_claude_app_profile_folder_per_platform(studio, monkeypatch, platform, name, parts):
+    if os.name != name:
+        pytest.skip("paths of another OS family")
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising = False)
+    monkeypatch.setattr(start.sys, "platform", platform)
+
+    assert start._claude_app_root() == studio["home"].joinpath(*parts)
+
+
+def test_claude_app_takes_no_claude_code_flags(studio):
+    for args in (["--app", "--lean"], ["--app", "--as-subagent"], ["--app", "--resume"]):
+        result = CliRunner().invoke(start.start_app, ["claude", *args])
+        assert result.exit_code == 1, args
