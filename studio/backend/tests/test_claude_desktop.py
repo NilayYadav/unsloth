@@ -71,10 +71,22 @@ def test_windows_only_updates_the_profile_shared_with_the_cli(tmp_path, monkeypa
 
 def test_windows_launcher_handles_msix_and_squirrel(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    package = tmp_path / "WindowsApps" / "Claude_test"
-    monkeypatch.setattr(cda.native, "windows_package", lambda: package)
+    monkeypatch.setattr(sys, "platform", "win32")
+    calls = []
+
+    def query(command, **kwargs):
+        assert "PackageFamilyName" in command[-1]
+        return subprocess.CompletedProcess(command, 0, "Claude_test123\n", "")
+
+    monkeypatch.setattr(subprocess, "run", query)
+    monkeypatch.setattr(os, "startfile", calls.append, raising = False)
+    monkeypatch.setattr(
+        cda.native, "wait_for_launch", lambda launcher, processes: calls.append(launcher)
+    )
+    package = Path("shell:AppsFolder") / "Claude_test123!Claude"
     assert cda.app_path("win32") == package
-    assert "shell:AppsFolder" in cda.native.windows_command(package)[-1]
+    cda.open_app(package)
+    assert calls == [str(package), None]
     updater = tmp_path / "AnthropicClaude" / "Update.exe"
     _write(updater, "")
     assert cda.app_path("win32") == updater

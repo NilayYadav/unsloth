@@ -18,15 +18,22 @@ from typing import Optional
 def windows_package() -> Optional[Path]:
     """MSIX apps launch through their registered identity, even with no readable exe."""
     result = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", "(Get-AppxPackage -Name Claude).InstallLocation"],
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "(Get-AppxPackage -Name Claude).PackageFamilyName",
+        ],
         capture_output = True,
         text = True,
         timeout = 15,
         check = True,
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    location = result.stdout.strip()
-    return Path(location) if location else None
+    family = result.stdout.strip()
+    if not family.startswith("Claude_") or not family[len("Claude_") :].isalnum():
+        return None
+    return Path("shell:AppsFolder") / f"{family}!Claude"
 
 
 def windows_command(path: Optional[Path]) -> list:
@@ -106,7 +113,7 @@ def wait_for_launch(launcher, processes) -> set:
     deadline = time.monotonic() + 20
     seen = set()
     while time.monotonic() < deadline:
-        if launcher.poll() not in (None, 0):
+        if launcher is not None and launcher.poll() not in (None, 0):
             break
         pids = set(processes())
         if seen & pids:

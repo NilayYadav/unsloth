@@ -561,6 +561,12 @@ def open_app(path: Path) -> None:
     if sys.platform == "darwin":
         command = ["/usr/bin/open", str(path)]
     elif sys.platform == "win32":
+        if path.parent == Path("shell:AppsFolder"):
+            # Activate the MSIX app through the interactive Windows shell. No child
+            # PowerShell process or copy of Studio's environment is needed.
+            os.startfile(str(path))
+            native.wait_for_launch(None, native.desktop_pids)
+            return
         command = native.windows_command(path)
     else:
         command = [str(path)]
