@@ -66,7 +66,7 @@ import {
   ComposerPositionSliderRow,
   SentAttachmentsSelect,
 } from "../components/appearance-custom-controls";
-import { ChatMenuOrderList } from "../components/chat-menu-order-list";
+import { ChatMenuOrderList, PlusMenuLookRows } from "../components/chat-menu-order-list";
 import { FirstTokenTimeoutRow } from "../components/first-token-timeout-row";
 import { GenerationStatsUpdatesRow } from "../components/generation-stats-updates-row";
 import { SettingsResetButton } from "../components/settings-reset-button";
@@ -91,6 +91,7 @@ const PLUS_MENU_SETTINGS: {
   labelKey: TranslationKey;
   icon: ReactNode;
 }[] = [
+
   {
     id: "deepResearch",
     labelKey: "settings.chat.menu.deepResearch",
@@ -347,7 +348,7 @@ export function ChatTab() {
   const navigate = useNavigate();
   const resetPlusMenu = usePlusMenuPrefsStore((state) => state.resetMenu);
   const plusMenuPristine = usePlusMenuPrefsStore((state) =>
-    plusMenuAtDefaults(state.pins, state.order),
+    plusMenuAtDefaults(state.pins, state.order, state),
   );
   const chatMenuRef = useRef<HTMLElement | null>(null);
   const scrollTarget = useSettingsDialogStore((s) => s.scrollTarget);
@@ -1017,6 +1018,7 @@ export function ChatTab() {
         ref={chatMenuRef}
         title={t("settings.chat.groups.menu.title")}
         description={t("settings.chat.menu.description")}
+        actionAlign="center"
         action={
           <SettingsResetButton
             size="sm"
@@ -1026,6 +1028,7 @@ export function ChatTab() {
           />
         }
       >
+        <PlusMenuLookRows />
         <div className="pt-3">
           <ChatMenuOrderList
           items={Object.fromEntries(
@@ -1033,7 +1036,7 @@ export function ChatTab() {
               item.id,
               { label: t(item.labelKey), icon: item.icon },
             ]),
-          ) as Record<PlusMenuItemId, { label: string; icon: ReactNode }>}
+          ) as Partial<Record<PlusMenuItemId, { label: string; icon: ReactNode }>>}
           />
         </div>
       </SettingsSection>
