@@ -554,6 +554,17 @@ _CODEX_APP_OPTION = typer.Option(
         "provider's models at a time)."
     ),
 )
+_CLAUDE_APP_OPTION = typer.Option(
+    False,
+    "--app",
+    rich_help_panel = _PANEL_SESSION,
+    help = (
+        "Open Claude Desktop on Unsloth (experimental). Requires one loaded chat model with "
+        "at least 65,536 tokens of context. On exit, quit Desktop if prompted so Unsloth "
+        "can restore your settings. On Windows, use Quit in the system tray. "
+        "Incompatible with --no-launch and --yolo."
+    ),
+)
 
 # Per-agent CLI flag for "run tools without prompting". OpenCode (native --auto is command-scoped, handled below) and OpenClaw (config-only) are absent from this prefix map.
 _YOLO_COMMAND_FLAGS = {
@@ -7614,6 +7625,9 @@ class _AppTarget(NamedTuple):
 
 
 def _app_state_path(agent: str, path: Optional[Path] = None) -> Path:
+    if agent == "claude":
+        # A Desktop library can outlive or be shared by multiple Studio homes.
+        return _claude_app_root() / ".unsloth.json"
     # One state per settings file, so another profile or config dir keeps its own backup and key.
     name = (
         agent if path is None else f"{agent}-{hashlib.sha256(str(path).encode()).hexdigest()[:12]}"
@@ -7886,18 +7900,28 @@ def _app_api_key(target: _AppTarget, base: str, explicit: Optional[str], state: 
     return answer["key"], answer["api_key"]["id"]
 
 
+def _check_app_key_source(base: str, explicit_key: Optional[str], label: str) -> None:
+    if not is_loopback_url(base) and not explicit_key:
+        if label == "Claude Desktop":
+            _fail(
+                "For a remote Studio server, pass its key explicitly with --api-key or UNSLOTH_API_KEY."
+            )
+        _fail(
+            f"{base} isn't on this machine. --app saves the key in your {label} "
+            "config, so pass the key for that server with --api-key."
+        )
+
+
 def _open_app_config(
     target: _AppTarget,
     base: str,
     explicit_key: Optional[str],
     parse = _parse_app_config,
 ) -> tuple:
-    if not is_loopback_url(base) and not explicit_key:
-        _fail(
-            f"{base} isn't on this machine. --app saves the key in your {target.label} "
-            "config, so pass the key for that server with --api-key."
-        )
-    state_path = _app_state_path(target.agent, None if target.agent == "codex" else target.path)
+    _check_app_key_source(base, explicit_key, target.label)
+    state_path = _app_state_path(
+        target.agent, None if target.agent in ("codex", "claude") else target.path
+    )
     state = _read_json_object(state_path) or {}
     if state.get("path") != str(target.path):
         state = {}
@@ -8028,8 +8052,8 @@ def _codex_app_target() -> _AppTarget:
     return _AppTarget("codex", "Codex app", path)
 
 
-_CODEX_APP_HEALTH_INTERVAL_S = 5.0
-_CODEX_APP_HEALTH_MISSES = 3
+_DESKTOP_APP_HEALTH_INTERVAL_S = 5.0
+_DESKTOP_APP_HEALTH_MISSES = 3
 
 
 def _codex_app_owner() -> dict:
@@ -8115,19 +8139,22 @@ def _open_codex_app() -> None:
     typer.echo("Open the Codex app now.")
 
 
-def _hold_codex_app(base: str) -> None:
+def _hold_desktop_app(base: str, healthy = None) -> None:
+    if healthy is None:
+        healthy = _studio_healthy
+
     def stop(signum, frame):
         raise KeyboardInterrupt
 
     previous = {}
-    for name in ("SIGTERM", "SIGHUP"):
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
         if hasattr(signal, name):
             previous[getattr(signal, name)] = signal.signal(getattr(signal, name), stop)
     try:
         misses = 0
-        while misses < _CODEX_APP_HEALTH_MISSES:
-            time.sleep(_CODEX_APP_HEALTH_INTERVAL_S)
-            misses = 0 if _studio_healthy(base) else misses + 1
+        while misses < _DESKTOP_APP_HEALTH_MISSES:
+            time.sleep(_DESKTOP_APP_HEALTH_INTERVAL_S)
+            misses = 0 if healthy(base) else misses + 1
         typer.echo(f"Unsloth at {base} stopped answering.")
     except KeyboardInterrupt:
         pass
@@ -8170,7 +8197,7 @@ def _codex_app_session(base: str, explicit_key: Optional[str], entry: dict) -> N
             "only at startup. If this command is killed instead, the next `unsloth start codex` "
             "switches the app back."
         )
-        _hold_codex_app(base)
+        _hold_desktop_app(base)
     finally:
         # A second Ctrl+C must not cut the switch back short.
         previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -8193,6 +8220,459 @@ def _check_app_flags(
 ) -> None:
     if requested and (args or as_subagent):
         _fail("--app sets up the desktop app, so it takes no agent arguments or --as-subagent.")
+
+
+_CLAUDE_APP_PROFILE = "00000000-0000-4000-8000-756e736c6f74"
+_CLAUDE_APP_MIN_CONTEXT = 65_536
+
+
+def _check_claude_app_model(base: str, key: str, entry: dict) -> None:
+    if entry.get("connection"):
+        _fail(
+            "Claude Desktop can't use a Connection model yet. Drop --app to run it in Claude Code."
+        )
+    if entry.get("task") is not None:
+        _fail(
+            f"{entry['id']} is a {entry['task']} model. Claude Desktop needs a chat model "
+            "as Studio's primary model."
+        )
+    # The label in the Desktop picker does not select a Studio slot. A named
+    # status query can describe a secondary model, so check the primary too.
+    chat = [
+        model
+        for model in _loaded_models(base, key)
+        if model.get("loaded") is not False and model.get("task") is None
+    ]
+    if len(chat) != 1:
+        _fail(
+            "Claude Desktop needs exactly one loaded chat model. Unload the other chat models "
+            "or drop --app to choose a model in Claude Code."
+        )
+    try:
+        primary = _model_status(base, key)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        if isinstance(exc, urllib.error.HTTPError) and exc.code == 403:
+            _fail(
+                "Studio denied access to /api/inference/status (403). Claude Desktop setup "
+                "needs to verify the primary model. Use --api-key with a key that can read "
+                "model status. An inference-only key can't do that."
+            )
+        _fail_request(exc, "Couldn't read Studio's model status for Claude Desktop")
+    allow_casefold = is_loopback_url(base)
+    if (
+        not isinstance(primary, dict)
+        or not _status_is_for(entry["id"], primary, allow_casefold)
+        or not _status_is_for(chat[0].get("id"), primary, allow_casefold)
+    ):
+        _fail(
+            f"Couldn't verify that {entry['id']} is the primary model for Claude Desktop. "
+            "Load it as the only chat model and re-run."
+        )
+    window = primary.get("context_length") or chat[0].get("context_length")
+    if not window or int(window) < _CLAUDE_APP_MIN_CONTEXT:
+        detail = (
+            f"has {int(window):,} tokens of context" if window else "has no reported context length"
+        )
+        _fail(
+            f"{entry['id']} {detail}. Claude Desktop needs at least {_CLAUDE_APP_MIN_CONTEXT:,}. "
+            f"Load it with --max-seq-length {_CLAUDE_APP_MIN_CONTEXT}, or pick a model with a longer context."
+        )
+
+
+def _claude_primary_matches(base: str, key: str, model_id: str) -> Optional[bool]:
+    try:
+        status = _http_json("GET", f"{base}/api/inference/status", key, timeout = 3)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    return isinstance(status, dict) and _status_is_for(model_id, status, is_loopback_url(base))
+
+
+def _claude_app_healthy(base: str, *, key: str, model_id: str) -> bool:
+    # Block requests immediately on a failed check, but tolerate a transient
+    # status outage before closing the whole Desktop session.
+    matches = _claude_primary_matches(base, key, model_id)
+    if matches is False:
+        _fail(
+            f"Studio is no longer serving {model_id} as primary. Ending the Claude Desktop session."
+        )
+    return bool(matches)
+
+
+def _claude_app_root() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Claude-3p"
+    if os.name == "nt":
+        return (
+            Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Claude-3p"
+        )
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "Claude-3p"
+
+
+def _claude_app_pids() -> list:
+    from studio.backend.utils.claude_desktop_platform import desktop_pids
+    try:
+        return desktop_pids()
+    except OSError as exc:
+        _fail(str(exc))
+
+
+def _confirm_claude_app_quit() -> None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        _fail("Claude Desktop is open. Quit it and re-run.")
+    if not typer.confirm("Claude Desktop is open. Quit it to switch it to Unsloth?", default = True):
+        _fail("Left Claude Desktop as is.")
+
+
+def _claude_linux_main_pid(pids: list) -> Optional[int]:
+    from studio.backend.utils.claude_desktop_platform import linux_main_pid
+    return linux_main_pid(pids)
+
+
+def _quit_claude_app(ask: bool, launched: Optional[set] = None) -> bool:
+    pids = _claude_app_pids()
+    if not pids:
+        return True
+    if launched is not None:
+        # Electron helpers can come and go. Only target processes we saw at
+        # launch, never a new Desktop instance opened after the original quit.
+        if sys.platform == "darwin" and not launched.issuperset(pids):
+            return False  # AppleScript quits by bundle ID, not PID.
+        pids = [pid for pid in pids if pid in launched]
+        if not pids:
+            return False
+    if ask:
+        _confirm_claude_app_quit()
+    if sys.platform == "darwin":
+        typer.echo("If Claude Desktop is still working, confirm Quit in the app when you're ready.")
+        command = ["osascript", "-e", 'quit app id "com.anthropic.claudefordesktop"']
+    elif os.name == "nt":
+        command = ["taskkill", *(arg for pid in pids for arg in ("/PID", str(pid)))]
+    else:
+        pid = _claude_linux_main_pid(pids)
+        if pid is None:
+            return not _claude_app_pids()
+        command = ["kill", "-TERM", str(pid)]
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(command, capture_output = True, timeout = 30)
+    # A normal Windows close can leave Claude running in the notification
+    # area. Give the user a chance to quit it before abandoning restoration.
+    tray = os.name == "nt"
+    deadline = time.monotonic() + (120 if tray else 45)
+    while time.monotonic() < deadline:
+        if not _claude_app_pids():
+            return True
+        if tray:
+            typer.echo(
+                "Waiting for Claude Desktop to quit. If the window closed, right-click "
+                "Claude in the Windows system tray and choose Quit. Keeping the current "
+                "settings until Desktop exits."
+            )
+            tray = False
+        time.sleep(0.5)
+    return False
+
+
+def _open_claude_app() -> set:
+    from studio.backend.utils import claude_desktop_platform as native
+
+    if sys.platform == "darwin":
+        command = ["open", "-b", "com.anthropic.claudefordesktop"]
+    elif os.name == "nt":
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        squirrel = local / "AnthropicClaude" / "Update.exe"
+        command = native.windows_command(squirrel if squirrel.exists() else None)
+    else:
+        command = ["claude-desktop"]
+    try:
+        launcher = subprocess.Popen(
+            command,
+            stdin = subprocess.DEVNULL,
+            stdout = subprocess.DEVNULL,
+            stderr = subprocess.DEVNULL,
+            start_new_session = True,
+            env = native.desktop_env(os.environ),
+        )
+    except OSError:
+        _fail("Couldn't open Claude Desktop. Check that it is installed and re-run.")
+    try:
+        return native.wait_for_launch(launcher, _claude_app_pids)
+    except OSError as exc:
+        _fail(str(exc))
+
+
+def _restore_claude_meta(path: Path, text: str, before: Optional[str]) -> str:
+    """Undo our library entry without undoing edits to other profiles."""
+    old = _load_app_config(path, before)
+    current = _parse_app_config(path, text)
+    entries = current.get("entries", [])
+    if not isinstance(entries, list):
+        _fail(f"Couldn't restore {path}: expected a list of Claude Desktop profiles.")
+    kept = [e for e in entries if not (isinstance(e, dict) and e.get("id") == _CLAUDE_APP_PROFILE)]
+    updates = []
+    if kept != entries:
+        for index, item in enumerate(old.get("entries") or []):
+            if isinstance(item, dict) and item.get("id") == _CLAUDE_APP_PROFILE:
+                kept.insert(index, item)
+        updates.append((("entries",), kept if kept or "entries" in old else _APP_DELETE))
+    if current.get("appliedId") == _CLAUDE_APP_PROFILE:
+        previous = old.get("appliedId", _APP_DELETE)
+        if previous and not any(isinstance(e, dict) and e.get("id") == previous for e in kept):
+            previous = _APP_DELETE
+        updates.append((("appliedId",), previous))
+    return _set_app_values(text, path, updates)
+
+
+def _legacy_claude_app_state_path() -> Path:
+    return _agents_config_root() / "app" / "claude.json"
+
+
+@contextlib.contextmanager
+def _claim_claude_desktop():
+    """Publish CLI ownership to Studio while both CLI locks are held.
+
+    Studio (#21701, #21878) recognizes a live owner with a nonempty files
+    map. Only the CLI owns recovery, so we reference its private journal
+    without giving Studio any profile edits or credentials to restore.
+    """
+    path = _agents_config_root() / "app" / "claude-desktop.json"
+    files = {str(_app_state_path("claude")): {}}
+    busy = "Claude Desktop is managed by Studio. Disconnect it in Settings → Agents first."
+    old = _read_app_file(path)
+    if old is not None:
+        record = _parse_app_config(path, old)
+        owner = record.get("owner")
+        if (
+            record.get("cli_journal") != 1
+            or record.get("files") != files
+            or not isinstance(owner, dict)
+            or owner.get("kind") != "cli"
+            or _codex_app_owner_alive(owner)
+        ):
+            _fail(busy)
+        path.unlink(missing_ok = True)
+    meta = _claude_app_library() / "_meta.json"
+    # A different Studio home can still be using this same Desktop library.
+    if (
+        _parse_app_config(meta, _read_app_file(meta)).get("appliedId")
+        == "00000000-0000-4000-8000-00000000051a"
+    ):
+        _fail(busy)
+    owner = {**_codex_app_owner(), "kind": "cli"}
+    claim = json.dumps({"cli_journal": 1, "owner": owner, "files": files})
+    # Publish a complete record without replacing a concurrent Studio switch.
+    with tempfile.TemporaryDirectory(dir = path.parent) as tmp:
+        pending = Path(tmp) / path.name
+        _write_app_file(pending, claim)
+        try:
+            os.link(pending, path)
+        except FileExistsError:
+            _fail(busy)
+        except OSError as exc:
+            _fail(f"Couldn't reserve Claude Desktop at {path}: {exc}")
+    try:
+        yield
+    finally:
+        if _read_app_file(path) == claim:
+            path.unlink(missing_ok = True)
+
+
+def _claude_app_library() -> Path:
+    library = _claude_app_root() / "configLibrary"
+    if library.is_symlink():
+        _fail(f"{library} is a symlink. Unsloth cannot lock the target library safely.")
+    return library
+
+
+def _switch_claude_app_back(
+    state_path: Path,
+    state: dict,
+    launched: Optional[set] = None,
+) -> None:
+    try:
+        # Claude saves settings when it quits. Writing now would let it overwrite
+        # the restored library later, so leave the recovery record intact.
+        if launched is not None and not _quit_claude_app(ask = False, launched = launched):
+            _fail(
+                "Claude Desktop is still open. Quit it and re-run `unsloth start claude --app` to restore your settings."
+            )
+        library = _claude_app_library()
+        for path in (library / f"{_CLAUDE_APP_PROFILE}.json", library / "_meta.json"):
+            saved = state["files"][str(path)]
+            text, restored = _read_app_file(path), saved["before"]
+            if text == restored:
+                continue
+            if path.name == "_meta.json" and text != saved["after"]:
+                if text is None:
+                    continue
+                restored = _restore_claude_meta(path, text, restored)
+            if restored is None:
+                path.unlink(missing_ok = True)
+                with contextlib.suppress(OSError):
+                    path.parent.rmdir()
+            elif restored != text:
+                _write_app_file(path, restored)
+                if saved.get("mode") is not None:
+                    os.chmod(path, saved["mode"])
+    finally:
+        # The same URL and numeric key ID can refer to a different Studio
+        # database now. Legacy records lived inside the issuing Studio home.
+        same_studio = state.get("agents_root") == str(_agents_config_root().resolve()) or (
+            "agents_root" not in state and state_path == _legacy_claude_app_state_path()
+        )
+        if state.get("key_id") is not None and (
+            not same_studio or not _revoke_app_key(state["base"], state["key_id"])
+        ):
+            with contextlib.suppress(OSError):
+                typer.echo(
+                    "Couldn't revoke the app's key. Delete 'Claude Desktop' in the original "
+                    "Unsloth Studio home under Settings → API.",
+                    err = True,
+                )
+    state_path.unlink(missing_ok = True)
+
+
+def _recover_claude_app() -> Optional[dict]:
+    library = _claude_app_library()
+    profile, meta = str(library / f"{_CLAUDE_APP_PROFILE}.json"), str(library / "_meta.json")
+    legacy = _legacy_claude_app_state_path()
+    for state_path in (_app_state_path("claude"), legacy):
+        if state_path.is_symlink():
+            _fail(f"Refusing to recover Claude Desktop from a symlink at {state_path}.")
+        if not state_path.exists():
+            continue
+        state = _read_json_object(state_path)
+        error = f"Couldn't read {state_path}. Repair the Desktop recovery file before continuing."
+        if not state or not isinstance(state.get("path"), str):
+            _fail(error)
+        if state_path == legacy and state["path"] != profile:
+            # A different XDG_CONFIG_HOME owns this legacy backup and its lock.
+            continue
+        files = state.get("files")
+        key_id = state.get("key_id")
+        if (
+            state["path"] != profile
+            or not isinstance(files, dict)
+            or set(files) != {profile, meta}
+            or not isinstance(state.get("base"), str)
+            or (key_id is not None and (type(key_id) is not int or key_id <= 0))
+        ):
+            _fail(error)
+        for saved in files.values():
+            if not isinstance(saved, dict) or "before" not in saved:
+                _fail(error)
+            if saved["before"] is not None and not isinstance(saved["before"], str):
+                _fail(error)
+            mode = saved.get("mode")
+            if mode is not None and (type(mode) is not int or not 0 <= mode <= 0o777):
+                _fail(error)
+        if not isinstance(files[meta].get("after"), str):
+            _fail(error)
+        if _codex_app_owner_alive(state.get("owner")):
+            return state
+        if not _quit_claude_app(ask = True):
+            _fail("Couldn't quit Claude Desktop. Quit it and re-run.")
+        _switch_claude_app_back(state_path, state)
+        typer.echo(
+            "Switched Claude Desktop back from an earlier `unsloth start claude --app` that did not "
+            "exit cleanly."
+        )
+    return None
+
+
+def _claude_app_session(base: str, explicit_key: Optional[str], entry: dict) -> None:
+    from unsloth_cli._claude_desktop_gateway import Gateway
+
+    library = _claude_app_library()
+    target = _AppTarget("claude", "Claude Desktop", library / f"{_CLAUDE_APP_PROFILE}.json")
+    meta_path = library / "_meta.json"
+    state, key_id = {}, None
+    saved = False
+    launched = None
+    gateway = None
+    try:
+        if not _quit_claude_app(ask = True):
+            _fail("Couldn't quit Claude Desktop. Quit it and re-run.")
+        meta_text = _read_app_file(meta_path)
+        entries = _parse_app_config(meta_path, meta_text).get("entries", [])
+        if not isinstance(entries, list):
+            _fail(f"Expected a list of Claude Desktop profiles in {meta_path}.")
+        entries = [
+            e for e in entries if not (isinstance(e, dict) and e.get("id") == _CLAUDE_APP_PROFILE)
+        ]
+        state_path, state, profile_text, key, key_id = _open_app_config(target, base, explicit_key)
+        try:
+            gateway = Gateway(
+                base,
+                key,
+                entry["id"],
+                lambda: bool(_claude_primary_matches(base, key, entry["id"])),
+            )
+            gateway.start()
+        except (OSError, RuntimeError) as exc:
+            _fail(f"Couldn't start the local Claude Desktop gateway: {exc}")
+        profile = {
+            "deploymentDisplayName": "Unsloth",
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": gateway.base_url,
+            "inferenceGatewayApiKey": gateway.token,
+            "inferenceGatewayAuthScheme": "bearer",
+            "inferenceModels": [{"name": gateway.route, "labelOverride": entry["id"]}],
+            "modelDiscoveryEnabled": False,
+            "inferenceStreamIdleTimeoutSec": 1800,
+        }
+        updates = [
+            (("appliedId",), _CLAUDE_APP_PROFILE),
+            (("entries",), [*entries, {"id": _CLAUDE_APP_PROFILE, "name": "Unsloth"}]),
+        ]
+        meta_after = _set_app_values(meta_text, meta_path, updates)
+        # Recovery needs the key ID for revocation, never a copy of the new key.
+        new_state = {
+            "path": str(target.path),
+            "agents_root": str(_agents_config_root().resolve()),
+            "base": base,
+            "key_id": key_id,
+            "owner": _codex_app_owner(),
+            "files": {
+                str(target.path): {"before": profile_text, "mode": _app_file_mode(target.path)},
+                str(meta_path): {
+                    "before": meta_text,
+                    "after": meta_after,
+                    "mode": _app_file_mode(meta_path),
+                },
+            },
+        }
+        # Publish the entire recovery record atomically before either library file.
+        _write_app_file(state_path, json.dumps(new_state, indent = 2) + "\n")
+        saved = True
+        _write_app_file(target.path, json.dumps(profile, indent = 2) + "\n")
+        _write_app_file(meta_path, meta_after)
+        launched = set()  # A failed launch gives us no process we can safely quit.
+        launched = _open_claude_app()
+        typer.echo(
+            f"Opened Claude Desktop with an Unsloth profile for {entry['id']} at {base}. "
+            "If prompted, choose Continue. Before sending prompts, verify that Desktop shows "
+            "Unsloth and the selected model. Keep this model primary in Studio throughout the session. "
+            "Press Ctrl+C to restore your settings. After an interrupted session, re-run "
+            "`unsloth start claude --app` to restore them."
+        )
+        _hold_desktop_app(
+            base, healthy = functools.partial(_claude_app_healthy, key = key, model_id = entry["id"])
+        )
+    finally:
+        previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            if gateway is not None:
+                with contextlib.suppress(OSError):
+                    gateway.stop()
+            if saved:
+                _switch_claude_app_back(state_path, new_state, launched)
+                with contextlib.suppress(OSError):
+                    typer.echo("Switched Claude Desktop back.")
+            else:
+                _revoke_new_app_key(base, key_id, state)
+        finally:
+            signal.signal(signal.SIGINT, previous_sigint)
+            _shutdown_auto_served()
 
 
 def _opencode_app_target(
@@ -8651,10 +9131,47 @@ def claude(
     lean: bool = _LEAN_OPTION,
     as_subagent: bool = _AS_SUBAGENT_OPTION,
     auto_route: bool = _AUTO_ROUTE_OPTION,
+    app: bool = _CLAUDE_APP_OPTION,
 ):
     """Point Claude Code at the running Unsloth server and start it."""
     # Route a leading `org/name` positional to --model; forward the rest to the agent.
     model, ctx.args[:] = _consume_positional_model(model, ctx.args)
+    _check_app_flags(app, ctx.args, as_subagent or auto_route)
+    if app and (not launch or yolo or lean):
+        _fail("--app cannot be combined with --no-launch, --yolo or --lean.")
+    if app and 0 < max_seq_length < _CLAUDE_APP_MIN_CONTEXT:
+        _fail(
+            f"Claude Desktop needs at least {_CLAUDE_APP_MIN_CONTEXT:,} tokens of context. "
+            f"Re-run with --max-seq-length {_CLAUDE_APP_MIN_CONTEXT}."
+        )
+    if app:
+        from studio.backend.utils.claude_desktop_policy import policy_error
+
+        error = policy_error()
+        if error:
+            _fail(error)
+        configured = os.environ.get("UNSLOTH_STUDIO_URL")
+        if configured:
+            _check_app_key_source(configured, api_key, "Claude Desktop")
+        # Protect the shared Desktop library and any pre-migration Studio record.
+        for lock in (
+            _claude_app_root() / ".unsloth.lock",
+            _legacy_claude_app_state_path().with_suffix(".lock"),
+        ):
+            if lock.is_symlink():
+                _fail(f"Refusing to lock Claude Desktop through a symlink at {lock}.")
+            lock.parent.mkdir(parents = True, exist_ok = True, mode = 0o700)
+            if not ctx.with_resource(_locked_file(lock, blocking = False)):
+                _fail(
+                    "Another session is using Claude Desktop. Disconnect it in Studio or stop the other `unsloth start claude --app` first."
+                )
+        ctx.with_resource(_claim_claude_desktop())
+        running = _recover_claude_app()
+        if running is not None:
+            _fail(
+                "Claude Desktop is already on Unsloth for another `unsloth start claude --app` "
+                f"(PID {running['owner']['pid']}). Stop that one first."
+            )
     # The route gate is a hook the Windows claude cannot run from WSL, so its own tools would stay on.
     if auto_route and _wsl_windows_executable(["claude"]):
         _fail("--auto-route needs claude installed inside WSL, not the Windows claude.")
@@ -8725,7 +9242,7 @@ def claude(
         )
 
     context_check = None
-    if max_seq_length > 0 and not as_subagent:
+    if max_seq_length > 0 and not as_subagent and not app:
         # Before the load, which would evict the resident model only for this to refuse.
         context_check = _early_context_check(
             model,
@@ -8735,7 +9252,7 @@ def claude(
                 loaded = False,
             ),
         )
-    _require_agent_for_launch("claude", install_hint, launch)
+    _require_agent_for_launch("claude", install_hint, launch and not app)
     server_options = ServerOptions(
         enable_tools = enable_tools,
         tool_call_healing = tool_call_healing,
@@ -8748,7 +9265,8 @@ def claude(
         min_p = min_p,
         repetition_penalty = repetition_penalty,
         presence_penalty = presence_penalty,
-        carried = _ALL_REQUEST_FIELDS,
+        # The app reads no per-launch flags, so the server applies them.
+        carried = frozenset() if app else _ALL_REQUEST_FIELDS,
     )
     base, key, entry = _connect(
         api_key,
@@ -8769,11 +9287,20 @@ def claude(
     try:
         if not entry.get("connection"):
             _require_gguf_for_agent(_CLAUDE_GGUF_AGENT, base, key, entry["id"])
-        if not as_subagent:
+        if app:
+            # Check the resolved server and accepted key before asking Desktop to quit.
+            desktop_key = api_key if api_key == key else None
+            _check_app_key_source(base, desktop_key, "Claude Desktop")
+            _check_claude_app_model(base, key, entry)
+        elif not as_subagent:
             check_context(entry)
     except BaseException:
         _shutdown_auto_served()
         raise
+    if app:
+        # An auto-started server may have rejected an exported key. In that case
+        # mint a dedicated Desktop key, never persist the CLI's fallback key.
+        return _claude_app_session(base, desktop_key, entry)
     model_id = entry["id"]
     if as_subagent:
         subagent_id = (

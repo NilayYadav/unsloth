@@ -14,6 +14,8 @@ Object.assign(globalThis, { window: new EventTarget() });
 
 const Input = () => null;
 let slots: { value: unknown }[] = [];
+let refSlots: { current: unknown }[] = [];
+let refCursor = 0;
 let cursor = 0;
 let mounting = false;
 let puts: Record<string, unknown>[] = [];
@@ -22,11 +24,16 @@ let hold: Promise<void> | null = null;
 
 const react = {
   useState<T>(initial: T) {
-    const slot = (slots[cursor++] ??= { value: initial });
+    slots[cursor] ??= { value: initial };
+    const slot = slots[cursor++];
     return [slot.value, (next: T) => { slot.value = next; }];
   },
   useEffect(effect: () => void) {
     if (mounting) effect();
+  },
+  useRef<T>(initial: T) {
+    refSlots[refCursor] ??= { current: initial };
+    return refSlots[refCursor++];
   },
 };
 
@@ -39,6 +46,9 @@ const section = loadWithStubs<typeof SectionModule>(
     "@/components/ui/input": { Input },
     "@/components/ui/switch": { Switch: () => null },
     "@/i18n": { useT: () => (key: string) => key },
+    "./idle-draft": await import(
+      "../src/features/settings/components/idle-draft.ts"
+    ),
     "@/lib/utils": { cn: (...values: unknown[]) => values.filter(Boolean).join(" ") },
     "../api/openai-auto-switch": {
       AUTO_SWITCH_UPDATED_EVENT: "settings-updated",
@@ -49,6 +59,7 @@ const section = loadWithStubs<typeof SectionModule>(
         stored = { ...stored, ...update };
         return { ...stored };
       },
+      subscribeOpenAIAutoSwitchSettings: () => () => {},
     },
     "./settings-row": { SettingsRow: () => null },
     "./settings-section": { SettingsSection: () => null },
@@ -71,8 +82,10 @@ function walk(node: unknown, found: StubElement[] = []): StubElement[] {
 
 function mount(component: (props: Record<string, never>) => unknown) {
   slots = [];
+  refSlots = [];
   const render = () => {
     cursor = 0;
+    refCursor = 0;
     return walk(component({}));
   };
   mounting = true;

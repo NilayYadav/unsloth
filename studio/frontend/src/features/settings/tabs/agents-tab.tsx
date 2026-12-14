@@ -23,6 +23,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { fetchDeviceType, usePlatformStore } from "@/config/env";
+import { ClaudeDesktopSection } from "../components/claude-desktop-section";
 import {
   type BackendModelDetails,
   type GgufVariantDetail,
@@ -1080,6 +1081,8 @@ export function AgentsTab() {
         {t("settings.agents.intro")}
       </p>
 
+      <ClaudeDesktopSection />
+
       {/* Shared track + pill selector. The legend is sr-only: the two shell
           names already say what the control picks. */}
       <fieldset className="flex min-w-0">
@@ -1337,7 +1340,7 @@ export function AgentsTab() {
                 </span>
               </div>
               <Select
-                value={selectedVariant ?? undefined}
+                value={selectedVariant ?? ""}
                 onValueChange={(variant) => {
                   chosenVariant.current = { model: selectedModel, variant };
                   setSelectedVariant(variant);
