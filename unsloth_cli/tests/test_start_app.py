@@ -1716,6 +1716,22 @@ def test_claude_app_cleanup_failure_preserves_recovery_and_revokes_key(
         assert meta.read_text() == "{invalid"
 
 
+@pytest.mark.skipif(os.name != "nt", reason = "Windows readers block replacement")
+def test_windows_profile_replace_waits_for_a_reader(tmp_path):
+    import threading
+
+    path = tmp_path / "_meta.json"
+    path.write_bytes(b"old")
+    with path.open("rb") as reader:
+        release = threading.Timer(0.12, reader.close)
+        release.start()
+        try:
+            start._write_app_file(path, "new")
+        finally:
+            release.join()
+    assert path.read_bytes() == b"new"
+
+
 def test_claude_app_launcher_reports_only_persistent_processes(studio, monkeypatch):
     from types import SimpleNamespace
 

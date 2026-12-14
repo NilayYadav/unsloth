@@ -446,7 +446,7 @@ def restore_profile(files: dict, writer: Callable) -> list:
         _restore_keys(config, record, notes, path)
         original = record.get("original")
         if original is None and (not config or config == {"entries": []}):
-            path.unlink(missing_ok = True)
+            native.profile_io(path.unlink, missing_ok = True)
         elif _same(original, config):
             if read_text(path) != original:
                 writer(path, original)
@@ -1628,7 +1628,7 @@ def write_file(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        native.profile_io(os.replace, temp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp)

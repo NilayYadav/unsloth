@@ -743,6 +743,49 @@ def test_abort_undoes_a_half_done_switch(tmp_path):
     assert not targets.normal_configs[0].with_name(cda.CONFIG_NAME + cda.BACKUP_SUFFIX).exists()
 
 
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_profile_replace_retries_a_transient_windows_lock(tmp_path, monkeypatch, winerror):
+    path = tmp_path / "_meta.json"
+    path.write_bytes(b"old")
+    replace = os.replace
+    calls = []
+
+    def locked_once(src, dest):
+        calls.append(src)
+        assert path.read_bytes() == b"old"
+        if len(calls) == 1:
+            error = PermissionError("locked")
+            error.winerror = winerror
+            raise error
+        return replace(src, dest)
+
+    monkeypatch.setattr(os, "replace", locked_once)
+    cda.write_file(path, "new")
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert path.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("winerror, attempts", [(5, 6), (2, 1), (None, 1)])
+def test_profile_replace_persistent_failure_preserves_original(
+    tmp_path, monkeypatch, winerror, attempts
+):
+    from unittest.mock import Mock
+
+    path = tmp_path / "_meta.json"
+    path.write_bytes(b"old")
+    error = PermissionError("locked")
+    if winerror is not None:
+        error.winerror = winerror
+    replace = Mock(side_effect = error)
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(cda.native.time, "sleep", lambda delay: None)
+    with pytest.raises(PermissionError):
+        cda.write_file(path, "new")
+    assert replace.call_count == attempts
+    assert path.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_write_file_refuses_a_symlink(tmp_path):
     real = tmp_path / "real.json"
     real.write_text("{}")

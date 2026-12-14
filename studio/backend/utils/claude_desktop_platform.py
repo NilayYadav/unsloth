@@ -15,6 +15,22 @@ import time
 from typing import Optional
 
 
+def profile_io(operation, *args, **kwargs):
+    """Retry a Windows rename or deletion while a reader briefly holds the file.
+
+    Windows can report access denied as well as a sharing or lock violation. Keep
+    the existing file intact and propagate a persistent failure to the caller.
+    """
+    for delay in (0.025, 0.05, 0.1, 0.2, 0.4):
+        try:
+            return operation(*args, **kwargs)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+    return operation(*args, **kwargs)
+
+
 def windows_package() -> Optional[Path]:
     """MSIX apps launch through their registered identity, even with no readable exe."""
     result = subprocess.run(

@@ -7665,7 +7665,11 @@ def _write_app_file(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        if os.name == "nt":
+            from studio.backend.utils.claude_desktop_platform import profile_io
+            profile_io(os.replace, temp, path)
+        else:
+            os.replace(temp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp)
@@ -8488,6 +8492,7 @@ def _switch_claude_app_back(
     state: dict,
     launched: Optional[set] = None,
 ) -> None:
+    from studio.backend.utils.claude_desktop_platform import profile_io
     try:
         # Claude saves settings when it quits. Writing now would let it overwrite
         # the restored library later, so leave the recovery record intact.
@@ -8506,7 +8511,7 @@ def _switch_claude_app_back(
                     continue
                 restored = _restore_claude_meta(path, text, restored)
             if restored is None:
-                path.unlink(missing_ok = True)
+                profile_io(path.unlink, missing_ok = True)
                 with contextlib.suppress(OSError):
                     path.parent.rmdir()
             elif restored != text:
@@ -8528,7 +8533,7 @@ def _switch_claude_app_back(
                     "Unsloth Studio home under Settings → API.",
                     err = True,
                 )
-    state_path.unlink(missing_ok = True)
+    profile_io(state_path.unlink, missing_ok = True)
 
 
 def _recover_claude_app() -> Optional[dict]:
