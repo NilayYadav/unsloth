@@ -560,6 +560,7 @@ from routes.systemone import MCP_PATH as DECISIONS_MCP_PATH, RequireStudioAuth
 from routes.systemone import router as systemone_router
 from routes.prompts import router as prompts_router
 from routes.scheduled_tasks import router as scheduled_tasks_router
+from routes.telegram import router as telegram_router
 from routes.characters import chats_router as character_chats_router
 from routes.characters import personas_router
 from routes.characters import router as characters_router
@@ -1151,6 +1152,14 @@ async def lifespan(app: FastAPI):
     app.state.scheduled_task_scheduler = ScheduledTaskScheduler(app)
     app.state.scheduled_task_scheduler.start()
 
+    from core.telegram_channel import TelegramChannel
+
+    app.state.telegram_channel = TelegramChannel(app)
+    try:
+        await app.state.telegram_channel.reload()
+    except Exception as exc:
+        _lifespan_log.warning("Telegram channel failed to start: %s", exc)
+
     from core.inference.chat_generation_runs import ChatGenerationSupervisor
 
     app.state.chat_generation_supervisor = ChatGenerationSupervisor(app)
@@ -1283,6 +1292,10 @@ async def lifespan(app: FastAPI):
     _scheduled_task_scheduler = getattr(app.state, "scheduled_task_scheduler", None)
     if _scheduled_task_scheduler is not None:
         await _scheduled_task_scheduler.stop()
+
+    _telegram_channel = getattr(app.state, "telegram_channel", None)
+    if _telegram_channel is not None:
+        await _telegram_channel.stop()
 
     _chat_generation_supervisor = getattr(app.state, "chat_generation_supervisor", None)
     if _chat_generation_supervisor is not None:
@@ -2420,6 +2433,7 @@ app.include_router(skills_router, prefix = "/api/skills", tags = ["skills"])
 app.include_router(computer_use_router, prefix = "/api/computer-use", tags = ["computer-use"])
 app.include_router(prompts_router, prefix = "/api/prompts", tags = ["prompts"])
 app.include_router(scheduled_tasks_router, prefix = "/api/scheduled-tasks", tags = ["scheduled-tasks"])
+app.include_router(telegram_router, prefix = "/api/telegram", tags = ["telegram"])
 # Before characters_router, whose /{character_id} would otherwise match "personas" and "chats".
 app.include_router(personas_router, prefix = "/api/characters/personas", tags = ["characters"])
 app.include_router(character_chats_router, prefix = "/api/characters/chats", tags = ["characters"])
