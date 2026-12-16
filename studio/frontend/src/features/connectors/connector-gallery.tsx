@@ -2,12 +2,14 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { useT } from "@/i18n";
+import "@/i18n/en/surfaces";
 import { cn } from "@/lib/utils";
 import { ChevronRightIcon, PlusIcon, SearchXIcon } from "lucide-react";
 import type { ConnectorEntry } from "./api";
 import { ConnectorLogo } from "./connector-layout";
-import { buildConnectorGallery, googleWorkspaceMatches } from "./connector-model";
+import { buildConnectorGallery, googleWorkspaceMatches, telegramMatches } from "./connector-model";
 import { GOOGLE_WORKSPACE_ID } from "./google-workspace";
+import { TELEGRAM_ID } from "./telegram";
 
 function Tile({ id, label, description, onClick }: {
   id: string;
@@ -40,13 +42,15 @@ function Tile({ id, label, description, onClick }: {
   );
 }
 
-export function ConnectorGallery({ catalog, addedIds, query, hasSavedResults, onPick, onGoogle }: {
+export function ConnectorGallery({ catalog, addedIds, query, hasSavedResults, telegram, onPick, onGoogle, onTelegram }: {
   catalog: readonly ConnectorEntry[];
   addedIds: ReadonlySet<string>;
   query: string;
   hasSavedResults: boolean;
+  telegram: boolean;
   onPick: (entry: ConnectorEntry) => void;
   onGoogle: () => void;
+  onTelegram: () => void;
 }) {
   const t = useT();
   const groups = buildConnectorGallery(
@@ -55,7 +59,8 @@ export function ConnectorGallery({ catalog, addedIds, query, hasSavedResults, on
   );
   const google = catalog.filter((entry) => entry.category === "google");
   const showGoogle = googleWorkspaceMatches(catalog, query);
-  if (!groups.length && !showGoogle && !hasSavedResults) {
+  const showTelegram = telegram && telegramMatches(t("telegram.description"), query);
+  if (!groups.length && !showGoogle && !showTelegram && !hasSavedResults) {
     return (
       <div role="status" className="flex flex-col items-center gap-2 py-12 text-sm text-muted-foreground">
         <SearchXIcon aria-hidden className="size-6" />
@@ -63,12 +68,32 @@ export function ConnectorGallery({ catalog, addedIds, query, hasSavedResults, on
       </div>
     );
   }
-  if (showGoogle && !groups.some((group) => group.id === "popular")) {
+  if ((showGoogle || showTelegram) && !groups.some((group) => group.id === "popular")) {
     groups.unshift({ id: "popular", items: [] });
   }
   return groups.map((group) => {
     const title =
       group.id === "popular" ? t("settings.connectors.popular") : t("settings.connectors.work");
+    const tiles = group.items.map((entry) => (
+      <Tile
+        key={entry.id}
+        id={entry.id}
+        label={entry.name}
+        description={entry.description}
+        onClick={() => onPick(entry)}
+      />
+    ));
+    if (group.id === "popular" && showTelegram) {
+      tiles.splice(group.items.findIndex((entry) => entry.id === "slack") + 1, 0, (
+        <Tile
+          key={TELEGRAM_ID}
+          id={TELEGRAM_ID}
+          label={t("telegram.title")}
+          description={t("telegram.description")}
+          onClick={onTelegram}
+        />
+      ));
+    }
     return (
       <section key={group.id} data-settings-label={title} className="flex flex-col gap-3">
         <h2 className="font-heading text-base font-semibold">{title}</h2>
@@ -81,15 +106,7 @@ export function ConnectorGallery({ catalog, addedIds, query, hasSavedResults, on
               onClick={onGoogle}
             />
           )}
-          {group.items.map((entry) => (
-            <Tile
-              key={entry.id}
-              id={entry.id}
-              label={entry.name}
-              description={entry.description}
-              onClick={() => onPick(entry)}
-            />
-          ))}
+          {tiles}
         </div>
       </section>
     );

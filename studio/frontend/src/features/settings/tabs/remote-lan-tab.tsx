@@ -7,7 +7,6 @@ import { CorsOriginsSection } from "../components/cors-origins-section";
 import { KeylessApiAccessSection } from "../components/keyless-api-access-section";
 import { LanAccessSection } from "../components/lan-access-section";
 import { RemoteAccessSection } from "../components/remote-access-section";
-import { TelegramSection } from "../components/telegram-section";
 import { scrollIntoPane } from "../lib/scroll-into-pane";
 import { useSettingsDialogStore } from "../stores/settings-dialog-store";
 
@@ -72,8 +71,6 @@ export function RemoteLanTab() {
       <RemoteAccessSection />
 
       <LanAccessSection />
-
-      <TelegramSection />
 
       <div ref={keylessRef}>
         <KeylessApiAccessSection />

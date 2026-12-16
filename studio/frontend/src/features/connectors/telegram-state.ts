@@ -45,6 +45,15 @@ const STATES: readonly TelegramState[] = [
   "error",
 ];
 
+export const TELEGRAM_TONE: Record<TelegramState, "ok" | "warn" | "error" | "muted"> = {
+  off: "muted",
+  starting: "muted",
+  running: "ok",
+  conflict: "warn",
+  unauthorized: "error",
+  error: "error",
+};
+
 export const BOT_FATHER_URL = "https://t.me/BotFather";
 
 const BOT_TOKEN_RE = /^\d{5,}:[A-Za-z0-9_-]{30,}$/;

@@ -310,11 +310,7 @@ export const SETTINGS_SEARCH_INDEX: Record<SettingsTab, TranslationKey[]> = {
     "settings.general.modelAutoSwitch.keepKv",
   ],
   // the English card labels cannot match localized keys, so the header carries both entries.
-  "remote-lan": [
-    "settings.remoteLan.title",
-    "settings.remoteLan.description",
-    "telegram.title",
-  ],
+  "remote-lan": ["settings.remoteLan.title", "settings.remoteLan.description"],
   agents: [
     // every key needs a rendered data-settings-label as its scroll target.
     "settings.agents.title",
@@ -657,7 +653,7 @@ export function settingsSearchRows(
       rows.push(toRow(t(key), [
         t("settings.connectors.custom"), t("settings.connectors.signIn"), t("settings.connectors.token"),
         "MCP Model Context Protocol OAuth Google Workspace Gmail Drive Calendar Sheets Docs Slides",
-        "Slack Notion HubSpot Zapier GitHub Atlassian Hugging Face Stripe PayPal Supabase",
+        "Slack Telegram Notion HubSpot Zapier GitHub Atlassian Hugging Face Stripe PayPal Supabase",
       ].join(" ")));
       continue;
     }

@@ -8,16 +8,17 @@ itself, so nothing has to reach your computer from the internet.
 1. In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, and pick a
    name and a username ending in `bot`. BotFather replies with a token like
    `123456789:AAH...`.
-2. In Studio, open **Settings → Remote & LAN → Telegram**, paste the token and choose
-   **Save**. The bot starts at once and again each time Studio starts, until you choose
-   **Stop** or **Remove** the token.
+2. In Studio, open **Settings → Connectors → Telegram**, paste the token and choose
+   **Connect**. The bot starts at once and again each time Studio starts, until you
+   choose **Stop** or **Remove connector**.
 3. Send your bot any message. It replies with a 6-character pairing code. Studio lists
    the request under **Pairing requests**; choose **Approve** and the bot confirms.
 4. Send another message. Studio answers with the chat model that is loaded and saves
    the conversation as a chat titled `Telegram · @you`, in the normal chat list.
 
-Only the installation owner sees this section. The token is saved encrypted with the
-other Studio credentials and is never shown again, returned by the API or logged.
+Once connected, Telegram is listed under **Your connectors** with its status. Only the
+installation owner sees it. The token is saved encrypted with the other Studio
+credentials and is never shown again, returned by the API or logged.
 
 ## Who can talk to the bot
 

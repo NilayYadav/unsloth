@@ -4,11 +4,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { telegramMatches } from "../src/features/connectors/connector-model.ts";
 import {
+  TELEGRAM_TONE,
   isTelegramBotToken,
   normalizeTelegramStatus,
   telegramPollDelay,
-} from "../src/features/settings/api/telegram-state.ts";
+} from "../src/features/connectors/telegram-state.ts";
 
 const FAKE_TOKEN = `123456789:${"A".repeat(35)}`;
 
@@ -67,4 +69,22 @@ test("polling speeds up while a pairing code waits", () => {
   const waiting = { ...base, pending: [{ code: "x", name: "", expiresAt: 1 }] };
   assert.ok(telegramPollDelay(waiting) < telegramPollDelay(base));
   assert.ok(telegramPollDelay(null) >= telegramPollDelay(base));
+});
+
+test("the Connectors search finds Telegram by name, bot and chat", () => {
+  const description = "Chat with Unsloth from Telegram through your own bot.";
+  for (const query of ["", "telegram", "Bot", "chat", "telegram bot"]) {
+    assert.equal(telegramMatches(description, query), true, query);
+  }
+  assert.equal(telegramMatches(description, "slack"), false);
+  assert.equal(telegramMatches("Чат с ботом", "telegram"), true);
+});
+
+test("only a working bot reads as connected", () => {
+  assert.deepEqual(
+    Object.entries(TELEGRAM_TONE).filter(([, tone]) => tone === "ok").map(([state]) => state),
+    ["running"],
+  );
+  assert.equal(TELEGRAM_TONE.unauthorized, "error");
+  assert.equal(TELEGRAM_TONE.conflict, "warn");
 });

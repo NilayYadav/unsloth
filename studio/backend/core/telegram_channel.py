@@ -414,7 +414,7 @@ class TelegramChannel:
                 await self.send(
                     chat["id"],
                     f"Pairing code: {code}\n\nTo chat with Unsloth Studio, approve this code in "
-                    "Studio under Settings > Remote & LAN > Telegram.",
+                    "Studio under Settings > Connectors > Telegram.",
                 )
             return
         if (message.get("text") or "").strip() == "/start":

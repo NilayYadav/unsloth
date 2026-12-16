@@ -4,7 +4,8 @@
 
 Open **Settings → Connectors** to add a catalog service such as Notion or GitHub, or
 **Custom connector** for any remote MCP endpoint. Use **Manage MCP servers** in chat for
-local commands, multiple HTTP headers and JSON import.
+local commands, multiple HTTP headers and JSON import. **Telegram** in the same list is
+not an MCP server: it lets you chat with Studio from Telegram (see [TELEGRAM.md](TELEGRAM.md)).
 
 A connected service is on in every chat with MCP enabled; a project's explicit server
 selection still applies. Turning a service off in the composer's **MCP** menu blocks the

@@ -382,7 +382,7 @@ test("llama.cpp searches find the engine rows and the custom folder on System", 
 test("MCP and provider searches lead to the Connectors header", () => {
   const [row] = settingsSearchRows(SETTINGS_SEARCH_INDEX.connectors, "connectors", (key) => key);
   assert.equal(row.label, "settings.tabs.connectors");
-  for (const term of ["mcp", "oauth", "github", "gmail", "google workspace", "notion"]) {
+  for (const term of ["mcp", "oauth", "github", "gmail", "google workspace", "notion", "telegram"]) {
     assert.ok(row.haystack.includes(term), term);
   }
 });

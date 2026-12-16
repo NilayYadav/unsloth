@@ -2,6 +2,7 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { useT } from "@/i18n";
+import "@/i18n/en/surfaces";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -29,6 +30,7 @@ import {
   testMcpServer,
   updateMcpServer,
 } from "@/features/chat";
+import { useIsAccountOwner } from "@/features/auth";
 import { isTauri } from "@/lib/api-base";
 import { PlusIcon } from "lucide-react";
 import { ConnectorError, ConnectorSearch } from "./connector-layout";
@@ -69,12 +71,16 @@ import {
   sameConnectorView,
   serverHost,
   signInKeyFor,
+  telegramMatches,
   tokenHeaders,
 } from "./connector-model";
 import { ConnectorRow } from "./connector-row";
 import { useConnectorsDeepLink } from ".";
 import { GoogleWorkspace } from "./google-workspace";
+import { TelegramRow, TelegramView } from "./telegram";
+import { updateTelegram } from "./telegram-api";
 import { type SignInResult, useConnectorSignIn } from "./use-connector-sign-in";
+import { useTelegramChannel } from "./use-telegram-channel";
 
 const PROBE_TTL_MS = 10 * 60 * 1000;
 const probeCache = new Map<string, ConnectorProbe>();
@@ -158,6 +164,7 @@ export function ConnectorsPage() {
   const mounted = useRef(true);
   const topRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<View>({ kind: "list" });
+  const telegram = useTelegramChannel(useIsAccountOwner());
 
   useEffect(() => {
     mounted.current = true;
@@ -572,7 +579,9 @@ export function ConnectorsPage() {
   );
 
   let subpage: ReactNode = null;
-  if (view.kind === "google") {
+  if (view.kind === "telegram") {
+    subpage = <TelegramView channel={telegram} onBack={() => navigate({ kind: "list" })} />;
+  } else if (view.kind === "google") {
     const googleEntries = catalog.filter((entry) => entry.category === "google");
     const byEntry = new Map<string, McpServerConfig>();
     for (const server of listed) {
@@ -691,6 +700,9 @@ export function ConnectorsPage() {
   const matches = listed.filter((server) => matchesConnector(server, entryFor(server), query));
   const checkable = matches.filter((server) => canAutoCheck(server, authState));
   const checkingAny = checkable.some((server) => checking.has(server.id));
+  const telegramStatus = telegram.status?.configured && telegramMatches(t("telegram.description"), query)
+    ? telegram.status
+    : null;
 
   return (
     <div
@@ -723,7 +735,7 @@ export function ConnectorsPage() {
           {t("settings.connectors.custom")}
         </Button>
       </div>
-      {matches.length > 0 && (
+      {(matches.length > 0 || telegramStatus) && (
         <section className="flex flex-col gap-2" data-settings-label={t("settings.connectors.yours")}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center gap-2 text-base font-semibold font-heading">
@@ -767,6 +779,14 @@ export function ConnectorsPage() {
                 />
               );
             })}
+            {telegramStatus && (
+              <TelegramRow
+                status={telegramStatus}
+                busy={telegram.busy}
+                onOpen={() => navigate({ kind: "telegram" })}
+                onStart={() => void telegram.perform(() => updateTelegram({ enabled: true }))}
+              />
+            )}
           </div>
         </section>
       )}
@@ -784,9 +804,11 @@ export function ConnectorsPage() {
           catalog={catalog}
           addedIds={new Set(listed.flatMap((server) => entryFor(server)?.id ?? []))}
           query={query}
-          hasSavedResults={matches.length > 0}
+          hasSavedResults={matches.length > 0 || Boolean(telegramStatus)}
+          telegram={telegram.status?.configured === false}
           onPick={(entry) => navigate({ kind: "connect", entryId: entry.id })}
           onGoogle={() => navigate({ kind: "google" })}
+          onTelegram={() => navigate({ kind: "telegram" })}
         />
       )}
       {deleteDialog}

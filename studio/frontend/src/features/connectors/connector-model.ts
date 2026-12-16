@@ -63,7 +63,8 @@ export type ConnectorView =
   | { kind: "list" }
   | { kind: "connect"; entryId: string | null; editId?: string }
   | { kind: "detail"; serverId: string; fromGoogle?: boolean }
-  | { kind: "google" };
+  | { kind: "google" }
+  | { kind: "telegram" };
 
 export function sameConnectorView(a: ConnectorView, b: ConnectorView): boolean {
   if (a.kind === "detail" && b.kind === "detail") return a.serverId === b.serverId;
@@ -126,6 +127,10 @@ export function googleWorkspaceMatches(
 ): boolean {
   const google = catalog.filter((entry) => entry.category === "google");
   return google.length > 0 && hasTerms(`google workspace ${google.map(searchable).join(" ")}`, query);
+}
+
+export function telegramMatches(description: string, query = ""): boolean {
+  return hasTerms(`telegram bot chat ${description}`.toLowerCase(), query);
 }
 
 export function buildConnectorGallery(
