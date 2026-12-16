@@ -90,7 +90,7 @@ async def delete_telegram_token(request: Request) -> dict:
     bot = _channel(request)
 
     def disable(state: dict) -> None:
-        state["enabled"] = False
+        state.update(enabled = False, users = {}, pending = {})
 
     await asyncio.to_thread(channel.delete_token)
     await asyncio.to_thread(channel.change_state, disable)

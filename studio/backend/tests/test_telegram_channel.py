@@ -568,9 +568,11 @@ def test_routes_save_the_token_encrypted_and_never_return_or_log_it(caplog):
         )
         assert client.delete(f"/api/telegram/users/{STRANGER_ID}").json()["users"] == []
         assert client.delete(f"/api/telegram/users/{STRANGER_ID}").status_code == 404
+        tg.change_state(lambda state: state["users"].update({STRANGER_ID: {"name": "x"}}))
         assert client.put("/api/telegram", json = {"enabled": False}).json()["state"] == "off"
         bodies = [status, client.delete("/api/telegram/token").json()]
         assert bodies[-1]["configured"] is False
+        assert bodies[-1]["users"] == [] and bodies[-1]["pending"] == []
 
     assert tg.load_state()["timezone"] == "Europe/Berlin"
     assert all(TOKEN not in json.dumps(body) for body in bodies)
