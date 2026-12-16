@@ -238,7 +238,7 @@ def _run_instructions(
             task,
             now_ms,
         ).strip(),
-        system_prompt(task, now_ms),
+        task.get("systemNote") or system_prompt(task, now_ms),
     ]
     return "\n\n".join(part for part in parts if part)
 
@@ -1006,7 +1006,8 @@ async def _stamping_progress(
 
 
 class _ToolSteps:
-    def __init__(self) -> None:
+    def __init__(self, on_approval: Any = None) -> None:
+        self.on_approval = on_approval
         self.parts: list[dict] = []
         self.text = ""
         self.reasoning = ""
@@ -1052,6 +1053,8 @@ class _ToolSteps:
         kind = event.get("type")
         if kind == "tool_start":
             self._start(event)
+            if self.on_approval is not None and event.get("awaiting_confirmation"):
+                self.on_approval(event)
         elif kind == "tool_end":
             call = self._active.pop(event.get("tool_call_id"), None)
             if call is not None:
@@ -1266,8 +1269,11 @@ async def generate_answer(
     run: dict,
     cancel_event: threading.Event,
     holder: Optional[SwapHolder] = None,
+    *,
+    tools: Optional[dict] = None,
+    on_approval: Any = None,
 ) -> Answer:
-    """Ask the chat model to do the task with its explicitly selected tools."""
+    """Ask the chat model to do the task; ``on_approval`` gets each gated call so someone can answer it."""
     from fastapi import HTTPException
 
     from core.inference.gpu_arbiter import GpuBusyForAnotherAccountError
@@ -1338,7 +1344,7 @@ async def generate_answer(
                 raise HTTPException(status_code = 409, detail = "model_busy") from None
 
         require_for_model_switch(request.scope, still_away)
-    with unattended_activity():
+    with unattended_activity() if on_approval is None else contextlib.nullcontext():
         activity = InferenceActivityReservation()
         activity.reserve()
         producer: Optional[asyncio.Future] = None
@@ -1386,7 +1392,7 @@ async def generate_answer(
             except asyncio.TimeoutError:
                 raise RunFailed(budget()[1]) from None
             mcp_server_ids = frozenset(task.get("mcpServerIds", ()))
-            tool_fields = _tool_fields(task, run)
+            tool_fields = _tool_fields(task, run) if tools is None else tools
             if tool_fields.get("tool_choice") != "none":
                 request.state.ui_stream_events = True
             computer_since = _check_computer(task)
@@ -1403,7 +1409,7 @@ async def generate_answer(
                     "messages": [
                         {"role": "system", "content": instructions},
                         *history,
-                        {"role": "user", "content": task["prompt"]},
+                        {"role": "user", "content": task.get("content") or task["prompt"]},
                     ],
                     "stream": True,
                     "stream_options": {"include_usage": True},
@@ -1439,7 +1445,7 @@ async def generate_answer(
                 payload.thread_id = mcp_thread = run["id"]
 
             serving: dict = {}
-            steps = _ToolSteps()
+            steps = _ToolSteps(on_approval)
 
             async def produce() -> Any:
                 # Settled in this task: slot routing lives in its context, which the caller never sees.
@@ -1680,11 +1686,11 @@ def _answer_parts(
     model: str,
     started_at: int,
     answered_at: int,
+    source: Optional[dict] = None,
 ) -> tuple[list[dict], dict]:
     parts: list[dict] = []
-    source = {"taskId": task["id"], "runId": run["id"]}
     metadata: dict = {
-        "scheduledTask": source,
+        **(source or {"scheduledTask": {"taskId": task["id"], "runId": run["id"]}}),
         "responseDetails": {
             "modelId": checkpoint,
             "modelLabel": model,
