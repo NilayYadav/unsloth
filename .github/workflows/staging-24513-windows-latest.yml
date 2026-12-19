@@ -1,0 +1,57 @@
+name: "staging-24513 windows-latest"
+on:
+  push:
+    branches: ["pr-24513-desk-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: studio/frontend/package-lock.json
+      - name: Install frontend deps
+        working-directory: studio/frontend
+        run: npm ci --no-fund --no-audit
+      - name: Node tests
+        working-directory: studio/frontend
+        run: node --experimental-strip-types --test tests/spinner-stepped.test.ts tests/static-glass.test.ts
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: "jobs: install CPU portability leg, --tiny"
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch
+          python -m pip install transformers trl peft accelerate datasets
+          for attempt in 1 2 3; do python -m pip install "unsloth_zoo @ git+https://github.com/unslothai/unsloth-zoo" && break; [ "$attempt" = 3 ] && exit 1; sleep $((5 * attempt)); done
+          python -m pip install -e . --no-deps
+      - name: "job: desktop_wait --tiny (CPU portability leg, --tiny)"
+        if: ${{ !cancelled() }}
+        run: |
+          env -u UNSLOTH_IS_PRESENT -u UNSLOTH_COMPILE_DISABLE -u UNSLOTH_FORCE_GPU_PATH python .github/scripts/jobs/desktop_wait.py --tiny --out job_0_desktop_wait_windows-latest.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: ${{ always() }}
+        with:
+          name: job-results-windows-latest
+          path: job_*.json
+          if-no-files-found: warn
