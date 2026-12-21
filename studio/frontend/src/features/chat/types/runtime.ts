@@ -108,6 +108,7 @@ export interface ChatModelSummary {
   hasAudioInput?: boolean;
   hasVideoInput?: boolean;
   speaks?: boolean;
+  chatAudio?: boolean;
 }
 
 export interface ChatLoraSummary {
