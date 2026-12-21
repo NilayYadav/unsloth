@@ -14,7 +14,7 @@ from core.external_import import claude, codex, opencode, project_id_for, projec
 from core.external_import import run_import, sync, thread_id_for, unsloth
 
 from .test_external_import import _append, _messages, _rollout, _session, _write, c_asst, c_user
-from .test_external_import import claude_home, client, codex_home
+from .test_external_import import claude_home, client, codex_home, cursor_home
 
 SCRATCH = "/Users/me/Library/Application Support/Claude/scratch-workspaces/a/b/scratch-1"
 OPENCODE_V1 = """
@@ -566,6 +566,37 @@ def test_setup_brings_instructions_into_memory_and_mcp_servers_turned_off(
     assert all(
         t in memory for t in ("Always answer in haiku.", "## From Codex", "Prefer small diffs.")
     )
+
+
+def test_setup_splits_a_one_string_cursor_command(cursor_home, client, monkeypatch):
+    from core.inference import mcp_client
+    from storage import mcp_servers_db
+
+    monkeypatch.setenv("UNSLOTH_STUDIO_ALLOW_STDIO_MCP", "1")
+    cursor_home.mkdir(parents = True)
+    servers = {"playwright": {"command": "npx @playwright/mcp@latest"}}
+    (cursor_home / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
+    request = {"chats": False, "mcpServers": ["playwright"]}
+    assert client.post("/api/import/cursor", json = request).json()["mcp_servers_added"] == 1
+    [server] = mcp_servers_db.list_servers()
+    assert mcp_client.parse_stdio_command(server["url"]) == ["npx", "@playwright/mcp@latest"]
+
+
+def test_setup_counts_a_one_string_command_saved_whole_as_added(cursor_home, client, monkeypatch):
+    from core.inference import mcp_client
+    from storage import mcp_servers_db
+
+    monkeypatch.setenv("UNSLOTH_STUDIO_ALLOW_STDIO_MCP", "1")
+    cursor_home.mkdir(parents = True)
+    command = "npx @playwright/mcp@latest"
+    servers = {"playwright": {"command": command}}
+    (cursor_home / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
+    url = mcp_client.join_stdio_command([command])
+    mcp_servers_db.create_server(id = "p", display_name = "playwright", url = url)
+    assert client.get("/api/import/cursor/setup").json()["mcpServers"][0]["added"] is True
+    request = {"chats": False, "mcpServers": ["playwright"]}
+    assert client.post("/api/import/cursor", json = request).json()["mcp_servers_added"] == 0
+    assert len(mcp_servers_db.list_servers()) == 1
 
 
 def test_setup_imports_without_tomllib(tmp_path):
