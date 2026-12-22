@@ -1,0 +1,54 @@
+name: "pagewarm-25110 windows-latest"
+on:
+  push:
+    branches: ["pr-25110-pagewarm-ci"]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: '22'
+      - name: Base tree
+        run: git fetch -q --depth 1 https://github.com/unslothai/unsloth cee1888c4f31841e8d7847f3c8c20cc62fb72936 && git worktree add --detach ../base FETCH_HEAD && git diff --stat FETCH_HEAD HEAD -- studio | tail -5
+      - name: Install
+        run: |
+          python -m pip install -q uv && uv venv venv
+          uv pip install --python venv/Scripts/python.exe torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python venv/Scripts/python.exe unsloth unsloth-zoo
+          uv pip install --python venv/Scripts/python.exe -r studio/backend/requirements/no-torch-runtime.txt
+          uv pip install --python venv/Scripts/python.exe --no-deps -r studio/backend/requirements/extras-no-deps.txt
+          uv pip install --python venv/Scripts/python.exe -r studio/backend/requirements/studio.txt
+          uv pip install --python venv/Scripts/python.exe -r studio/backend/requirements/diffusers-pin.txt
+          uv pip install --python venv/Scripts/python.exe --no-deps torchao==0.18.0
+          uv pip install --python venv/Scripts/python.exe psutil pillow playwright
+          uv pip list --python venv/Scripts/python.exe | grep -i -E '^(torch|torchao|diffusers|transformers|peft|bitsandbytes|scikit-learn|unsloth) '
+      - name: Frontend
+        run: cd studio/frontend && npm ci --no-fund --no-audit && npm run build && ls dist/index.html
+      - run: venv/Scripts/python.exe -m playwright install chromium
+      - run: venv/Scripts/python.exe .github/scripts/pagewarm/mktiny.py hub
+      - name: Probe
+        run: venv/Scripts/python.exe .github/scripts/pagewarm/probe.py --side base=../base/studio/backend --side head=studio/backend --python venv/Scripts/python.exe --hub hub --out probe_out --scen open --reps 2 --window 25 --load-after 
+      - name: Page in a browser
+        env:
+          PROBE_DIST: ${{ github.workspace }}/studio/frontend/dist
+        run: venv/Scripts/python.exe .github/scripts/pagewarm/page.py base=../base/studio/backend,head=studio/backend hub page_out 2 images,video
+      - name: Loads and exits during the import
+        run: venv/Scripts/python.exe .github/scripts/pagewarm/probe.py --side base=../base/studio/backend --side head=studio/backend --python venv/Scripts/python.exe --hub hub --out probe_out2 --scen load:0,load:1,load:2,load:4,load:8,both:0,both:3,both:6,exit:0.5,exit:3,term:2,chat,none --window 14 
+      - if: always()
+        run: tail -n 60 probe_out*/*.log | tail -n 400 || true
