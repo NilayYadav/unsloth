@@ -42,6 +42,8 @@ export type ExternalReasoningCapabilities = {
   supportsReasoningOff: boolean;
   reasoningEffortLevels: readonly ReasoningEffortLevel[];
   defaultEffort?: ReasoningEffortLevel | null;
+  /** Replaces a stored level the model does not offer; unset clamps to the nearest lower one. */
+  fallbackEffort?: ReasoningEffortLevel | null;
 };
 
 /** Clamp DOWNWARD to the nearest offered level; only below everything falls up.
@@ -130,7 +132,7 @@ export function resolveExternalReasoningEffort(opts: {
   if (pinned && levels.includes(pinned as ReasoningEffortLevel)) {
     return pinned as ReasoningEffortLevel;
   }
-  if (opts.restore) return clampReasoningEffortToLevels(current, levels);
+  if (opts.restore) return clampReasoningEffortToLevels(current, levels, caps.fallbackEffort);
   if (caps.defaultEffort && levels.includes(caps.defaultEffort)) {
     return caps.defaultEffort;
   }
@@ -1512,8 +1514,15 @@ export function getExternalReasoningCapabilities(
         : (catalogCapabilities("vertex", normalizedModel) ?? table);
     }
     case "vllm":
-    case "llama_cpp":
       return catalogCapabilities(normalizedProvider, normalizedModel, true) ?? withEnableThinkingStyle();
+    case "llama_cpp": {
+      const named = catalogCapabilities("llama_cpp", normalizedModel, true);
+      if (named) return named;
+      const served = resolveModelCatalogEntry("llama_cpp", normalizedModel, options);
+      if (!served) return withEnableThinkingStyle();
+      const caps = projectCatalogEntry(served, CATALOG_REASONING_WIRE.llama_cpp);
+      return { ...caps, fallbackEffort: caps.defaultEffort };
+    }
     case REMOTE_UNSLOTH_PROVIDER_TYPE:
       return catalogCapabilities("llama_cpp", normalizedModel, true) ?? withEnableThinkingStyle();
     case "openai":
@@ -1545,19 +1554,26 @@ export type RuntimeReasoningFields = Pick<
 > & { reasoningEffort: ReasoningEffortLevel; reasoningEnabled: boolean };
 
 export function reasoningFieldsAfterCatalogRefresh(
-  current: { reasoningEffort: ReasoningEffortLevel; reasoningEnabled: boolean },
+  current: {
+    reasoningEffort: ReasoningEffortLevel;
+    reasoningEnabled: boolean;
+    supportsReasoning?: boolean;
+  },
   caps: ExternalReasoningCapabilities,
 ): RuntimeReasoningFields {
   const levels = caps.reasoningEffortLevels;
+  // No level was sent while the model had no control, so its own default changes nothing.
+  const discovered = current.supportsReasoning === false ? caps.fallbackEffort : null;
   return {
     supportsReasoning: caps.supportsReasoning,
     reasoningAlwaysOn: caps.reasoningAlwaysOn,
     reasoningStyle: caps.reasoningStyle,
     supportsReasoningOff: caps.supportsReasoningOff,
     reasoningEffortLevels: levels,
-    reasoningEffort:
-      levels.length > 0 && !levels.includes(current.reasoningEffort)
-        ? clampReasoningEffortToLevels(current.reasoningEffort, levels)
+    reasoningEffort: discovered
+      ? discovered
+      : levels.length > 0 && !levels.includes(current.reasoningEffort)
+        ? clampReasoningEffortToLevels(current.reasoningEffort, levels, caps.fallbackEffort)
         : current.reasoningEffort,
     reasoningEnabled:
       caps.supportsReasoning && !caps.supportsReasoningOff ? true : current.reasoningEnabled,
