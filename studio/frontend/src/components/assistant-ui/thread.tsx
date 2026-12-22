@@ -76,6 +76,8 @@ import {
 } from "@/components/assistant-ui/message-response-details-sheet";
 import { ComposerDraftPreview } from "@/components/assistant-ui/composer-draft-preview";
 import { PromptQueueList } from "@/components/assistant-ui/lazy-prompt-queue-list";
+import { TaskListToolUI } from "@/features/chat/components/task-list";
+import { ComposerWorkspaceRow } from "@/features/chat/components/composer-workspace-row";
 import { QueueResumeIcon } from "@/components/assistant-ui/queue-resume-icon";
 import { observeReplyPaint } from "@/components/assistant-ui/reply-paint";
 import { observeDistantRow } from "@/components/assistant-ui/distant-rows";
@@ -110,7 +112,7 @@ import {
 } from "@/components/assistant-ui/thread-message-slot";
 import { ComposerModelPicker } from "@/components/assistant-ui/composer-model-picker/composer-model-picker";
 import { useComposerModelPickerSource } from "@/components/assistant-ui/composer-model-picker/context";
-import { OPEN_PLUS_MENU_EVENT, PlusMenuAnnouncement } from "@/components/assistant-ui/plus-menu-announcement";
+import { SidePanelAnnouncement } from "@/components/assistant-ui/side-panel-announcement";
 import {
   PlusMenuHint,
   finishPlusMenuHint,
@@ -196,6 +198,7 @@ import {
   useChatActive,
   useChatAudioUpload,
   useInComparePane,
+  useInDetachedChat,
   refreshSkillsCatalog,
   stopRecoveredRun,
   pythonToolRunsInStudio,
@@ -493,6 +496,8 @@ import { MicIcon } from "@/lib/mic-icon";
 import { downloadFile, isDownloadCancelled } from "@/lib/native-files";
 import { toast } from "@/lib/toast";
 import { Tick02Icon } from "@/lib/tick-icon";
+import { useChatShortcutClaims } from "@/features/chat/side-chat-focus";
+import { SideChatOriginContext, sendToMainChat } from "@/features/chat/side-chat-return";
 import { BrowserAgentMenuItem, BrowserAgentPill } from "@/features/browser/agent/lazy-composer-toggle";
 import { CreateImageMenuItem, CreateImagePill } from "@/features/chat/create-image-toggle";
 import { CreateImageModelPicker } from "@/features/chat/create-image-model-picker";
@@ -529,6 +534,7 @@ import {
 } from "@assistant-ui/react";
 import { flushResourcesSync } from "@assistant-ui/tap";
 import {
+  ArrowTurnBackwardIcon,
   Attachment01Icon,
   CodeIcon,
   ComputerTerminal01Icon,
@@ -2070,7 +2076,7 @@ const ThreadMessage: FC = () => {
 };
 
 const PendingCompactionRule: FC = () => {
-  const threadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const threadId = useShownThreadId();
   const pending = useCompactRequestStore((s) =>
     threadId === null ? false : s.requested[threadId] === true,
   );
@@ -2182,7 +2188,7 @@ function forkSourceTitle(sourceThreadId: string): Promise<string | null> {
 // is propless and the boundary arrives through the store.
 const ForkContinuationRule: FC = () => {
   const t = useT();
-  const threadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const threadId = useShownThreadId();
   const messageId = useAuiState(({ message }) => message.id);
   // Two plain values so rows do not re-render when an unrelated thread publishes.
   const anchor = useForkBoundaryStore((s) =>
@@ -2311,6 +2317,13 @@ function useNewChatComposerDocked(): boolean {
   );
 }
 
+function useShownThreadId(): string | null {
+  const detached = useInDetachedChat();
+  const own = useAuiState(({ threadListItem }) => threadListItem.remoteId ?? threadListItem.id);
+  const active = useChatRuntimeStore((s) => s.activeThreadId);
+  return detached ? own : active;
+}
+
 export const Thread: FC<{
   hideComposer?: boolean;
   hideWelcome?: boolean;
@@ -2334,7 +2347,7 @@ export const Thread: FC<{
   const runtimeThreadId = useAuiState(
     ({ threadListItem }) => threadListItem.id,
   );
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const threadId = targetThreadId ?? activeThreadId ?? null;
   // Turn ticks would count a character chat's hidden turns, and roleplay reads as one scene.
   const inCharacterChat = useInCharacterChat();
@@ -2839,7 +2852,7 @@ const ThreadComposerDock: FC<{
   onHeightChange?: (height: number | null) => void;
 }> = ({ disabled, threadId, onHeightChange }) => {
   const { overlay } = useGeneratedImageOverlay();
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const threadListItemId = useAuiState(
     ({ threadListItem }) => threadListItem.id,
   );
@@ -3216,7 +3229,7 @@ const ThreadWelcome: FC<{
           <div className="aui-thread-welcome-message flex w-full flex-col justify-center">
             {greetingRow}
             {!hideComposer && !incognito && (
-              <PlusMenuAnnouncement className="mt-[calc(28px*var(--ui-space-scale,1))]" />
+              <SidePanelAnnouncement className="mt-[calc(28px*var(--ui-space-scale,1))]" />
             )}
           </div>
         ) : (
@@ -3233,7 +3246,7 @@ const ThreadWelcome: FC<{
               {!hideComposer && <ComposerAnimated threadId={threadId} />}
               {/* Out of flow, so the composer stays centred by its own box. */}
               {!hideComposer && !incognito && (
-                <PlusMenuAnnouncement className="absolute inset-x-0 top-full mt-[calc(28px*var(--ui-space-scale,1))]" />
+                <SidePanelAnnouncement className="absolute inset-x-0 top-full mt-[calc(28px*var(--ui-space-scale,1))]" />
               )}
             </div>
             <div
@@ -3285,6 +3298,7 @@ const ComposerAnimated: FC<{
           disableQueue={disableQueue}
         />
       </div>
+      <ComposerWorkspaceRow />
     </div>
   );
 };
@@ -3349,7 +3363,7 @@ const Composer: FC<{
   const deepResearchEnabled = useChatRuntimeStore(
     (s) => s.deepResearchEnabled,
   );
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const researchThreadId = threadId ?? activeThreadId ?? null;
   const researchThreadClaimed = useResearchRunStore((state) =>
     researchThreadId ? Boolean(state.claimedThreadIds[researchThreadId]) : false,
@@ -3371,7 +3385,9 @@ const Composer: FC<{
     threadHasResearchMessage(thread.messages, liveResearchRunId),
   );
   const researchUsed = researchThreadClaimed || hasResearchMessage;
-  const effectiveDeepResearchEnabled = deepResearchEnabled && !researchUsed;
+  const inSideChat = useInDetachedChat();
+  const researchOff = researchUsed || inSideChat;
+  const effectiveDeepResearchEnabled = deepResearchEnabled && !researchOff;
   const [researchWebsiteAccessOpen, setResearchWebsiteAccessOpen] =
     useState(false);
   const [skillsDialogOpen, setSkillsDialogOpen] = useState(false);
@@ -4485,7 +4501,8 @@ const Composer: FC<{
   const canQueueAttachmentPrompt =
     hasAttachments && !attachmentsAreQueueableText && composerAcceptsQueueing;
 
-  const incognito = useChatRuntimeStore((s) => s.incognito);
+  const detached = useInDetachedChat();
+  const incognito = useChatRuntimeStore((s) => s.incognito) || detached;
   // A `?q=` chat keeps its own slot until saved, so the link never overwrites another unsent draft.
   const newChatNonce = useContext(NewChatNonceContext);
   const draftQueryId =
@@ -4566,7 +4583,7 @@ const Composer: FC<{
       writePasteDraft(previousPasteKey, []);
     }
     if (draftScope === INCOGNITO_DRAFT_SCOPE) {
-      composer.setText(temporaryQueryDraft(draftKey));
+      if (!detached) composer.setText(temporaryQueryDraft(draftKey));
       return;
     }
     remoteDraftRef.current = null;
@@ -4596,6 +4613,7 @@ const Composer: FC<{
     draftThreadId,
     threadListItemId,
     incognito,
+    detached,
     aui,
   ]);
   // Compare's composer, so whichever is on screen shows the latest draft.
@@ -6060,6 +6078,7 @@ const Composer: FC<{
     hasAttachments,
     hasPendingAudio,
   });
+  const claimsShortcut = useChatShortcutClaims(formRef);
   // Both chords live here: the recording bar replaces the controls below, so one registered there
   // could start dictation and never stop it.
   useShortcut(
@@ -6074,7 +6093,7 @@ const Composer: FC<{
       if (!isSurfaceInForeground(COMPOSER_INPUT_SELECTOR)) return;
       startDictation();
     },
-    { enabled: chatActive },
+    { enabled: chatActive, claims: claimsShortcut },
   );
   useShortcut(
     "sendMessage",
@@ -6091,6 +6110,7 @@ const Composer: FC<{
     },
     {
       enabled: chatActive && !disabled,
+      claims: claimsShortcut,
       // The model picker popover keeps the composer foreground; other text fields keep this chord.
       skipInTextFields: true,
       textFieldException: COMPOSER_INPUT_SELECTOR,
@@ -6115,6 +6135,7 @@ const Composer: FC<{
   );
   const followUpShortcutOptions = {
     enabled: chatActive && !disabled,
+    claims: claimsShortcut,
     skipInTextFields: true,
     textFieldException: COMPOSER_INPUT_SELECTOR,
   };
@@ -6575,11 +6596,11 @@ const Composer: FC<{
       <ComposerToolsMenu
         inputRef={inputRef}
         side={effectiveMenuSide}
-        researchAvailable={!researchUsed}
+        researchAvailable={!researchOff}
         audioUploadBusy={audioUpload.busy}
       />
     ),
-    [effectiveMenuSide, researchUsed, audioUpload.busy],
+    [effectiveMenuSide, researchOff, audioUpload.busy],
   );
   const pills = useMemo(
     () => (
@@ -7507,7 +7528,7 @@ const ComposerToolsMenu: FC<{
   const [characterPickerOpen, setCharacterPickerOpen] = useState<"character" | "assistant" | null>(null);
   const [libraryPickerOpen, setLibraryPickerOpen] = useState(false);
   const libraryPickerRequested = useRef(false);
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const aui = useAui();
   const composerCanAddAttachments = useAuiState(
     ({ composer }) => composer.isEditing,
@@ -7517,6 +7538,7 @@ const ComposerToolsMenu: FC<{
   // the chat pane is hidden rather than unmounted, so the chords gate on it
   // being the visible tab; a window listener does not care about `inert`.
   const chatActive = useChatActive();
+  const claimsShortcut = useChatShortcutClaims(inputRef);
   const attachShortcut = useShortcutLabel("attachFiles");
   useShortcut(
     "attachFiles",
@@ -7525,7 +7547,10 @@ const ComposerToolsMenu: FC<{
       if (!isSurfaceInForeground(COMPOSER_INPUT_SELECTOR)) return;
       pickAttachment();
     },
-    { enabled: chatActive && composerCanAddAttachments },
+    {
+      enabled: chatActive && composerCanAddAttachments,
+      claims: claimsShortcut,
+    },
   );
   // Exports are storage-backed; temporary chats intentionally never write there.
   const messageCount = useAuiState(({ thread }) => thread.messages.length);
@@ -7630,13 +7655,6 @@ const ComposerToolsMenu: FC<{
       finishPlusMenuHint();
     }
   }, [hintState, modelLoaded, messageCount]);
-  useEffect(() => {
-    if (!chatActive) return;
-    const open = () => setPlusMenuOpen(true);
-    window.addEventListener(OPEN_PLUS_MENU_EVENT, open);
-    return () => window.removeEventListener(OPEN_PLUS_MENU_EVENT, open);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the latest setter is read on the event
-  }, [chatActive]);
   useShortcut(
     "openComposerMenu",
     () => {
@@ -7645,7 +7663,12 @@ const ComposerToolsMenu: FC<{
       if (!isSurfaceInForeground(COMPOSER_INPUT_SELECTOR)) return;
       setPlusMenuOpen(true);
     },
-    { enabled: chatActive },
+    {
+      enabled: chatActive,
+      claims: () =>
+        plusOpen ||
+        (claimsShortcut() && isSurfaceInForeground(COMPOSER_INPUT_SELECTOR)),
+    },
   );
 
   const runPromptList = useCallback(
@@ -8243,7 +8266,7 @@ const ComposerRightControls: FC<{
     findPromptQueueEntry(s, queueThreadIds),
   );
   const isQueueRunning = Boolean(queueEntry);
-  const activeThreadId = useChatRuntimeStore((state) => state.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const threadRemoteId = useAuiState(
     ({ threadListItem }) => threadListItem.remoteId,
   );
@@ -8311,6 +8334,7 @@ const ComposerRightControls: FC<{
   const chatActive = useChatActive();
   const threadRunning = useAuiState(({ thread }) => thread.isRunning);
   const controlsRef = useRef<HTMLDivElement>(null);
+  const claimsShortcut = useChatShortcutClaims(controlsRef);
   // Claimed only while foreground: Compare keeps this composer mounted and inert behind its own.
   useShortcut(
     "stopGeneration",
@@ -8324,6 +8348,7 @@ const ComposerRightControls: FC<{
     {
       enabled: chatActive && (threadRunning || isResearchActive),
       claims: () =>
+        claimsShortcut() &&
         controlsRef.current !== null &&
         !controlsRef.current.closest('[aria-hidden="true"], [inert]'),
     },
@@ -9074,6 +9099,7 @@ const ASSISTANT_PART_COMPONENTS = {
       search_knowledge_base: KnowledgeBaseToolUIConfirmable,
       read_skill: ReadSkillToolUIConfirmable,
       update_memory: withToolConfirmation(MemoryToolUI),
+      update_todos: withToolConfirmation(TaskListToolUI),
       studio_load_skill: ReadSkillToolUIConfirmable,
       python: PythonToolUIConfirmable,
       terminal: TerminalToolUIConfirmable,
@@ -9479,7 +9505,7 @@ const useOwnsResearchMessage = () => {
 
 // After a reload `thread.isRunning` is false while durable research runs; gate on this too.
 const useThreadResearchActive = (): boolean => {
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   return useResearchRunStore((state) => {
     const runId = activeThreadId
       ? state.latestRunByThreadId[activeThreadId]
@@ -9660,6 +9686,40 @@ const CopyButton: FC = () => {
   );
 };
 
+const SendToMainChatButton: FC = () => {
+  const t = useT();
+  const aui = useAui();
+  const origin = useContext(SideChatOriginContext);
+  const [sent, setSent] = useState(false);
+  const resetTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (resetTimeoutRef.current) clearTimeout(resetTimeoutRef.current);
+  }, []);
+  const send = () => {
+    const text = stripSearchImageTokens(aui.message().getCopyText());
+    if (!sendToMainChat(origin(), text)) {
+      toast.info(t("messageActions.mainChatGone"));
+      return;
+    }
+    setSent(true);
+    if (resetTimeoutRef.current) clearTimeout(resetTimeoutRef.current);
+    resetTimeoutRef.current = setTimeout(() => {
+      setSent(false);
+      resetTimeoutRef.current = null;
+    }, COPY_RESET_MS);
+  };
+  const label = sent ? t("messageActions.addedToMainChat") : t("messageActions.addToMainChat");
+  return (
+    <TooltipIconButton tooltip={label} aria-label={label} onClick={send} data-send-to-main-chat="">
+      <HugeiconsIcon
+        icon={sent ? Tick02Icon : ArrowTurnBackwardIcon}
+        strokeWidth={1.75}
+        className="size-icon"
+      />
+    </TooltipIconButton>
+  );
+};
+
 const EditAssistantMessageButton: FC = () => {
   const t = useT();
   const messageId = useAuiState(({ message }) => message.id);
@@ -9770,6 +9830,7 @@ const AssistantActionBar: FC = () => {
   const ttsEnabled = useVoiceSettingsStore((s) => s.ttsEnabled);
   // On by default; off moves Edit response into the More menu.
   const inlineEdit = useChatPreferencesStore((s) => s.showInlineEditResponse);
+  const inSideChat = useInDetachedChat();
   // hideWhenRunning is thread-level; keep the bar while speaking, it holds the only Stop control.
   const speaking = useAuiState(({ message }) => message.speech != null);
   const reloadButton = (
@@ -9793,6 +9854,7 @@ const AssistantActionBar: FC = () => {
         className="aui-assistant-action-bar-root col-start-3 row-start-2 flex min-w-0 flex-wrap items-center gap-1 text-chat-icon-fg [&_button:not([data-slot=message-timing-trigger])]:size-8 [&_button]:!rounded-full [&_button:hover]:bg-chat-icon-bg-hover [&_button:hover]:text-chat-icon-fg-hover"
       >
         <CopyButton />
+        {inSideChat && <SendToMainChatButton />}
         {inlineEdit && <EditAssistantMessageButton />}
         {!researchRunId && !researchActive && (
           reloadUnavailableReason ? reloadButton : (
