@@ -1,7 +1,7 @@
-name: ciopt-zoo-trace
+name: ciopt-zoo-trace2
 on:
   push:
-    branches: ['ciopt-zoo-trace']
+    branches: ['ciopt-zoo-trace2']
 permissions:
   contents: read
 jobs:
@@ -9,10 +9,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {combo: {id: tlatest, t: "transformers>=5,<=5.27.1", r: "trl>=1,<2"}, shard: 1}
-          - {combo: {id: tlatest, t: "transformers>=5,<=5.27.1", r: "trl>=1,<2"}, shard: 2}
-          - {combo: {id: tlatest, t: "transformers>=5,<=5.27.1", r: "trl>=1,<2"}, shard: 3}
+        combo:
+          - {id: pyproject, t: "__from_pyproject__", r: "__from_pyproject__"}
+          - {id: t4576, t: "transformers==4.57.6", r: "trl>=0.18.2,<1.0.0"}
+          - {id: tlatest, t: "transformers>=5,<=5.27.1", r: "trl>=1,<2"}
+        shard: [2, 3, 5, 6]
     name: trace ${{ matrix.combo.id }} ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -39,14 +40,14 @@ jobs:
           X=$GITHUB_WORKSPACE/.github/zooexp; O=$RUNNER_TEMP/o; mkdir -p $O; pip freeze > $O/freeze.txt
           ls -la $(python -c 'import site;print(site.getsitepackages()[0])') | grep -i unsloth || true
           python $X/patch_conftest.py
-          strace -f -y --seccomp-bpf -e trace=file,process -o "|grep -aE '$GITHUB_WORKSPACE|clone|fork|ZTMARK|unsloth-[0-9]' > $RUNNER_TEMP/tr.txt" python $X/fz.py $O ${{ matrix.shard }}/3
+          strace -f -y --seccomp-bpf -e trace=file,process -o "|grep -aE '$GITHUB_WORKSPACE|clone|fork|ZTMARK|unsloth-[0-9]' > $RUNNER_TEMP/tr.txt" python $X/fz.py $O ${{ matrix.shard }}/6
           wc $RUNNER_TEMP/tr.txt
           python $X/attrib.py $RUNNER_TEMP/tr.txt $GITHUB_WORKSPACE $O/ev.json
           head -c 3000000 $RUNNER_TEMP/tr.txt | gzip > $O/tr_head.gz
       - name: rerun what did not fully pass, with the conftest import
         if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}/unsloth-zoo
-        run: python $GITHUB_WORKSPACE/.github/zooexp/fz.py $RUNNER_TEMP/o ${{ matrix.shard }}/3 --files $RUNNER_TEMP/o/redo.txt --normal
+        run: python $GITHUB_WORKSPACE/.github/zooexp/fz.py $RUNNER_TEMP/o ${{ matrix.shard }}/6 --files $RUNNER_TEMP/o/redo.txt --normal
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:

@@ -29,16 +29,33 @@ def child(f, slug):
         import traceback; traceback.print_exc()
     finally:
         sys.stdout.flush(); sys.stderr.flush(); os._exit(rc)
+def avail():
+    return next(int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable"))
+def rss(p):
+    n = 0
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                if os.getsid(int(d)) == p: n += int(open(f"/proc/{d}/statm").read().split()[2]) // 256
+            except (OSError, ValueError): pass
+    return n
 live, res, q, t0 = {}, {}, list(files), time.time()
 while q or live:
-    while q and len(live) < J:
+    while q and len(live) < J and (not live or avail() > 5000):
         f = q.pop(0); slug = f.replace("/", "__")[:-3]; pid = os.fork()
         if pid == 0: child(f, slug)
         live[pid] = (f, slug, time.time())
+    if live and avail() < 1200:
+        big = max(live, key=rss); print("LOW MEMORY", avail(), "MB: killing", live[big][0], rss(big), "MB", flush=True)
+        for d in os.listdir("/proc"):
+            try:
+                if d.isdigit() and os.getsid(int(d)) == big: os.kill(int(d), signal.SIGKILL)
+            except OSError: pass
+        time.sleep(2)
     pid, st = os.waitpid(-1, os.WNOHANG)
     if pid == 0:
         for p, (f, s, t) in list(live.items()):
-            if time.time() - t > 900:
+            if time.time() - t > 600:
                 try: os.killpg(p, signal.SIGKILL)
                 except OSError: pass
         time.sleep(0.05); continue
@@ -52,7 +69,7 @@ while q or live:
             r["tests"][f"{c.get('classname')}::{c.get('name')}"] = [kind, msg]
     except Exception as e: r["xml"] = repr(e)
     res[f] = r
-    if len(res) % 25 == 0: print(f"{len(res)}/{len(files)} {time.time()-t0:.0f}s", flush=True)
+    if len(res) % 25 == 0: print(f"{len(res)}/{len(files)} {time.time()-t0:.0f}s avail {avail()}MB", [v[0] for v in live.values()], flush=True)
 json.dump(res, open(f"{out}/res.{tag}.json", "w"))
 redo = [f for f, r in res.items() if r["rc"] != 0 or any(v[0] != "pass" for v in r["tests"].values())]
 if not normal: open(f"{out}/redo.txt", "w").write("\n".join(redo))
