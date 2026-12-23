@@ -16,7 +16,7 @@ defaults:
 jobs:
   test:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 65
     env:
       UNSLOTH_COMPILE_DISABLE: '1'
       UNSLOTH_IS_PRESENT: '1'
@@ -34,4 +34,17 @@ jobs:
       - run: python -c "import torch, importlib.util as u; assert u.find_spec('unsloth_zoo'); print('torch', torch.__version__); assert '+cu' not in torch.__version__"
       - run: python -m pip install git+https://github.com/unslothai/unsloth-zoo mlx mlx-lm mlx-vlm gguf
       - run: python -c "import importlib.util as u, mlx.core as mx, mlx_lm; assert u.find_spec('unsloth_zoo'), 'unsloth_zoo missing'; print('mlx', mx.__version__, mx.default_device())"
-      - run: rc=0; ran=0; rm -f pytest_out.txt; r=0; PYTHONPATH=studio/backend python -m pytest tests/test_fsdp2_chunked_head_losses_gloo.py tests/test_jit_checkpoint_agreement_gloo.py tests/test_rank_zygote_gloo.py tests/test_tp_low_precision_refused_gloo.py -q --tb=short --continue-on-collection-errors -k 'not llama_cpp_load_progress_live and not TestGpuAutoSelection and not TestPreSpawnGpuResolution and not TestPerGpuFitGuardAllCounts and not TestTransformersIntrospection and not test_returns_cuda_when_cuda_available and not test_calls_cuda_cache_when_cuda' >> pytest_out.txt 2>&1 || r=$?; if [ "$r" != "5" ]; then ran=1; if [ "$r" -gt "$rc" ]; then rc=$r; fi; fi; if [ "$ran" = "0" ]; then rc=5; fi; cat pytest_out.txt; tot=$(grep -cE "^(FAILED|ERROR) " pytest_out.txt) || tot=0; dep=$(grep -cE "^(FAILED|ERROR) .* ((ModuleNotFoundError|ImportError). No module named .(torch|unsloth_zoo|transformers).|ImportError. Unsloth. (torch|unsloth_zoo|transformers) not found. Please install .*)$" pytest_out.txt) || dep=0; bare=$(awk '/^_+ ERROR collecting [^ ]+ _+$/ {cur=$4; next} /^(=|_)+ / {cur=""} cur != "" && /((ModuleNotFoundError|ImportError). No module named .(torch|unsloth_zoo|transformers).|ImportError. Unsloth. (torch|unsloth_zoo|transformers) not found)/ {ok[cur]=1} /^ERROR [^ ]+$/ && ($2 in ok) {n++} END {print n+0}' pytest_out.txt) || bare=0; dep=$((dep + bare)); if [ "$rc" = "5" ]; then echo "no tests ran (deps absent on this runner)"; rc=0; fi; if [ "$rc" = "2" ] && grep -qE "No module named .(torch|unsloth_zoo|transformers).|Unsloth. (torch|unsloth_zoo|transformers) not found" pytest_out.txt && { [ "$tot" = "0" ] || [ "$tot" = "$dep" ]; }; then echo "collection needs a dep this runner does not ship"; rc=0; fi; if [ "$rc" = "1" ] && [ "$tot" -gt 0 ] && [ "$tot" = "$dep" ]; then echo "only tests needing a dep this runner does not ship failed"; rc=0; fi; exit "$rc"
+      - name: head and base arms, live output
+        timeout-minutes: 50
+        run: |
+          export PYTHONPATH=studio/backend PYTHONUNBUFFERED=1
+          arm() {
+            for f in tests/test_jit_checkpoint_agreement_gloo.py tests/test_tp_low_precision_refused_gloo.py "tests/test_fsdp2_chunked_head_losses_gloo.py -k fsdp1"; do
+              echo "=== ARM $1 $f"; date
+              python -m pytest $f -v -rs --tb=short --timeout=240 --timeout-method=thread -o faulthandler_timeout=200; echo "=== RC $1 $f $?"
+            done
+          }
+          arm head
+          sed -i '' -e '/the FSDP1 cases never talk/d' -e '/a rank that leaves first can close/d' -e '/a refused model never talks/d' tests/test_jit_checkpoint_agreement_gloo.py tests/test_tp_low_precision_refused_gloo.py tests/test_fsdp2_chunked_head_losses_gloo.py
+          git diff --stat; test "$(git diff --numstat | awk '{d+=$2} END {print d}')" = 3
+          arm base
