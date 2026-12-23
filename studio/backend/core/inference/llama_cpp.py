@@ -78,11 +78,12 @@ from core.inference.context_window import (
     clamp_compaction_headroom_ratio,
     local_fit_limits,
     prompt_budget,
+    prompt_trigger,
     compact_completed_tool_arguments,
-    compact_executed_call_arguments,
     compact_newest_tool_arguments,
     compact_refused_tool_arguments,
     _last_index_with_call,
+    source_of,
     estimate_message_tokens_with_priced_images,
     _reply_floor,
     estimate_messages_tokens_conservative,
@@ -90,6 +91,7 @@ from core.inference.context_window import (
     evicted_messages,
     first_changed_message,
     fit_rolling_context,
+    goes_on_from_notes,
     has_unpriced_media,
     image_dimensions,
     messages_with_priced_images,
@@ -99,6 +101,7 @@ from core.inference.context_window import (
     tool_result_budget,
     turn_is_servable,
     turn_overflow_tokens,
+    without_own_text,
 )
 from core.inference.llama_tool_schema import llama_grammar_tools
 from core.inference.llama_video_input import video_tools
@@ -339,6 +342,8 @@ def _fit_context(messages, **kwargs):
     checkpoint_source = kwargs.pop("checkpoint_source", None)
     retain_tool_receipts = kwargs.pop("retain_tool_receipts", False)
     replay_only = bool(kwargs.pop("replay_only", False))
+    recalled_message_ids = kwargs.pop("recalled_message_ids", None)
+    turn_record = kwargs.pop("turn_record", None)
     attachment_window = kwargs.pop("attachment_window", None) or (
         kwargs.get("context_length"),
         kwargs.get("max_tokens"),
@@ -412,6 +417,8 @@ def _fit_context(messages, **kwargs):
             fitted, truncation = checkpoint.fit_checkpoint_context(
                 messages,
                 can_reset = lambda: not _is_degraded(),
+                recalled_message_ids = recalled_message_ids,
+                turn_record = turn_record,
                 retain_tool_receipts = retain_tool_receipts,
                 searchable = lambda: recall_offered and not _is_degraded(),
                 force_reset = force_reset,
@@ -426,7 +433,35 @@ def _fit_context(messages, **kwargs):
                 return fitted, truncation
     except Exception:  # noqa: BLE001 -- a policy failure must never break a chat
         logger.warning("Checkpoint fit failed; falling back to the rolling window", exc_info = True)
+    if turn_record is not None:
+        fitted = _fit_without_reset(
+            messages,
+            turn_record,
+            source = checkpoint_source,
+            searchable = can_reset and recall_offered and not _archive_write_failed(),
+            **kwargs,
+        )
+        if fitted is not None:
+            return fitted
     return _fit_rolling_remembered(messages, kwargs)
+
+
+def _fit_without_reset(
+    messages, turn_record, *, context_length, max_tokens, count_tokens, **kwargs
+):
+    from core.inference.turn_record import fit_without_reset
+    known = ("protected_message_ids", "sticky_dropped", "headroom_ratio", "on_evict", "force")
+    return fit_without_reset(
+        messages,
+        turn_record,
+        context_length = context_length,
+        max_tokens = max_tokens,
+        count_tokens = count_tokens,
+        estimate_message = kwargs["estimate_message"],
+        source = kwargs.get("source"),
+        searchable = bool(kwargs.get("searchable")),
+        **{name: kwargs[name] for name in known if kwargs.get(name) is not None},
+    )
 
 
 def _fit_rolling_remembered(messages, kwargs):
@@ -477,9 +512,11 @@ def _fit_with_instruction_pins(
     anchor_ids = None,
     on_compacting = None,
     continue_final_message = False,
+    trims_reply = False,
     **kwargs,
 ):
-    """Pins are recomputed each fit (inline recall swaps the user dict), dropped if they block a fit, and must never mutate the anchor set the caller passed."""
+    """Pins are recomputed each fit (inline recall swaps the user dict), dropped if they block a fit, and must never mutate the anchor set the caller passed.
+    ``trims_reply``: the reply to go on with is this run's own, so it may be shown in part in any chat."""
     if on_compacting is not None:
         kwargs["on_evict"] = _once(on_compacting)
     percent = kwargs.pop("compaction_percent", None)
@@ -495,9 +532,9 @@ def _fit_with_instruction_pins(
     fitted, truncation = _fit_pinned(messages, anchor_ids, kwargs)
     if (
         continue_final_message
-        and kwargs.get("keeps_boundary")
+        and (trims_reply or kwargs.get("keeps_boundary"))
         and not kwargs.get("replay_only")
-        and _window_exhausted(truncation, window)
+        and _window_exhausted(truncation, window - _reply_floor(window) if trims_reply else window)
     ):
         return _fit_visible_replay(fitted, truncation, anchor_ids, kwargs["count_tokens"])
     return fitted, truncation
@@ -644,6 +681,11 @@ from core.inference.mcp_images import (
 )
 from core.inference.tool_facts import STEPWISE, repeatable
 from core.inference.tool_tasks import offers_background_tasks
+from core.inference.turn_record import (
+    TurnRecord,
+    recall_budget as later_recall_budget,
+    request_text,
+)
 from core.inference.tool_loop_controller import (
     TRUNCATED_TOOL_TURN_MESSAGE,
     RagSearchProgress,
@@ -2091,7 +2133,7 @@ def _live_test(conversation: list[dict], branch: list[dict]) -> Callable[[dict],
     from core.inference.tools import _RECALL_BLOCK
 
     opener, closer = _RECALL_BLOCK.split("{text}")
-    live = {id(message) for message in conversation}
+    live = {id(source_of(message)) for message in conversation}
     recalled = [
         (message, text)
         for message in conversation
@@ -2111,7 +2153,7 @@ def _live_test(conversation: list[dict], branch: list[dict]) -> Callable[[dict],
                 del recalled[index]
                 break
 
-    return lambda message: id(message) in live
+    return lambda message: id(source_of(message)) in live
 
 
 def _with_transcript_link(messages: list[dict], thread_id: Optional[str]) -> list[dict]:
@@ -2766,10 +2808,12 @@ def _archive_and_recall(
     query_messages: Optional[list[dict]] = None,
     keep_sent: bool = False,
     replacement_budget_tokens: Optional[int] = None,
+    turn_record: Optional[TurnRecord] = None,
 ) -> dict:
     """Never raises: any failure falls back to the plain fitted messages. Recall runs at most once per request or refits stack recall blocks.
     ``query_messages`` is the client's transcript: a tool loop's live branch ends on its own notices, not the user's question.
-    ``keep_sent``: the caller priced sent blocks (`_sent_recall_blocks`); the budget is new room."""
+    ``keep_sent``: the caller priced sent blocks (`_sent_recall_blocks`); the budget is new room.
+    ``turn_record``: its stand-ins are never archived, and while it is shown recall skips the turn it covers."""
     result = {
         "conversation": conversation,
         "events": [],
@@ -2785,10 +2829,15 @@ def _archive_and_recall(
         if not conversation_archive.enabled():
             return result
 
+        fitted = conversation
+        if turn_record is not None:
+            before, fitted = turn_record.originals(before), turn_record.originals(conversation)
         # A refit can evict a turn still carrying a kept block: archive the client's wording.
         prefixes = _stored_recall_prefixes(thread_id)
         gone = [
-            _without_recall(message, prefixes) for message in evicted_messages(before, conversation)
+            _without_recall(source_of(message), prefixes)
+            for message in evicted_messages(before, fitted)
+            if not goes_on_from_notes(message)
         ]
         if background:
             # llama.cpp only: its streams gate the idle-gap worker (`inference_running`).
@@ -2800,8 +2849,8 @@ def _archive_and_recall(
             conversation_archive.archive_turns(
                 thread_id,
                 gone,
-                live = conversation,
-                branch = branch_messages or conversation,
+                live = fitted,
+                branch = branch_messages or fitted,
                 cancel_check = cancel_check,
             )
             if gone
@@ -2819,6 +2868,12 @@ def _archive_and_recall(
             result["counts"] = counts
             return result
 
+        if turn_record is not None and turn_record.shown_in(conversation):
+            # The record quotes this turn's own results; only earlier turns are left to recall.
+            branch_messages = query_messages
+            if sum(message.get("role") == "user" for message in query_messages or ()) < 2:
+                result["counts"] = counts
+                return result
         head, keys, attached, blocks = _sticky_recall_state(thread_id, conversation)
         newest = max(keys, default = None)
         budget = max(0, int(recall_budget_tokens or 0))
@@ -2975,6 +3030,10 @@ def _search_recall(
 
     attempts = []
     attempt_k = top_k
+    if count_tokens is not None and budget_tokens > 0:
+        # Most turns are far shorter than a full chunk. With one passage alone, a turn came back
+        # without the later one that corrects it.
+        attempt_k = _recall_top_k(1 << 30)
     while True:
         attempts.append(attempt_k)
         if attempt_k <= 1:
@@ -3017,7 +3076,7 @@ def _search_recall(
                     continue
                 logger.info("conversation_recall.dropped_over_budget budget=%s", budget_tokens)
                 return None
-            return candidate, recall, grew, index > 0
+            return candidate, recall, grew, k < top_k
     return None
 
 
@@ -3588,6 +3647,9 @@ _DEFAULT_STREAM_STALL_TIMEOUT_S = 120.0  # 2 min
 _MAX_TOOL_CALLS_PER_TURN = 8
 # The first retry already runs with thinking off; more attempts rarely help.
 _MAX_LENGTH_CONTINUATIONS = 2
+# Cut replies go on past those two while what they wrote stays under this: in a small window two
+# replies are only a few thousand tokens. A large window passes it within the two.
+_CUT_REPLY_TOKENS = 32_768
 _CONTINUE_AFTER_LENGTH_STATUS = "Continuing after a long thought..."
 _CONTINUE_TRUNCATED_ANSWER_STATUS = "Continuing the answer..."
 _FINAL_ANSWER_TOOL_LIMIT_MESSAGE = (
@@ -3629,6 +3691,8 @@ _FINAL_ANSWER_RETRY_NUDGE = (
 )
 # Below this a tool result carries only the cut notice; the floor catches a collapse to zero.
 _MIN_USEFUL_RESULT_TOKENS = 64
+# Below this a short error no longer fits, so the call that ran gives up its own text for the result.
+_SHORT_RESULT_TOKENS = 256
 _LEAD_RAW_THINK_RE = re.compile(r"\A\s*(?:\[THINK\].*?\[/THINK\]|<think>.*?</think>)", re.DOTALL)
 # llama.cpp's default per-image embedding cap plus mtmd's delimiters, when the admission figure is out of reach.
 _FALLBACK_IMAGE_TOKENS = 4096 + 128
@@ -64122,21 +64186,31 @@ class LlamaCppBackend:
                     yield {"type": "context_truncated", **truncation}
             except Exception as exc:
                 logger.warning("Could not preflight the rolling context window: %s", exc)
-        _budget = self._window_thinking_budget(
-            openai_messages,
-            None,
-            max_tokens,
-            thinking_budget_tokens,
-            enable_thinking,
-            _reasoning_kw,
-            bool(payload.get("continue_final_message")),
-            cancel_event,
-            recoverable = (
-                record_cut_thought
-                and _request_uses_checkpoint(context_policy)
-                and (_can_reset if retry_preflight_context_length is not None else _retry_can_reset)
-            ),
-        )
+
+        def _closing_budget(sent, auto_resume = True):
+            return self._window_thinking_budget(
+                sent["messages"],
+                None,
+                max_tokens,
+                thinking_budget_tokens,
+                enable_thinking,
+                _reasoning_kw,
+                bool(sent.get("continue_final_message")),
+                cancel_event,
+                recoverable = (
+                    record_cut_thought
+                    and _request_uses_checkpoint(context_policy)
+                    and (
+                        _can_reset
+                        if retry_preflight_context_length is not None
+                        else _retry_can_reset
+                    )
+                ),
+                auto_resume = auto_resume,
+            )
+
+        _reopens_thoughts = self._reopens_thoughts(context_overflow)
+        _budget = thinking_budget_tokens if _reopens_thoughts else _closing_budget(payload)
         if _budget is not None:
             payload["thinking_budget_tokens"] = _budget
         answer_stops = self._answer_stops(stop, enable_thinking, _reasoning_kw)
@@ -64229,6 +64303,15 @@ class LlamaCppBackend:
                     cancel_event,
                     first_token_deadline = first_token_deadline,
                 )
+                if self._reopens_replies(context_overflow):
+                    from core.inference.cut_thought import read_on
+                    chunks = read_on(
+                        chunks,
+                        self._reply_reader(
+                            payload, cancel_event, resumed_reasoning, _closing_budget, thread_id
+                        ),
+                        thoughts = _reopens_thoughts,
+                    )
                 if repair_marco:
                     chunks = repair_marco_reasoning_stream(
                         chunks, expect_answer_boundary = expect_marco_answer_boundary
@@ -64468,6 +64551,202 @@ class LlamaCppBackend:
         count = len(tokens) if isinstance(tokens, list) else -(-len(reasoning) // 4)
         return min(count, int(completion_tokens))
 
+    def _reopens_thoughts(self, context_overflow: Optional[str]) -> bool:
+        """Whether a thought the window cuts goes on in a new request, so that none has to be closed."""
+        return bool(
+            self._supports_reasoning
+            and self._reopens_replies(context_overflow)
+            and os.environ.get("UNSLOTH_CHECKPOINT_REASONING", "unlimited") == "unlimited"
+        )
+
+    def _reopens_replies(self, context_overflow: Optional[str]) -> bool:
+        return bool(
+            getattr(self, "_resumes_thoughts", False)
+            and not getattr(self, "_is_diffusion", False)
+            and context_overflow == "truncate_oldest"
+            and self._effective_context_length
+        )
+
+    def _carry_on(
+        self,
+        payload,
+        thought,
+        written,
+        usage,
+        cancel_event,
+        left: Optional[int] = None,
+    ) -> tuple[str, int]:
+        """What stands for a thought the window cut in the next prompt: the model's own notes of it,
+        for which it is asked here, and its last part. With the tokens the notes took, at most half
+        of what is ``left`` of the caller's cap."""
+        from core.inference.chat_template_helpers import neutralize_control_markup_in_messages
+        from core.inference.cut_thought import CutThought
+
+        before = list(payload["messages"])
+        if payload.get("continue_final_message"):
+            before.pop()
+        cut = CutThought(
+            thought,
+            written,
+            int(usage.get("completion_tokens") or 0),
+            int(usage.get("prompt_tokens") or 0),
+            self._effective_context_length,
+        )
+        asked = cut.ask_for_notes(payload, before, shown = bool(self._thought_close()))
+        if left is not None:
+            asked["max_tokens"] = max(1, min(asked["max_tokens"], left // 2))
+        asked["messages"][-1:] = neutralize_control_markup_in_messages(
+            asked["messages"][-1:], None, self.markup_profile
+        )
+        notes, spent = "", 0
+        try:
+            url = f"{self.base_url}/v1/chat/completions"
+            with self._open_stream(url, asked, cancel_event) as (response, deadline):
+                text = "".join(
+                    self._iter_text_cancellable(
+                        response, cancel_event, first_token_deadline = deadline
+                    )
+                )
+            for line in text.split("\n"):
+                event = json.loads(line[6:]) if line.startswith("data: {") else {}
+                for choice in event.get("choices") or ():
+                    notes += (choice.get("delta") or {}).get("content") or ""
+                    spent += 1
+                spent = (
+                    _backfill_usage_from_timings(event.get("usage"), event.get("timings")) or {}
+                ).get("completion_tokens") or spent
+        except Exception:
+            # The last part of the thought is there without them.
+            logger.info("No notes of the cut thought", exc_info = True)
+        logger.info(
+            "Thought cut off after %d tokens; going on from %d characters of notes and its last part",
+            cut.spent,
+            len(notes),
+        )
+        return cut.carried_on(notes), spent
+
+    def _with_open_answer(self, payload: dict, said: str, thread_id) -> Optional[list[dict]]:
+        """The prompt in which a cut answer goes on, or None where no window holds it. An answer
+        longer than the window is shown by how it began and its last part."""
+        from core.inference.chat_template_helpers import (
+            neutralize_control_markup_in_messages,
+            trailing_assistant_text,
+        )
+
+        window = self._effective_context_length
+        messages = list(payload["messages"])
+        if payload.get("continue_final_message"):
+            said = (trailing_assistant_text(messages) or "") + said
+            messages.pop()
+        messages.append({"role": "assistant", "content": said})
+
+        def _count(fitted):
+            return self.count_chat_tokens(
+                neutralize_control_markup_in_messages(
+                    self._countable_messages(fitted), None, self.markup_profile
+                ),
+                None,
+                None,
+                strict = True,
+                chat_template_kwargs = payload.get("chat_template_kwargs"),
+                continue_final_message = True,
+            )
+
+        try:
+            fitted, _truncation = _fit_with_instruction_pins(
+                messages,
+                continue_final_message = True,
+                trims_reply = True,
+                keeps_boundary = _keeps_compaction_boundary(thread_id),
+                context_length = window,
+                # Room to write on for a while, not for the few lines that would just fit.
+                max_tokens = window // 4,
+                count_tokens = _count,
+                estimate_message = self._estimate_countable_message,
+            )
+            if _count(fitted) + _reply_floor(window) > window:
+                return None
+        except Exception:
+            logger.debug("a cut answer could not be measured", exc_info = True)
+            return None
+        return neutralize_control_markup_in_messages(fitted, None, self.markup_profile)
+
+    def _reply_reader(self, payload, cancel_event, thought, closing_budget, thread_id):
+        """``reopen`` for `cut_thought.read_on`: the request that goes on after a cut reply."""
+        from core.inference.chat_template_helpers import neutralize_control_markup_in_messages
+
+        window = self._effective_context_length
+        url = f"{self.base_url}/v1/chat/completions"
+        before = payload["messages"][: -1 if thought else None]
+        cuts, last = [0, 0], [payload]
+
+        def _read(sent):
+            with self._open_stream(url, sent, cancel_event) as (response, deadline):
+                yield from self._iter_text_cancellable(
+                    response, cancel_event, first_token_deadline = deadline
+                )
+
+        def _stopped():
+            return cancel_event is not None and cancel_event.is_set()
+
+        def reopen(written, said, usage):
+            spent, notes = usage["completion_tokens"], 0
+            cap = payload.get("max_tokens")
+            left = cap - cuts[1] - spent if cap and cap < window else None
+            over = cuts[0] >= _MAX_LENGTH_CONTINUATIONS and cuts[1] >= _CUT_REPLY_TOKENS
+            if (
+                over
+                or (left is not None and left <= 0)
+                or _stopped()
+                or is_repetition_dominated(said or written)
+                # A grammar starts over with each request.
+                or (said and payload.get("grammar"))
+            ):
+                return None
+            sent = dict(payload)
+            if said:
+                sent["messages"] = self._with_open_answer(last[0], said, thread_id)
+                if sent["messages"] is None:
+                    return None
+                sent.update(continue_final_message = True, add_generation_prompt = False)
+            else:
+                begun = "" if cuts[0] else thought
+                text, notes = self._carry_on(
+                    last[0], begun + written, len(written), usage, cancel_event, left
+                )
+                if _stopped():
+                    return None
+                carried = [
+                    {"role": "assistant", "content": text},
+                    {"role": "user", "content": _continue_after_length_message()},
+                ]
+                sent["messages"] = [
+                    *before,
+                    *neutralize_control_markup_in_messages(carried, None, self.markup_profile),
+                ]
+                sent.pop("continue_final_message", None)
+                sent.pop("add_generation_prompt", None)
+            cuts[0], cuts[1] = cuts[0] + 1, cuts[1] + spent + notes
+            if left is not None:
+                sent["max_tokens"] = max(1, left - notes)
+            if not said and cuts[0] >= _MAX_LENGTH_CONTINUATIONS and cuts[1] >= _CUT_REPLY_TOKENS:
+                budget = closing_budget(sent, auto_resume = False)
+                if budget is not None:
+                    sent["thinking_budget_tokens"] = budget
+            last[0] = sent
+            chunks = _read(sent)
+            try:
+                first = next(chunks, "")
+            except RuntimeError as exc:
+                if _stopped() or _is_gpu_device_lost(exc):
+                    raise
+                # Refused: what is there already is the reply, not an error.
+                logger.warning("A cut reply could not go on: %s", exc)
+                return None
+            return itertools.chain((first,), chunks), notes
+
+        return reopen
+
     def _window_thinking_budget(
         self,
         messages: list[dict],
@@ -64617,10 +64896,16 @@ class LlamaCppBackend:
             ).get("content")
             if isinstance(text, str) and text.strip():
                 kept = text.strip()
+        return kept, self._thought_close()
+
+    def _thought_close(self) -> str:
+        """What the template writes between a thought and its answer; empty when it drops the thought."""
+        from core.inference import cut_thought
+
         cache_key = getattr(self, "_model_identifier", None) or self.base_url
         cached = getattr(self, "_thought_close_marker", None)
         if cached is not None and cached[0] == cache_key:
-            return kept, cached[1]
+            return cached[1]
         close = cut_thought.close_marker_from_template(
             lambda messages: (
                 self._llama_post_json(
@@ -64630,7 +64915,7 @@ class LlamaCppBackend:
             ).get("prompt")
         )
         self._thought_close_marker = (cache_key, close)
-        return kept, close
+        return close
 
     # ── Tool-calling agentic loop ──────────────────────────────
 
@@ -64776,8 +65061,10 @@ class LlamaCppBackend:
         _live_turn = _open_live_tool_turn(thread_id, _incoming_digests, conversation, _model_key)
         # Seeded with tool results an explicit skill load relies on, so fitting keeps them.
         _rolling_anchor_ids: set[int] = set(instruction_anchor_ids or ())
-        # Recall once per request, or each refit stacks more recalled turns.
+        # Recall once per request, or refits stack more; a reset drops the last, so it may recall again.
         _conversation_recall_done = False
+        _epoch_recall_ids: set[int] = set()
+        _recall_released = False
         # Apply the sticky boundary once; refits run on already-fitted history.
         _sticky_boundary_applied = False
         # Later fits run on the cut history, so the cut stays put even without a saved thread.
@@ -64789,6 +65076,7 @@ class LlamaCppBackend:
         # needs the live branch, which the client's messages identify; restored dicts are new, so
         # both lists match by identity.
         _request_branch: list[dict] = list(conversation)
+        _request_text = request_text(_request_branch)
         # Accumulates everything this request adds (conversation already lost earlier evictions); an
         # evicted tool exchange is archived, and filtered against client messages it looks abandoned
         # and is refused, losing a needed tool result.
@@ -64796,12 +65084,42 @@ class LlamaCppBackend:
         _live_branch_ids: set[int] = {id(message) for message in conversation}
         _projected = {}
 
+        def _new_to_branch(current: list[dict]) -> list[dict]:
+            return [
+                message
+                for message in map(source_of, current)
+                if id(message) not in _live_branch_ids
+                and id(message) not in _projected
+                and not _turn_record.owns(message)
+            ]
+
         def _extend_live_branch(current: list[dict]) -> list[dict]:
-            for message in current:
-                if id(message) not in _live_branch_ids and id(message) not in _projected:
-                    _live_branch_ids.add(id(message))
-                    _live_branch.append(message)
+            for message in _new_to_branch(current):
+                _live_branch_ids.add(id(message))
+                _live_branch.append(message)
             return _live_branch
+
+        # Read only when a fit resets, which is before the branch gets the messages it drops.
+        _turn_record = TurnRecord(lambda: [*_live_branch, *_new_to_branch(conversation)])
+
+        def _keep_recalled(anchored: list[dict]) -> None:
+            nonlocal _conversation_recall_done
+            _conversation_recall_done = True
+            for message in anchored:
+                _rolling_anchor_ids.add(id(message))
+                # Inline recall rewrites the user's own turn, which no reset may drop.
+                if message.get("role") != "user":
+                    _epoch_recall_ids.add(id(message))
+
+        def _release_recalled(fitted: list[dict], truncation: Optional[dict]) -> None:
+            nonlocal _conversation_recall_done, _recall_released
+            if not (truncation and truncation.get("checkpoint_started") and _epoch_recall_ids):
+                return
+            gone = _epoch_recall_ids.difference(map(id, fitted))
+            if gone:
+                _epoch_recall_ids.difference_update(gone)
+                _rolling_anchor_ids.difference_update(gone)
+                _conversation_recall_done, _recall_released = False, True
 
         for message in reversed(conversation):
             if message.get("role") == "user":
@@ -65227,12 +65545,30 @@ class LlamaCppBackend:
 
         def _recovery_turn(rows):
             for i in range(len(rows) - 1, -1, -1):
-                if (
-                    rows[i].get("role") == "user"
-                    and rows[i].get("content") != _continue_after_length_message()
-                ):
+                if rows[i].get("role") == "user" and not goes_on_from_notes(rows[i]):
                     return rows[i:]
             return rows
+
+        def _shorten_notes(rows, tools, reasoning_kw):
+            """Once the model went on to a call, the last part of its cut thought is the first to
+            go from a prompt that gets full."""
+            short = with_newest_notes_alone(rows)
+            if short is rows or not self._effective_context_length:
+                return
+            target = prompt_budget(
+                *local_fit_limits(
+                    self._effective_context_length, _iteration_max_tokens, compaction_percent
+                )
+            )
+            try:
+                if _fit_count_tokens(rows, tools, reasoning_kw) <= target * 3 // 4:
+                    return
+            except Exception:
+                logger.debug("notes of a cut thought: prompt count failed", exc_info = True)
+                return
+            _extend_live_branch(rows)
+            _projected.update((id(new), new) for new, old in zip(short, rows) if new is not old)
+            rows[:] = short
 
         def _evict_until_it_fits(
             candidate,
@@ -65248,6 +65584,7 @@ class LlamaCppBackend:
                 _fitted, _truncation = _fit_with_instruction_pins(
                     list(candidate),
                     continue_final_message = continue_flag,
+                    trims_reply = continue_flag,
                     keeps_boundary = continue_flag and _keeps_compaction_boundary(thread_id),
                     context_length = self._effective_context_length,
                     # Room the continuation needs, not the caller's cap (a small cap overstates room).
@@ -65322,6 +65659,23 @@ class LlamaCppBackend:
                 return None
             return max(0, max_tokens - _accumulated_completion_tokens - spent_this_attempt)
 
+        _reopens_thoughts = self._reopens_thoughts(context_overflow)
+
+        def _cut_replies_go_on():
+            return (
+                _length_continuations < _MAX_LENGTH_CONTINUATIONS
+                or _cut_reply_tokens < _CUT_REPLY_TOKENS
+            )
+
+        def _thoughts_go_on():
+            """Whether a thought the window cuts is taken up where it stopped, so none is forced shut."""
+            return bool(
+                _reopens_thoughts
+                and requested_choice == "auto"
+                and _edit_draft is None
+                and _cut_replies_go_on()
+            )
+
         # A forced function applies until the model produces it; execution or denial resolves it.
         _forced_choice_resolved = _auto_satisfies_forced_choice
         # Continuations get a credit so they don't consume the caller's tool budget.
@@ -65334,9 +65688,13 @@ class LlamaCppBackend:
         # Resent on the final pass with tool_choice "none": tools head the system prompt.
         _last_sent_tools = None
         _handoff_enabled = os.environ.get("UNSLOTH_WARM_HANDOFF") == "1"
+        from core.inference.cut_thought import ReplyRoom, with_newest_notes_alone
         from core.inference.edit_draft import EditDraft, SUBMIT_LINES, pending_call_note
 
         _edit_draft = None
+        _calls_go_on = self._reopens_replies(context_overflow)
+        _reply_room = ReplyRoom(self._effective_context_length)
+        _cut_reply_tokens = 0
         _retry_pins = ()
         iteration = -1
         # Cap is across the whole conversation, seeded with already promoted images.
@@ -65492,6 +65850,7 @@ class LlamaCppBackend:
             _preflight_succeeded = False
             _full_reply = None
             _round_anchors = _rolling_anchor_ids
+            _fit_percent = _reply_room.percent(compaction_percent)
             if _retry_pins:
                 _round_anchors = _round_anchors.union(map(id, _retry_pins))
                 _retry_pins = ()
@@ -65534,8 +65893,11 @@ class LlamaCppBackend:
                         ),
                         estimate_message = self._estimate_countable_message,
                         anchor_ids = _round_anchors,
+                        recalled_message_ids = _epoch_recall_ids,
+                        turn_record = _turn_record,
                         checkpoint_source = _request_branch,
                         retain_tool_receipts = True,
+                        trims_reply = _length_continuations > 0,
                         keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
                         can_reset = _iteration_can_reset,
                         recall_offered = "search_conversation" in (_enabled_tool_names or ()),
@@ -65548,7 +65910,7 @@ class LlamaCppBackend:
                         recovering_thought = recovering_thought,
                         archive_health = _archive_health,
                         **_compaction_fit_kwargs(
-                            context_policy, compaction_headroom_ratio, compaction_percent
+                            context_policy, compaction_headroom_ratio, _fit_percent
                         ),
                     )
                     if (
@@ -65562,7 +65924,15 @@ class LlamaCppBackend:
                         break
                     _sticky_boundary_applied = True
                     _loop_cut = _loop_cut or bool(truncation and truncation.get("dropped_messages"))
+                    _release_recalled(conversation, truncation)
                     _fit_recall_cap = float("inf")
+                    if _fit_percent != compaction_percent and truncation:
+                        # Recall must not take back the room this fit kept for the reply.
+                        _fit_recall_cap = max(
+                            0,
+                            prompt_trigger(self._effective_context_length, _fit_percent)
+                            - int(truncation.get("prompt_tokens_after") or 0),
+                        )
                     if (
                         _retry_whole_document
                         and not _initial_searches_sent
@@ -65666,6 +66036,7 @@ class LlamaCppBackend:
                             _before_fit,
                             branch_messages = _live_branch,
                             query_messages = _request_branch,
+                            turn_record = _turn_record,
                             thread_id = thread_id,
                             # Forge a tool exchange only when search_conversation is advertised.
                             style = (
@@ -65687,6 +66058,14 @@ class LlamaCppBackend:
                                     reply_returns = True,
                                 ),
                                 _fit_recall_cap,
+                                # Later recalls are budgeted, or each would bring on the next reset.
+                                later_recall_budget(
+                                    prompt_budget(
+                                        self._effective_context_length, _iteration_max_tokens
+                                    )
+                                )
+                                if _recall_released
+                                else float("inf"),
                             ),
                             count_tokens = lambda fitted: self.count_chat_tokens(
                                 neutralize_control_markup_in_messages(
@@ -65705,10 +66084,8 @@ class LlamaCppBackend:
                         conversation = _recalled["conversation"]
                         truncation = {**truncation, **_recalled["counts"]}
                         if _recalled["recalled"]:
-                            _conversation_recall_done = True
                             # Anchor exactly what the injection added, not the last two messages.
-                            for _message in _recalled["anchored"]:
-                                _rolling_anchor_ids.add(id(_message))
+                            _keep_recalled(_recalled["anchored"])
                             for _ev in _recalled["events"]:
                                 yield _ev
                     if (
@@ -65875,8 +66252,11 @@ class LlamaCppBackend:
                         ),
                         estimate_message = self._estimate_countable_message,
                         anchor_ids = _round_anchors,
+                        recalled_message_ids = _epoch_recall_ids,
+                        turn_record = _turn_record,
                         checkpoint_source = _request_branch,
                         retain_tool_receipts = True,
+                        trims_reply = _length_continuations > 0,
                         keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
                         can_reset = _can_reset_epoch(
                             thread_id,
@@ -65885,7 +66265,7 @@ class LlamaCppBackend:
                         ),
                         recall_offered = "search_conversation" in (_enabled_tool_names or ()),
                         **_compaction_fit_kwargs(
-                            context_policy, compaction_headroom_ratio, compaction_percent
+                            context_policy, compaction_headroom_ratio, _fit_percent
                         ),
                     )
                     if (
@@ -65897,6 +66277,7 @@ class LlamaCppBackend:
                         conversation = _before_respawn_fit
                         raise _RespawnNeedsFinalPass
                     _loop_cut = _loop_cut or bool(truncation and truncation.get("dropped_messages"))
+                    _release_recalled(conversation, truncation)
                     # Record here: the reopened stream raises before forwarding sees the refusal.
                     from core.inference import context_refusal  # noqa: PLC0415
 
@@ -65915,6 +66296,7 @@ class LlamaCppBackend:
                                 thread_id = thread_id,
                                 style = "inline",
                                 recall_done = True,
+                                turn_record = _turn_record,
                                 branch_messages = _extend_live_branch(conversation),
                                 cancel_check = lambda: bool(cancel_event and cancel_event.is_set()),
                                 background = True,
@@ -66034,25 +66416,29 @@ class LlamaCppBackend:
                                     _reply_target,
                                     _where,
                                 )
-                _budget = self._window_thinking_budget(
-                    conversation,
-                    safe_tools,
-                    _iteration_max_tokens,
-                    thinking_budget_tokens,
-                    enable_thinking,
-                    payload.get("chat_template_kwargs"),
-                    bool(payload.get("continue_final_message")),
-                    cancel_event,
-                    recoverable = (
-                        record_cut_thought
-                        and _preflight_succeeded
-                        and not _archive_health.get("degraded")
-                        and _iteration_can_reset
-                        and not _edit_draft
-                        and _request_uses_checkpoint(context_policy)
-                    ),
-                    auto_resume = requested_choice == "auto"
-                    and _length_continuations < _MAX_LENGTH_CONTINUATIONS,
+                _budget = (
+                    thinking_budget_tokens
+                    if _thoughts_go_on()
+                    else self._window_thinking_budget(
+                        conversation,
+                        safe_tools,
+                        _iteration_max_tokens,
+                        thinking_budget_tokens,
+                        enable_thinking,
+                        payload.get("chat_template_kwargs"),
+                        bool(payload.get("continue_final_message")),
+                        cancel_event,
+                        recoverable = (
+                            record_cut_thought
+                            and _preflight_succeeded
+                            and not _archive_health.get("degraded")
+                            and _iteration_can_reset
+                            and not _edit_draft
+                            and _request_uses_checkpoint(context_policy)
+                        ),
+                        auto_resume = requested_choice == "auto"
+                        and _length_continuations < _MAX_LENGTH_CONTINUATIONS,
+                    )
                 )
                 if _budget is not None:
                     payload["thinking_budget_tokens"] = _budget
@@ -66783,7 +67169,7 @@ class LlamaCppBackend:
                             _iter_finish_reason == "length"
                             and _partial_answer
                             and not tool_calls_acc
-                            and _length_continuations < _MAX_LENGTH_CONTINUATIONS
+                            and _cut_replies_go_on()
                         ):
                             # Refuse to continue repetitive output, or the echo is stitched into the answer.
                             if is_repetition_dominated(_partial_answer):
@@ -66795,10 +67181,9 @@ class LlamaCppBackend:
                             else:
                                 _length_continuations += 1
                                 logger.info(
-                                    "Answer cut off at %d chars; continuing %d/%d",
+                                    "Answer cut off at %d chars; continuing (%d)",
                                     len(_partial_answer),
                                     _length_continuations,
-                                    _MAX_LENGTH_CONTINUATIONS,
                                 )
                                 # Candidate first: an unservable retry must not spend conversation or usage.
                                 _cand_c = list(conversation)
@@ -66819,7 +67204,11 @@ class LlamaCppBackend:
                                 _fits_c = _cap_left_c != 0 and _loop_continuation_fits(
                                     _cand_c, safe_tools, _reasoning_kw, True
                                 )
-                                pins = _recovery_turn(_cand_c) if _last_progress else ()
+                                pins = (
+                                    _recovery_turn(_cand_c)
+                                    if _last_progress and not _calls_go_on
+                                    else ()
+                                )
                                 if _cap_left_c != 0 and not _fits_c:
                                     _evicted_c = _evict_until_it_fits(
                                         _cand_c, safe_tools, _reasoning_kw, True, set(map(id, pins))
@@ -66847,11 +67236,11 @@ class LlamaCppBackend:
                                     _accumulated_completion_tokens += _fu_c.get(
                                         "completion_tokens", 0
                                     )
+                                    _cut_reply_tokens += _spent_c
                                     _it_c = _iter_timings or {}
                                     _accumulated_predicted_ms += _it_c.get("predicted_ms", 0)
                                     _accumulated_predicted_n += _it_c.get("predicted_n", 0)
-                                    if _continuation_credits < _MAX_CONTINUATION_CREDITS:
-                                        _continuation_credits += 1
+                                    _continuation_credits += 1
                                     yield {"type": "status", "text": ""}
                                     yield {
                                         "type": "status",
@@ -66859,24 +67248,54 @@ class LlamaCppBackend:
                                     }
                                     continue
 
+                        _goes_on = _thoughts_go_on() and not is_repetition_dominated(
+                            reasoning_accum
+                        )
                         if (
                             _iter_finish_reason == "length"
                             and not content_accum.strip()
                             and reasoning_accum.strip()
-                            and _length_continuations < _MAX_LENGTH_CONTINUATIONS
-                            and _last_progress != _unfinished_thought_progress(reasoning_accum)
-                            and not (
-                                _preflight_succeeded
-                                and _iteration_can_reset
-                                and not (tool_controller.history or _auto or _mcp_auto)
-                                and _edit_draft is None
-                                and record_cut_thought
-                                and thread_id
-                                and _loop_budget_left(0) is None
-                                and _request_uses_checkpoint(context_policy)
-                                and not _archive_is_degraded()
+                            and (
+                                _goes_on
+                                or _length_continuations < _MAX_LENGTH_CONTINUATIONS
+                                and _last_progress != _unfinished_thought_progress(reasoning_accum)
+                                and not (
+                                    _preflight_succeeded
+                                    and _iteration_can_reset
+                                    and not (tool_controller.history or _auto or _mcp_auto)
+                                    and _edit_draft is None
+                                    and record_cut_thought
+                                    and thread_id
+                                    and _loop_budget_left(0) is None
+                                    and _request_uses_checkpoint(context_policy)
+                                    and not _archive_is_degraded()
+                                )
                             )
                         ):
+                            _fu_l = _backfill_usage_from_timings(_iter_usage, _iter_timings) or {}
+                            _spent_l = _fu_l.get("completion_tokens", 0) or int(
+                                payload.get("max_tokens") or 0
+                            )
+                            _progress, _notes_l = (
+                                # The stream holds only the resumed thought's tail.
+                                _unfinished_thought_progress(_resumed_reasoning + reasoning_accum),
+                                0,
+                            )
+                            if _goes_on and _loop_budget_left(_spent_l) != 0:
+                                yield {"type": "status", "text": _CONTINUE_AFTER_LENGTH_STATUS}
+                                _progress, _notes_l = self._carry_on(
+                                    payload,
+                                    _resumed_reasoning + reasoning_accum,
+                                    len(reasoning_accum),
+                                    {**_fu_l, "completion_tokens": _spent_l},
+                                    cancel_event,
+                                    _loop_budget_left(_spent_l),
+                                )
+                                if cancel_event is not None and cancel_event.is_set():
+                                    return
+                                _cut_reply_tokens += _spent_l + _notes_l
+                                _reply_room.replied(_spent_l, cut = True)
+                                _accumulated_completion_tokens += _notes_l
                             _length_continuations += 1
                             _cand_l = list(conversation)
                             if (
@@ -66886,16 +67305,10 @@ class LlamaCppBackend:
                                 and _cand_l[-1].get("content") == _continue_after_length_message()
                             ):
                                 del _cand_l[-2:]
-                            _last_progress = _unfinished_thought_progress(reasoning_accum)
+                            _last_progress = _progress
                             append_assistant_turn(
                                 _cand_l,
-                                {
-                                    "role": "assistant",
-                                    # The stream holds only the resumed thought's tail.
-                                    "content": _unfinished_thought_progress(
-                                        _resumed_reasoning + reasoning_accum
-                                    ),
-                                },
+                                {"role": "assistant", "content": _progress},
                                 continue_final_message = continue_final_message,
                             )
                             if _resumed_reasoning:
@@ -66906,14 +67319,10 @@ class LlamaCppBackend:
                                     "content": _continue_after_length_message(),
                                 }
                             )
-                            _fu_l = _backfill_usage_from_timings(_iter_usage, _iter_timings) or {}
-                            _spent_l = _fu_l.get("completion_tokens", 0) or int(
-                                payload.get("max_tokens") or 0
-                            )
                             _cap_left_l = _loop_budget_left(_spent_l)
                             pins = (
                                 _recovery_turn(_cand_l)
-                                if tool_controller.history or _auto or _mcp_auto
+                                if not _goes_on and (tool_controller.history or _auto or _mcp_auto)
                                 else ()
                             )
                             _fits_l = _cap_left_l != 0 and _loop_continuation_fits(
@@ -66926,7 +67335,8 @@ class LlamaCppBackend:
                                 if _evicted_l is not None and _loop_continuation_fits(
                                     _evicted_l, safe_tools, _reasoning_kw
                                 ):
-                                    _cand_l = _evicted_l
+                                    # The next round's fit makes the room, and leaves a record.
+                                    _cand_l = _cand_l if _goes_on else _evicted_l
                                     _fits_l = True
                             if _cap_left_l == 0 or not _fits_l:
                                 logger.info(
@@ -66950,8 +67360,7 @@ class LlamaCppBackend:
                                 _accumulated_predicted_ms += _it_l.get("predicted_ms", 0)
                                 _accumulated_predicted_n += _it_l.get("predicted_n", 0)
                                 # Blank status first so the route resets its text cursor.
-                                if _continuation_credits < _MAX_CONTINUATION_CREDITS:
-                                    _continuation_credits += 1
+                                _continuation_credits += 1
                                 yield {"type": "status", "text": ""}
                                 yield {"type": "status", "text": _CONTINUE_AFTER_LENGTH_STATUS}
                                 continue
@@ -67437,15 +67846,17 @@ class LlamaCppBackend:
                     return
 
                 # Progress made: reset stall counters and restore thinking.
-                _length_continuations = 0
+                _length_continuations = _cut_reply_tokens = 0
                 _thought_before_retries = ""
                 _last_progress = None
                 # Captured before the reset: later records must merge into a resumed partial.
                 _merge_into_partial = continue_final_message
                 continue_final_message = _caller_continue_final_message
-                _accumulated_completion_tokens += (
+                _replied_tokens = (
                     _backfill_usage_from_timings(_iter_usage, _iter_timings) or {}
                 ).get("completion_tokens", 0)
+                _reply_room.replied(_replied_tokens)
+                _accumulated_completion_tokens += _replied_tokens
                 _it = _iter_timings or {}
                 _accumulated_predicted_ms += _it.get("predicted_ms", 0)
                 _accumulated_predicted_n += _it.get("predicted_n", 0)
@@ -67596,10 +68007,12 @@ class LlamaCppBackend:
                             continue_final_message = _merge_into_partial,
                         )
                         assistant_appended = True
+                        _shorten_notes(conversation, safe_tools, _reasoning_kw)
                     else:
-                        assistant_msg.setdefault("tool_calls", []).append(
-                            decision.as_assistant_tool_call()
-                        )
+                        _next_call = decision.as_assistant_tool_call()
+                        assistant_msg.setdefault("tool_calls", []).append(_next_call)
+                        if source_of(assistant_msg) is not assistant_msg:
+                            source_of(assistant_msg)["tool_calls"].append(_next_call)
 
                     # Bypass wins here too, so a direct internal caller with both
                     # flags never prompts. "auto" pauses only high-risk calls; "off"
@@ -67741,12 +68154,17 @@ class LlamaCppBackend:
                     _compacted_turn_tokens: Optional[int] = None
                     # Prompt ceiling the rescue priced this result against; set inside the worker-thread closure.
                     _rescue_ceiling: list = [None]
-                    _reset_price = []
+                    # What the result may cost with this call's own text kept, set when that is too little.
+                    _room_beside_call: list = [None]
+                    _reset_price: dict = {}
 
-                    def _after_reset(probe, room = None):
+                    def _after_reset(
+                        probe,
+                        room = None,
+                        shorten_call = False,
+                    ):
                         if not (
                             _preflight_succeeded
-                            and _request_uses_checkpoint(context_policy)
                             and not forced_name
                             and not batch_mcp_images
                             and not deferred_noop_msgs
@@ -67763,37 +68181,59 @@ class LlamaCppBackend:
                             )
                         ):
                             return None
-                        if not _reset_price:
+                        shorten_call = shorten_call or _compact_after_execution
+                        if shorten_call not in _reset_price:
+                            _reset_price[shorten_call] = None
                             from core.inference.checkpoint import fit_checkpoint_context
                             from core.inference.context_window import truncate_oldest_messages
+
                             try:
                                 pending = [*conversation, probe]
-                                if _compact_after_execution:
-                                    pending = compact_executed_call_arguments(
-                                        pending, decision.tool_call_id
-                                    )
-                                if not _iteration_can_reset or _archive_is_degraded():
-                                    if (
-                                        not thread_id
-                                        or room is None
-                                        or (
-                                            decision.tool_name != "search_conversation"
-                                            and room >= _MIN_USEFUL_RESULT_TOKENS
-                                        )
-                                    ):
-                                        return None
-                                    kept, dropped = truncate_oldest_messages(
+                                if shorten_call:
+                                    pending = without_own_text(pending, decision.tool_call_id)
+                                if (
+                                    not _iteration_can_reset
+                                    or not _request_uses_checkpoint(context_policy)
+                                    or _archive_is_degraded()
+                                ):
+                                    # Nothing may reset: drop the oldest results, not cut this one.
+                                    fitted = _fit_without_reset(
                                         pending,
-                                        0.0,
+                                        _turn_record.preview(),
+                                        source = _request_branch,
+                                        context_length = self._effective_context_length,
+                                        max_tokens = _iteration_max_tokens,
+                                        count_tokens = lambda fitted: _fit_count_tokens(
+                                            fitted, safe_tools, _reasoning_kw
+                                        ),
                                         protected_message_ids = _rolling_anchor_ids,
                                         estimate_message = self._estimate_countable_message,
+                                        headroom_ratio = compaction_headroom_ratio,
+                                        force = True,
                                     )
-                                    _reset_price.append(
-                                        _fit_count_tokens(kept, safe_tools, _reasoning_kw)
-                                        if dropped
-                                        else None
-                                    )
-                                    return _reset_price[0]
+                                    if fitted is not None:
+                                        price = (fitted[1] or {}).get("prompt_tokens_after")
+                                    elif room is not None and (
+                                        room < _MIN_USEFUL_RESULT_TOKENS
+                                        or decision.tool_name == "search_conversation"
+                                    ):
+                                        kept, dropped = truncate_oldest_messages(
+                                            pending,
+                                            0.0,
+                                            protected_message_ids = _rolling_anchor_ids.union(
+                                                map(id, _recovery_turn(pending))
+                                            ),
+                                            estimate_message = self._estimate_countable_message,
+                                        )
+                                        price = (
+                                            _fit_count_tokens(kept, safe_tools, _reasoning_kw)
+                                            if dropped
+                                            else None
+                                        )
+                                    else:
+                                        price = None
+                                    _reset_price[shorten_call] = price
+                                    return price
                                 _, preview = fit_checkpoint_context(
                                     pending,
                                     context_length = self._effective_context_length,
@@ -67802,21 +68242,45 @@ class LlamaCppBackend:
                                         fitted, safe_tools, _reasoning_kw
                                     ),
                                     protected_message_ids = _rolling_anchor_ids,
+                                    recalled_message_ids = _epoch_recall_ids,
+                                    turn_record = _turn_record.preview(),
+                                    checkpoint_source = _request_branch,
                                     can_reset = True,
                                     searchable = "search_conversation" in _enabled_tool_names,
                                     estimate_message = self._estimate_countable_message,
                                     headroom_ratio = compaction_headroom_ratio,
                                     force_reset = True,
                                 )
-                                _reset_price.append(
-                                    preview["prompt_tokens_after"]
-                                    if preview and preview.get("checkpoint_started")
-                                    else None
-                                )
+                                if preview and preview.get("checkpoint_started"):
+                                    _reset_price[shorten_call] = preview["prompt_tokens_after"]
                             except Exception:
                                 logger.debug("Tool result checkpoint preview failed", exc_info = True)
-                                _reset_price.append(None)
-                        return _reset_price[0]
+                        return _reset_price[shorten_call]
+
+                    def _room_without_own_text(probe, max_result_tokens, pending_tokens):
+                        """(tokens for the result, prompt tokens) with this call's text shortened, or None."""
+                        pending = [*conversation, probe]
+                        shortened = without_own_text(pending, decision.tool_call_id)
+                        if all(new is old for new, old in zip(shortened, pending)):
+                            return None
+                        try:
+                            price = _fit_count_tokens(shortened, safe_tools, _reasoning_kw)
+                        except Exception:
+                            logger.debug(
+                                "result budget: shortened call count failed", exc_info = True
+                            )
+                            return None
+                        reset = _after_reset(probe, 0, shorten_call = True)
+                        if reset is not None:
+                            price = min(price, reset)
+                        return (
+                            tool_result_budget(
+                                self._effective_context_length,
+                                max_result_tokens,
+                                price + pending_tokens,
+                            ),
+                            price,
+                        )
 
                     if self._effective_context_length:
                         # This iteration's cap, like every other sizing decision in it.
@@ -67906,7 +68370,7 @@ class LlamaCppBackend:
                                         continue
                                 # The refusal renders the call arguments, so compact them too or the next generation overflows the window; nothing ran, so nothing on disk reflects them.
                                 if decision.tool_call_id:
-                                    _as_if_run = compact_executed_call_arguments(
+                                    _as_if_run = without_own_text(
                                         [*conversation, _probe_message],
                                         decision.tool_call_id,
                                     )
@@ -68118,6 +68582,8 @@ class LlamaCppBackend:
                             # every tool; the old window-share cap never fell as the thread
                             # filled, so late results claimed as much as early ones; nothing
                             # downstream recovers since the fit protects the newest turn.
+                            if accepts_kwarg(execute_tool, "request_text"):
+                                kwargs["request_text"] = _request_text
                             if accepts_kwarg(execute_tool, "result_budget_tokens"):
                                 if accepts_kwarg(execute_tool, "result_reader"):
                                     kwargs["result_reader"] = result_reader_for(
@@ -68203,6 +68669,7 @@ class LlamaCppBackend:
                                     _result_max_tokens,
                                     _spent + _pending_args,
                                 ) // (len(_pending) + 1)
+                                _prompt_beside = _exact_prompt_tokens
                                 # A near-zero budget yields only a truncation notice: price as if every call were compacted, compact newest-first once it returns (#21522).
                                 if (
                                     _result_budget < _MIN_USEFUL_RESULT_TOKENS
@@ -68263,21 +68730,50 @@ class LlamaCppBackend:
                                             _pending_args,
                                         )
                                         _turn_rescued[0] = _batch_marker
+                                        if _spent_every is not None:
+                                            _prompt_beside = _spent_every
                                 if _result_budget < int(
                                     self._effective_context_length * _PAGE_CONTEXT_SHARE
                                 ):
                                     _price = _after_reset(_size_probe, _result_budget)
                                     if _price is not None:
-                                        _spent = min(_spent, _price)
-                                        _result_budget = max(
-                                            _result_budget,
-                                            tool_result_budget(
-                                                self._effective_context_length,
-                                                _iteration_max_tokens,
-                                                _spent + _pending_args,
-                                            )
-                                            // (len(_pending) + 1),
+                                        _freed = tool_result_budget(
+                                            self._effective_context_length,
+                                            _iteration_max_tokens,
+                                            min(_spent, _price) + _pending_args,
                                         )
+                                        if _spent + _pending_args + _freed > prompt_budget(
+                                            self._effective_context_length,
+                                            _iteration_max_tokens,
+                                        ):
+                                            _spent = min(_spent, _price)
+                                            _result_budget = max(
+                                                _result_budget, _freed // (len(_pending) + 1)
+                                            )
+                                if (
+                                    _result_budget < _SHORT_RESULT_TOKENS
+                                    and decision.tool_call_id
+                                    and _exact_prompt_tokens is not None
+                                ):
+                                    # The next fit shortens this call anyway once it is over the budget, so the result need not be lost first.
+                                    _own = _room_without_own_text(
+                                        _size_probe,
+                                        _result_max_tokens,
+                                        _pending_args,
+                                    )
+                                    if _own is not None:
+                                        _own_budget = _own[0] // (len(_pending) + 1)
+                                        if _own_budget > _result_budget:
+                                            logger.info(
+                                                "Result budget for %s was %d beside its own "
+                                                "text; it is %d with that text shortened",
+                                                decision.tool_name,
+                                                _result_budget,
+                                                _own_budget,
+                                            )
+                                            _room_beside_call[0] = _prompt_beside + _result_budget
+                                            _result_budget = _own_budget
+                                            _spent = min(_spent, _own[1])
                                 kwargs["result_budget_tokens"] = _result_budget
                                 _last_result_budget[0] = kwargs["result_budget_tokens"]
                                 # Known before the tool runs; the repeat guard below would only reach it three calls later.
@@ -68488,11 +68984,18 @@ class LlamaCppBackend:
                     )
                     if _completion_images:
                         batch_mcp_images.append(_completion_images)
-                    if _compact_after_execution and decision.tool_call_id:
+                    _shorten_call = _compact_after_execution
+                    if _room_beside_call[0] is not None and not _shorten_call:
+                        try:
+                            _shorten_call = (
+                                _fit_count_tokens(conversation, safe_tools, _reasoning_kw)
+                                > _room_beside_call[0]
+                            )
+                        except Exception:
+                            _shorten_call = True
+                    if _shorten_call and decision.tool_call_id:
                         _before_len = len(json.dumps(conversation, default = str))
-                        conversation[:] = compact_executed_call_arguments(
-                            conversation, decision.tool_call_id
-                        )
+                        conversation[:] = without_own_text(conversation, decision.tool_call_id)
                         logger.info(
                             "Compacted %s arguments after running it: %d -> %d chars",
                             decision.tool_name,
@@ -68784,8 +69287,11 @@ class LlamaCppBackend:
                     ),
                     estimate_message = self._estimate_countable_message,
                     anchor_ids = _rolling_anchor_ids,
+                    recalled_message_ids = _epoch_recall_ids,
+                    turn_record = _turn_record,
                     checkpoint_source = _request_branch,
                     retain_tool_receipts = True,
+                    trims_reply = _length_continuations > 0,
                     keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
                     can_reset = _final_can_reset,
                     reserve_tokens = _conversation_recall_reserve(thread_id),
@@ -68804,6 +69310,7 @@ class LlamaCppBackend:
                         _before_final_fit, **final_fit
                     )
                 _sticky_boundary_applied = True
+                _release_recalled(conversation, truncation)
                 if truncation:
                     _recalled = _archive_and_recall(
                         conversation,
@@ -68811,6 +69318,7 @@ class LlamaCppBackend:
                         branch_messages = _extend_live_branch(_before_final_fit),
                         # The budget nudge and loop notices are user turns; search for the user's question.
                         query_messages = _request_branch,
+                        turn_record = _turn_record,
                         thread_id = thread_id,
                         # Inline: under tool_choice "none" a forged tool role breaks strict templates.
                         style = "inline",
@@ -68841,9 +69349,7 @@ class LlamaCppBackend:
                     conversation = _recalled["conversation"]
                     truncation = {**truncation, **_recalled["counts"]}
                     if _recalled["recalled"]:
-                        _conversation_recall_done = True
-                        for _message in _recalled["anchored"]:
-                            _rolling_anchor_ids.add(id(_message))
+                        _keep_recalled(_recalled["anchored"])
                         for _ev in _recalled["events"]:
                             yield _ev
                 if truncation and _records_boundary(truncation):
@@ -68887,14 +69393,18 @@ class LlamaCppBackend:
                 stream_payload["logit_bias"] = _with_banned_token(logit_bias, _final_opener_id)
         if _reasoning_kw is not None:
             stream_payload["chat_template_kwargs"] = _reasoning_kw
-        _budget = self._window_thinking_budget(
-            conversation,
-            _final_tools,
-            _final_max_tokens,
-            thinking_budget_tokens,
-            enable_thinking,
-            _reasoning_kw,
-            cancel_event = cancel_event,
+        _budget = (
+            thinking_budget_tokens
+            if _reopens_thoughts
+            else self._window_thinking_budget(
+                conversation,
+                _final_tools,
+                _final_max_tokens,
+                thinking_budget_tokens,
+                enable_thinking,
+                _reasoning_kw,
+                cancel_event = cancel_event,
+            )
         )
         if _budget is not None:
             stream_payload["thinking_budget_tokens"] = _budget
@@ -68967,8 +69477,11 @@ class LlamaCppBackend:
                     ),
                     estimate_message = self._estimate_countable_message,
                     anchor_ids = _rolling_anchor_ids,
+                    recalled_message_ids = _epoch_recall_ids,
+                    turn_record = _turn_record,
                     checkpoint_source = _request_branch,
                     retain_tool_receipts = True,
+                    trims_reply = _length_continuations + _final_length_continuations > 0,
                     keeps_boundary = _loop_cut or _keeps_compaction_boundary(thread_id),
                     can_reset = _can_reset_epoch(
                         thread_id,
@@ -68996,6 +69509,7 @@ class LlamaCppBackend:
                             thread_id = thread_id,
                             style = "inline",
                             recall_done = True,
+                            turn_record = _turn_record,
                             branch_messages = _extend_live_branch(conversation),
                             cancel_check = lambda: bool(cancel_event and cancel_event.is_set()),
                             background = True,
@@ -69039,19 +69553,7 @@ class LlamaCppBackend:
                             )
                         )
                     _final_respawn_truncations.append(truncation)
-                stream_payload.pop("thinking_budget_tokens", None)
-                budget = self._window_thinking_budget(
-                    stream_payload["messages"],
-                    _final_tools,
-                    stream_payload["max_tokens"],
-                    thinking_budget_tokens,
-                    enable_thinking,
-                    _reasoning_kw,
-                    bool(stream_payload.get("continue_final_message")),
-                    cancel_event,
-                )
-                if budget is not None:
-                    stream_payload["thinking_budget_tokens"] = budget
+                _final_thinking_budget()
             except Exception as exc:
                 logger.warning("Could not refit rolling context after respawn: %s", exc)
                 raise
@@ -69073,7 +69575,7 @@ class LlamaCppBackend:
 
         # A caller cap yields only its remainder, never a fresh one, so continuations cannot exceed the limit; None when unset or the whole window.
         _final_length_continuations = 0
-        _last_progress = None
+        _last_progress = _shown_progress = None
         _continue_final = False
         _final_replayed_chars = 0
         _final_call_retried = False
@@ -69138,6 +69640,32 @@ class LlamaCppBackend:
                 self._effective_context_length,
             )
             return False
+
+        _cut_reply_tokens = 0
+
+        def _final_replies_go_on():
+            return (
+                _final_length_continuations < _MAX_LENGTH_CONTINUATIONS
+                or _cut_reply_tokens < _CUT_REPLY_TOKENS
+            )
+
+        def _final_thinking_budget():
+            """As in the loop: a thought is closed for the answer only once no cut one goes on."""
+            stream_payload.pop("thinking_budget_tokens", None)
+            budget = thinking_budget_tokens
+            if not (_reopens_thoughts and _final_replies_go_on()):
+                budget = self._window_thinking_budget(
+                    stream_payload["messages"],
+                    _final_tools,
+                    stream_payload["max_tokens"],
+                    thinking_budget_tokens,
+                    enable_thinking,
+                    _reasoning_kw,
+                    bool(stream_payload.get("continue_final_message")),
+                    cancel_event,
+                )
+            if budget is not None:
+                stream_payload["thinking_budget_tokens"] = budget
 
         # Per-attempt mark: emitted state is cumulative across continuations.
         _attempt_started_at = ""
@@ -69344,7 +69872,7 @@ class LlamaCppBackend:
                         _metadata_finish_reason == "length"
                         and has_content_tokens
                         and _shown_this_attempt.strip()
-                        and _final_length_continuations < _MAX_LENGTH_CONTINUATIONS
+                        and _final_replies_go_on()
                         and not is_repetition_dominated(_last_emitted)
                     ):
                         from core.inference.chat_template_helpers import (  # noqa: PLC0415
@@ -69353,10 +69881,9 @@ class LlamaCppBackend:
 
                         _final_length_continuations += 1
                         logger.info(
-                            "Final answer cut off at %d chars; continuing %d/%d",
+                            "Final answer cut off at %d chars; continuing (%d)",
                             len(_last_emitted),
                             _final_length_continuations,
-                            _MAX_LENGTH_CONTINUATIONS,
                         )
                         # Neutralize the replayed text before it is counted, so delimiters are not read back as chat structure and the count matches the payload.
                         _candidate_messages = list(stream_payload["messages"])
@@ -69384,7 +69911,7 @@ class LlamaCppBackend:
                                 stream_payload.get("chat_template_kwargs"),
                                 True,
                                 set(map(id, _recovery_turn(_candidate_messages)))
-                                if _last_progress
+                                if _last_progress and not _reopens_thoughts
                                 else None,
                             )
                             if _evicted_f is not None and _continuation_would_be_served(
@@ -69410,6 +69937,9 @@ class LlamaCppBackend:
                                 or {}
                             )
                             _accumulated_completion_tokens += _fu_f.get("completion_tokens", 0)
+                            _cut_reply_tokens += _fu_f.get("completion_tokens", 0) or int(
+                                stream_payload.get("max_tokens") or 0
+                            )
                             _it_f = _metadata_timings or {}
                             _accumulated_predicted_ms += _it_f.get("predicted_ms", 0)
                             _accumulated_predicted_n += _it_f.get("predicted_n", 0)
@@ -69437,8 +69967,36 @@ class LlamaCppBackend:
                         and not _shown_this_attempt.strip()
                         and reasoning_text[_thought_start:].strip()
                     ):
-                        progress = _unfinished_thought_progress(reasoning_text[_thought_start:])
-                        if (
+                        _written = reasoning_text[_thought_start:]
+                        progress, _notes_r = _unfinished_thought_progress(_written), 0
+                        _goes_on = (
+                            _reopens_thoughts
+                            and _final_replies_go_on()
+                            and _remaining_output_budget() != 0
+                            and not is_repetition_dominated(_written)
+                        )
+                        if _goes_on:
+                            _fu_o = (
+                                _backfill_usage_from_timings(_metadata_usage, _metadata_timings)
+                                or {}
+                            )
+                            _spent_o = _fu_o.get("completion_tokens", 0) or int(
+                                stream_payload.get("max_tokens") or 0
+                            )
+                            yield {"type": "status", "text": _CONTINUE_AFTER_LENGTH_STATUS}
+                            progress, _notes_r = self._carry_on(
+                                stream_payload,
+                                _written,
+                                len(_written),
+                                {**_fu_o, "completion_tokens": _spent_o},
+                                cancel_event,
+                                _remaining_output_budget(),
+                            )
+                            if cancel_event is not None and cancel_event.is_set():
+                                return
+                            _cut_reply_tokens += _spent_o + _notes_r
+                            _accumulated_completion_tokens += _notes_r
+                        if _goes_on or (
                             _final_length_continuations < _MAX_LENGTH_CONTINUATIONS
                             and _last_progress != progress
                         ):
@@ -69449,9 +70007,9 @@ class LlamaCppBackend:
                             _final_length_continuations += 1
                             _candidate_r = list(stream_payload["messages"])
                             replacing = bool(
-                                _last_progress
+                                _shown_progress
                                 and len(_candidate_r) >= 2
-                                and _candidate_r[-2].get("content") == _last_progress
+                                and _candidate_r[-2].get("content") == _shown_progress
                                 and _candidate_r[-1].get("content")
                                 == _continue_after_length_message()
                             )
@@ -69479,9 +70037,12 @@ class LlamaCppBackend:
                             _candidate_r = neutralize_control_markup_in_messages(
                                 _candidate_r, None, self.markup_profile
                             )
+                            _shown_progress = _candidate_r[-2].get("content")
                             _next_cap_r = _remaining_output_budget()
                             _recovery_tail = _candidate_r[-2:]
-                            _recovery_protect = set(map(id, _recovery_turn(_candidate_r)))
+                            _recovery_protect = (
+                                None if _goes_on else set(map(id, _recovery_turn(_candidate_r)))
+                            )
                             _served_r = _next_cap_r != 0 and _continuation_would_be_served(
                                 _candidate_r, False, _reasoning_kw
                             )
@@ -69510,6 +70071,7 @@ class LlamaCppBackend:
                                 stream_payload.pop("add_generation_prompt", None)
                                 if _next_cap_r is not None:
                                     stream_payload["max_tokens"] = _next_cap_r
+                                _final_thinking_budget()
                                 _fu_r = (
                                     _backfill_usage_from_timings(_metadata_usage, _metadata_timings)
                                     or {}
