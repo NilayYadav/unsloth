@@ -15,7 +15,11 @@ defaults:
     shell: bash
 jobs:
   test:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 65
     env:
       UNSLOTH_COMPILE_DISABLE: '1'
@@ -48,3 +52,21 @@ jobs:
           sed -i '' -e '/the FSDP1 cases never talk/d' -e '/a rank that leaves first can close/d' -e '/a refused model never talks/d' tests/test_jit_checkpoint_agreement_gloo.py tests/test_tp_low_precision_refused_gloo.py tests/test_fsdp2_chunked_head_losses_gloo.py
           git diff --stat; test "$(git diff --numstat | awk '{d+=$2} END {print d}')" = 3
           arm base
+  uploads:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+      - run: python tests/studio/rag_upload_ci.py
