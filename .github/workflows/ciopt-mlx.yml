@@ -9,11 +9,11 @@ jobs:
   mlx:
     name: 'MLX (Linux CPU: numerics + suites)'
     runs-on: ubuntu-latest
-    timeout-minutes: '60'
+    timeout-minutes: 60
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
-        persist-credentials: 'false'
+        persist-credentials: false
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
@@ -177,4 +177,4 @@ jobs:
       with:
         name: mlxtr
         path: ${{ runner.temp }}/tr
-        retention-days: '7'
+        retention-days: 7
