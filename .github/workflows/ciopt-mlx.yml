@@ -9,11 +9,11 @@ jobs:
   mlx:
     name: 'MLX (Linux CPU: numerics + suites)'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: '60'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
-        persist-credentials: false
+        persist-credentials: 'false'
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
@@ -29,138 +29,152 @@ jobs:
         \ install --no-deps \\\n      \"unsloth @ git+https://github.com/unslothai/unsloth@main\" &&\n    retry .lanes/venv-numerics/bin/pip install pytest==9.0.3 \"mlx>=0.22.0\" mlx-cpu\n  } > .lanes/numerics-install.log 2>&1 || rc=$?\n  echo \"$rc\" > .lanes/numerics.install\n) < /dev/null > /dev/null 2>&1 &\n\n# suites: the MLX packages MUST resolve in the SAME pip call as .[core], so\n# pip honours the transformers cap while picking mlx-vlm.\n#\n# The mlx-lm and mlx-vlm bounds are repeated here because pyproject's are\n# marker-gated to darwin + arm64 and so constrain nothing on this Linux lane.\n# They mirror pyproject's ranges; without them the lane resolved mlx-lm and\n# mlx-vlm releases above pyproject's ceilings.\n(\n  rc=0\n  {\n    python -m venv .lanes/venv-suites &&\n    retry .lanes/venv-suites/bin/python -m pip install --upgrade pip &&\n    retry .lanes/venv-suites/bin/pip install --index-url https://download.pytorch.org/whl/cpu \\\n      \"torch>=2.4.0,<2.11.0\" &&\n    retry\
         \ .lanes/venv-suites/bin/pip install -e .[core] \\\n      \"mlx>=0.22.0\" mlx-cpu \"mlx-lm>=0.31.3,<=0.32.2\" \"mlx-vlm>=0.6.4,<=0.8.6\" &&\n    retry .lanes/venv-suites/bin/pip install --no-deps \\\n      \"unsloth @ git+https://github.com/unslothai/unsloth@main\" &&\n    retry .lanes/venv-suites/bin/pip install pytest==9.0.3\n  } > .lanes/suites-install.log 2>&1 || rc=$?\n  echo \"$rc\" > .lanes/suites.install\n) < /dev/null > /dev/null 2>&1 &\n\nwait\nfor id in numerics suites; do\n  echo \"::group::$id install\"; cat \".lanes/$id-install.log\" 2>/dev/null || true; echo \"::endgroup::\"\n  rc=\"$(cat \".lanes/$id.install\" 2>/dev/null || echo missing)\"\n  [ \"$rc\" = \"0\" ] || { echo \"::error::$id environment could not be built (status $rc)\"; exit 1; }\ndone\n"
     - name: strace
-      run: sudo apt-get install -y strace && mkdir -p $RUNNER_TEMP/tr
+      run: 'sudo apt-get install -y strace && mkdir -p $RUNNER_TEMP/tr
+
+        mkdir -p $RUNNER_TEMP/bin
+
+        cat > $RUNNER_TEMP/bin/trsh <<''X''
+
+        #!/bin/bash
+
+        exec strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF $GITHUB_WORKSPACE | grep -av /.lanes/venv > $RUNNER_TEMP/tr/$1.txt" bash -e "$2"
+
+        X
+
+        chmod +x $RUNNER_TEMP/bin/trsh
+
+        echo $RUNNER_TEMP/bin >> $GITHUB_PATH'
     - name: Assert the real MLX runtime is what got installed
       run: "for venv in .lanes/venv-numerics .lanes/venv-suites; do\n  echo \"== $venv\"\n  \"$venv/bin/python\" - <<'PY'\nimport mlx.core as mx\norigin = str(getattr(mx, \"__file__\", \"\") or \"\")\nassert \"mlx_simulation\" not in origin, f\"shim, not real mlx: {origin}\"\nassert int(mx.array([1, 2, 3]).sum()) == 6, \"mlx cannot add\"\nprint(\"real mlx at\", origin)\nPY\ndone\n.lanes/venv-suites/bin/python -c \"import mlx_vlm, mlx_lm; print('mlx-vlm', mlx_vlm.__version__)\"\n# If the joint resolution missed the transformers cap, this job is\n# gating an environment the package forbids.\n#\n# Read the cap off our own installed metadata rather than repeating it\n# as a literal. A literal here says \"<=5.5.0\" and means \"whatever\n# pyproject pins\": the moment pyproject legitimately moves the cap the\n# gate reports drift that does not exist, which is exactly how #1144\n# went red. It also only ever checked the ceiling, so a resolution\n# landing on one of the excluded releases (4.57.4,\
         \ 5.0.0, ...) passed.\n# The whole specifier set is the contract, so assert the whole thing.\n.lanes/venv-suites/bin/python - <<'PY'\nfrom importlib.metadata import metadata, requires, version\nfrom packaging.requirements import Requirement\nfrom packaging.version import Version\n\n# The cap may be marker-split, so the gate asks which requirement line\n# applies where. Both platforms are checked here, since the Apple Silicon\n# policy is one a Linux runner can still read.\nextras = [\"\"] + list(metadata(\"unsloth_zoo\").get_all(\"Provides-Extra\") or [])\nreqs = [\n    req\n    for raw in (requires(\"unsloth_zoo\") or [])\n    for req in [Requirement(raw)]\n    if req.name.lower().replace(\"_\", \"-\") == \"transformers\"\n]\nassert reqs, (\n    \"unsloth_zoo declares no transformers requirement, so this gate is \"\n    \"checking nothing. Did the dependency move out of pyproject.toml?\"\n)\n\ndef applies(req, **overrides):\n    \"\"\"True when this requirement is live for some\
         \ extra of this package.\n\n    `extra` has no value in the default marker environment, so a\n    requirement that carries one raises rather than answering; supply\n    every extra the distribution declares, plus the no-extra case.\n    \"\"\"\n    if req.marker is None:\n        return True\n    for extra in extras:\n        try:\n            if req.marker.evaluate({**overrides, \"extra\": extra}):\n                return True\n        except Exception:\n            continue\n    return False\n\nhere = {str(req.specifier) for req in reqs if applies(req)}\nassert len(here) == 1, (\n    f\"on this platform unsloth_zoo pins transformers inconsistently \"\n    f\"across extras: {sorted(here)}. Pick one before this gate can \"\n    f\"mean anything.\"\n)\npinned = Requirement(f\"transformers{here.pop()}\").specifier\ntransformers = Version(version(\"transformers\"))\nassert transformers in pinned, (\n    f\"transformers {transformers} is outside the range this package \"\n    f\"pins\
         \ ({pinned}); the MLX packages were resolved without it\"\n)\nprint(\"transformers\", transformers, \"within the pinned range\", pinned)\n\n# A policy literal, not \"matches pyproject\": that would let an automated bump\n# raise the cap and opt the project in, which is what #1144 did. Raise it\n# deliberately, in the same commit that changes pyproject.toml.\n#\n# CEILING is the newest transformers the version matrix was run against, on\n# CUDA and on Apple Silicon. On darwin + arm64 it also decides the mlx-vlm the\n# joint resolution lands on, since mlx-vlm 0.6.5 and up require\n# transformers >= 5.14.\nCEILING = Version(\"5.27.1\")\nDARWIN_ARM = {\"sys_platform\": \"darwin\", \"platform_machine\": \"arm64\"}\nLINUX_X86 = {\"sys_platform\": \"linux\", \"platform_machine\": \"x86_64\"}\n\ndef ceiling_of(**overrides):\n    seen = {str(req.specifier) for req in reqs if applies(req, **overrides)}\n    assert len(seen) == 1, f\"{overrides}: expected one pin, got {sorted(seen)}\"\n   \
         \ spec = Requirement(f\"transformers{seen.pop()}\").specifier\n    tops = [Version(str(s.version)) for s in spec if s.operator == \"<=\"]\n    assert tops, f\"{overrides}: the pin declares no <= ceiling: {spec}\"\n    return max(tops)\n\nfor where, platform in ((\"off darwin\", LINUX_X86), (\"on darwin + arm64\", DARWIN_ARM)):\n    declared = ceiling_of(**platform)\n    assert declared <= CEILING, (\n        f\"pyproject.toml pins transformers <= {declared} {where}, above the \"\n        f\"{CEILING} ceiling this project holds on purpose. That ceiling is the \"\n        f\"newest release the version matrix was run against. If raising it is \"\n        f\"intended, raise CEILING here in the same commit and say what was run.\"\n    )\n    print(\"declared ceiling\", where, declared, \"<=\", CEILING)\nPY\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/01.txt" bash -e {0}
+      shell: trsh 01 {0}
       if: ${{ !cancelled() }}
     - name: pytest tests/test_mlx_quantized_optimizer_state.py (HARD GATE)
       run: .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_quantized_optimizer_state.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/quantized_optimizer_state.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/02.txt" bash -e {0}
+      shell: trsh 02 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the numeric tests skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/quantized_optimizer_state.xml\" \\\n  --require no-skips \\\n  --message \"real mlx is installed but the numeric tests skipped\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/03.txt" bash -e {0}
+      shell: trsh 03 {0}
       if: ${{ !cancelled() }}
     - name: pytest tests/test_mlx_optimizer_defaults.py (HARD GATE)
       run: .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_optimizer_defaults.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/optimizer_defaults.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/04.txt" bash -e {0}
+      shell: trsh 04 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the optimizer defaults tests skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/optimizer_defaults.xml\" \\\n  --require no-skips \\\n  --message \"real mlx is installed but the optimizer defaults tests skipped\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/05.txt" bash -e {0}
+      shell: trsh 05 {0}
       if: ${{ !cancelled() }}
     - name: pytest tests/test_mlx_gkd_loss.py (HARD GATE)
       run: .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_gkd_loss.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/gkd_loss.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/06.txt" bash -e {0}
+      shell: trsh 06 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the GKD numeric tests skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/gkd_loss.xml\" \\\n  --require no-skips \\\n  --message \"real mlx is installed but the GKD numeric tests skipped\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/07.txt" bash -e {0}
+      shell: trsh 07 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_neftune_quant_map.py (mlx_only half, HARD GATE)
       run: .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_neftune_quant_map.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/neftune_quant_map.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/08.txt" bash -e {0}
+      shell: trsh 08 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the NEFTune logic tests all skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/neftune_quant_map.xml\" \\\n  --require one-passed \\\n  --message \"real mlx is installed but no NEFTune logic test ran\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/09.txt" bash -e {0}
+      shell: trsh 09 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_rng_rewind.py (HARD GATE)
       run: .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_rng_rewind.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/rng_rewind.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/10.txt" bash -e {0}
+      shell: trsh 10 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the RNG rewind tests skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/rng_rewind.xml\" \\\n  --require no-skips \\\n  --message \"real mlx is installed but the RNG rewind tests skipped\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/11.txt" bash -e {0}
+      shell: trsh 11 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_lora_group_selection.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_lora_group_selection.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/12.txt" bash -e {0}
+      shell: trsh 12 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_resume_adapter_mismatch.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_resume_adapter_mismatch.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/13.txt" bash -e {0}
+      shell: trsh 13 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_shape_guard.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_shape_guard.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/14.txt" bash -e {0}
+      shell: trsh 14 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_gkd_hidden_route.py (HARD GATE)
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/gkd_hidden_route.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/15.txt" bash -e {0}
+      shell: trsh 15 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the GKD hidden route tests skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/gkd_hidden_route.xml\" \\\n  --require no-skips \\\n  --message \"real mlx and mlx-lm are installed but the GKD hidden route tests skipped\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/16.txt" bash -e {0}
+      shell: trsh 16 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_decision.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_decision.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/17.txt" bash -e {0}
+      shell: trsh 17 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_vlm_label_masks.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_vlm_label_masks.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/18.txt" bash -e {0}
+      shell: trsh 18 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_vlm_video_batch.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_vlm_video_batch.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/19.txt" bash -e {0}
+      shell: trsh 19 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_video_reader_backends.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_video_reader_backends.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/20.txt" bash -e {0}
+      shell: trsh 20 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_batching_and_decay.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_batching_and_decay.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/21.txt" bash -e {0}
+      shell: trsh 21 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_quantized_merge_save.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_quantized_merge_save.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/quantized_merge_save.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/22.txt" bash -e {0}
+      shell: trsh 22 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the merged_4bit quantize tests skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/quantized_merge_save.xml\" \\\n  --require one-passed \\\n  --message \"real mlx is installed but no merged_4bit quantize test ran\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/23.txt" bash -e {0}
+      shell: trsh 23 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_qat.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_qat.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/qat.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/24.txt" bash -e {0}
+      shell: trsh 24 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the QAT tests skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/qat.xml\" \\\n  --require no-skips \\\n  --message \"real mlx is installed but the QAT tests skipped\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/25.txt" bash -e {0}
+      shell: trsh 25 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_gated_delta.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_gated_delta.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/26.txt" bash -e {0}
+      shell: trsh 26 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_gated_delta_vjp.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_gated_delta_vjp.py -v -rs
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/27.txt" bash -e {0}
+      shell: trsh 27 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_gated_delta_batch_grad.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_gated_delta_batch_grad.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/gated_delta_batch_grad.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/28.txt" bash -e {0}
+      shell: trsh 28 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the gated-delta gradient tests skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/gated_delta_batch_grad.xml\" \\\n  --require one-passed \\\n  --message \"real mlx is installed but no gated-delta gradient test ran\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/29.txt" bash -e {0}
+      shell: trsh 29 {0}
       if: ${{ !cancelled() }}
     - name: tests/test_mlx_embedding_pooling.py
       run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_embedding_pooling.py -v -rs --junitxml="$RUNNER_TEMP/mlx-reports/embedding_pooling.xml"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/30.txt" bash -e {0}
+      shell: trsh 30 {0}
       if: ${{ !cancelled() }}
     - name: Fail if the embedding pooling tests skipped
       run: "python3 scripts/pytest_junit_gate.py \\\n  --report \"$RUNNER_TEMP/mlx-reports/embedding_pooling.xml\" \\\n  --require one-passed \\\n  --message \"real mlx is installed but no embedding pooling test ran\"\n"
-      shell: strace -f -y --seccomp-bpf -e trace=file -o "|grep -aF ${{ github.workspace }} | grep -av /.lanes/venv > ${{ runner.temp }}/tr/31.txt" bash -e {0}
+      shell: trsh 31 {0}
       if: ${{ !cancelled() }}
     - if: always()
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: mlxtr
         path: ${{ runner.temp }}/tr
-        retention-days: 7
+        retention-days: '7'
