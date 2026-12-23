@@ -1,0 +1,1144 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index d424031673a..8e1940fde2b 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -65,7 +65,7 @@ from .diffusion_init_buffers import install_single_file_fp32_buffers
+ from .diffusion_pickle_guard import install_diffusers_pickle_guard, torch_pickle_unsafe
+ from .diffusion_step_noise import edit_row_seeds, seeded_scheduler_step
+ from .image_color import condition_srgb
+-from . import diffusion_memory, hub_reachability, hub_replay, numpy_huge_pages
++from . import diffusion_memory, finished_images, hub_reachability, hub_replay, numpy_huge_pages
+ from .diffusion_families import (
+     SMALL_DIT_BF16_WHEN_RESIDENT,
+     small_dit_rule_excludes,
+@@ -21617,6 +21617,79 @@ class DiffusionBackend:
+                 peak_probe = None if whole_tier is not None else _start_peak_probe(state)
+                 if peak_probe is None and state.speed_deferred:
+                     _open_deferred_peak_window(state)
++
++                def _result_so_far() -> dict[str, Any]:
++                    result = {
++                        "images": list(images),
++                        "seed": int(seed),
++                        "seeds": [int(s) for s in per_image_seeds],
++                        "negative_prompt": kwargs.get("negative_prompt") or None,
++                        "repo_id": state.display_repo_id or state.repo_id,
++                        # The build this ran on, not just the repo id: a GGUF quant or torchao scheme each change the pixels.
++                        "model_kind": state.kind,
++                        "gguf_filename": state.gguf_filename,
++                        "transformer_quant": _reported_transformer_quant(state),
++                        # Read off the engaged state, never the request.
++                        "text_encoder_quant": state.text_encoder_quant,
++                        "memory_mode": state.memory_mode,
++                        "offload_policy": state.offload_policy,
++                        "denoiser_offload": agreed_placement(chunk_placements),
++                        # Read after the deferred speed / step-cache toggles, so this is what ran.
++                        "speed_mode": state.speed_mode,
++                        "attention_backend": state.attention_backend,
++                        "transformer_cache": state.transformer_cache,
++                        "cpu_offload": state.cpu_offload,
++                        # Adapters baked at LOAD time: disabling them at generate time is a different build, so record them.
++                        "baked_loras": _baked_lora_names(state.pipe),
++                        # The adapters ACTUALLY attached, at non-zero weight, for this generation.
++                        "active_loras": _active_lora_pairs(state.pipe),
++                        # Workflow actually run, so a conditioned image is not replayed as a plain Create recipe.
++                        "workflow": workflow,
++                        "reference_resolution": ref_resolution,
++                        "localized_edit": localized_edit.mode
++                        if localized_edit is not None
++                        else None,
++                        "sampler": sampler
++                        if swapped is not None and sampler != DEFAULT_SAMPLER
++                        else None,
++                        "schedule_type": resolved_schedule,
++                        **sd_controls_mod.record_fields(
++                            sd_controls,
++                            weighting_used = weighting_used[0],
++                            variation_seed_list = variation_seed_list,
++                        ),
++                        "mask_blur": mask_blur_applied,
++                        "inpaint_only_masked": True
++                        if inpaint_padding_applied is not None
++                        else None,
++                        "inpaint_padding": inpaint_padding_applied,
++                        "cfg_interval_end": cfg_interval_applied,
++                        "warmup_render": _is_warmup_render(
++                            warmup_count_before,
++                            deferred_engaged,
++                            "compiled" in tuple(getattr(state, "speed_optims", None) or ())
++                            and not bg_eager,
++                            waited_for_bg,
++                        ),
++                    }
++                    if upscale_model and workflow == "upscale":
++                        result["upscale_model"] = upscale_model
++                    if applied_shift is not None:
++                        result["shift"] = shift
++                        result["base_shift"] = base_shift
++                        result["max_shift"] = max_shift
++                        result["applied_flow_shift"] = applied_shift
++                    if applied_embeddings is not None:
++                        result["embeddings"] = list(applied_embeddings.used)
++                        result["embeddings_skipped"] = list(applied_embeddings.skipped)
++                    return result
++
++                # Images of a batch that render one after the other are saved as they finish.
++                finished = (
++                    finished_images.current()
++                    if _hires_pass is None and not aux_pass and not layer_count
++                    else None
++                )
+                 decode_restores: list = []
+                 flux3_reference_scope = open_flux3_reference_scope()
+                 try:
+@@ -21933,6 +22006,8 @@ class DiffusionBackend:
+                             or [denoiser_offload(state.pipe, state.offload_policy)]
+                         )
+                         steps_done[0] += progress_steps
++                        if finished is not None and pending:
++                            finished.offer(images, _result_so_far)
+                 except BaseException:
+                     if previewer is not None:
+                         previewer.finish()
+@@ -22039,65 +22114,7 @@ class DiffusionBackend:
+                 if state.speed_deferred:
+                     # every eager pass, hires refinements included: the next pass resets the counters
+                     _note_deferred_eager_peak(state)
+-                result = {
+-                    "images": list(images),
+-                    "seed": int(seed),
+-                    "seeds": [int(s) for s in per_image_seeds],
+-                    "negative_prompt": kwargs.get("negative_prompt") or None,
+-                    "repo_id": state.display_repo_id or state.repo_id,
+-                    # The build this ran on, not just the repo id: a GGUF quant or torchao scheme each change the pixels.
+-                    "model_kind": state.kind,
+-                    "gguf_filename": state.gguf_filename,
+-                    "transformer_quant": _reported_transformer_quant(state),
+-                    # Read off the engaged state, never the request.
+-                    "text_encoder_quant": state.text_encoder_quant,
+-                    "memory_mode": state.memory_mode,
+-                    "offload_policy": state.offload_policy,
+-                    "denoiser_offload": agreed_placement(chunk_placements),
+-                    # Read after the deferred speed / step-cache toggles, so this is what ran.
+-                    "speed_mode": state.speed_mode,
+-                    "attention_backend": state.attention_backend,
+-                    "transformer_cache": state.transformer_cache,
+-                    "cpu_offload": state.cpu_offload,
+-                    # Adapters baked at LOAD time: disabling them at generate time is a different build, so record them.
+-                    "baked_loras": _baked_lora_names(state.pipe),
+-                    # The adapters ACTUALLY attached, at non-zero weight, for this generation.
+-                    "active_loras": _active_lora_pairs(state.pipe),
+-                    # Workflow actually run, so a conditioned image is not replayed as a plain Create recipe.
+-                    "workflow": workflow,
+-                    "reference_resolution": ref_resolution,
+-                    "localized_edit": localized_edit.mode if localized_edit is not None else None,
+-                    "sampler": sampler
+-                    if swapped is not None and sampler != DEFAULT_SAMPLER
+-                    else None,
+-                    "schedule_type": resolved_schedule,
+-                    **sd_controls_mod.record_fields(
+-                        sd_controls,
+-                        weighting_used = weighting_used[0],
+-                        variation_seed_list = variation_seed_list,
+-                    ),
+-                    "mask_blur": mask_blur_applied,
+-                    "inpaint_only_masked": True if inpaint_padding_applied is not None else None,
+-                    "inpaint_padding": inpaint_padding_applied,
+-                    "cfg_interval_end": cfg_interval_applied,
+-                    "warmup_render": _is_warmup_render(
+-                        warmup_count_before,
+-                        deferred_engaged,
+-                        "compiled" in tuple(getattr(state, "speed_optims", None) or ())
+-                        and not bg_eager,
+-                        waited_for_bg,
+-                    ),
+-                }
+-                if upscale_model and workflow == "upscale":
+-                    result["upscale_model"] = upscale_model
+-                if applied_shift is not None:
+-                    result["shift"] = shift
+-                    result["base_shift"] = base_shift
+-                    result["max_shift"] = max_shift
+-                    result["applied_flow_shift"] = applied_shift
+-                if applied_embeddings is not None:
+-                    result["embeddings"] = list(applied_embeddings.used)
+-                    result["embeddings_skipped"] = list(applied_embeddings.skipped)
++                result = _result_so_far()
+                 if not aux_pass and _hires_pass is None:
+                     _note_eager_render(state, bg_eager, time.perf_counter() - render_t0)
+                 logger.info(
+diff --git a/studio/backend/core/inference/finished_images.py b/studio/backend/core/inference/finished_images.py
+new file mode 100644
+index 00000000000..91300702d1c
+--- /dev/null
++++ b/studio/backend/core/inference/finished_images.py
+@@ -0,0 +1,99 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Images of a running batch that are already done: saved to the gallery while the next one renders.
++
++The route opens a scope; an engine that renders one image after the other offers what it has, and generate-progress
++names the saved ids. The last images are never offered: the request itself saves them."""
++
++from __future__ import annotations
++
++import contextvars
++import time
++from concurrent.futures import Future, ThreadPoolExecutor
++from contextlib import contextmanager
++from typing import Any, Callable, Iterator, Optional
++
++from loggers import get_logger
++
++logger = get_logger(__name__)
++
++# One thread keeps the images in order, and the render never waits for a PNG.
++_SAVER = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "finished-image")
++_CURRENT: contextvars.ContextVar[Optional["FinishedImages"]] = contextvars.ContextVar(
++    "finished_images", default = None
++)
++_running: list["FinishedImages"] = []
++
++
++class FinishedImages:
++    """``save(result, indices, seconds)`` returns the gallery records of ``result["images"]`` at ``indices``."""
++
++    def __init__(
++        self,
++        save: Callable[[dict, range, float], list[dict]],
++        account: Optional[str],
++        since: Optional[float] = None,
++    ):
++        self.account = account
++        self.records: dict[int, dict] = {}
++        self._save = save
++        self._offered = 0
++        self._since = time.perf_counter() if since is None else since
++        self._pending: list[Future] = []
++
++    def offer(self, images: list, describe: Callable[[], dict]) -> None:
++        """Render thread: ``images`` is every finished image so far, ``describe`` the run's result for them."""
++        indices = range(self._offered, len(images))
++        if not indices:
++            return
++        try:
++            result = describe()
++        except Exception as exc:  # noqa: BLE001 -- the request saves them at its end, as before
++            logger.debug("finished_images: not saved early (%s)", exc)
++            return
++        self._offered = len(images)
++        seconds = self.lap()
++        context = contextvars.copy_context()
++        self._pending.append(_SAVER.submit(context.run, self._run, result, indices, seconds))
++
++    def lap(self) -> float:
++        now = time.perf_counter()
++        seconds, self._since = now - self._since, now
++        return seconds
++
++    def _run(self, result: dict, indices: range, seconds: float) -> None:
++        try:
++            self.records.update(zip(indices, self._save(result, indices, seconds)))
++        except Exception as exc:  # noqa: BLE001 -- not in records, so the request tries again and reports it
++            logger.warning("finished_images: saving a finished image failed: %s", exc)
++
++    def wait(self) -> None:
++        for future in self._pending:
++            future.result()
++
++
++@contextmanager
++def collecting(finished: FinishedImages) -> Iterator[None]:
++    """Offers inside this scope go to ``finished``, whose ids are listed until it ends."""
++    token = _CURRENT.set(finished)
++    _running.append(finished)
++    try:
++        yield
++    finally:
++        _CURRENT.reset(token)
++        _running.remove(finished)
++
++
++def current() -> Optional[FinishedImages]:
++    return _CURRENT.get()
++
++
++def running_ids(account: Optional[str]) -> list[str]:
++    """Gallery ids already saved by this account's running requests, oldest first."""
++    return [
++        finished.records[index]["id"]
++        for finished in list(_running)
++        if finished.account == account
++        for index in sorted(finished.records)
++    ]
+diff --git a/studio/backend/core/inference/mlx_diffusion_backend.py b/studio/backend/core/inference/mlx_diffusion_backend.py
+index 3b826c3f52d..d3e89e6bd52 100644
+--- a/studio/backend/core/inference/mlx_diffusion_backend.py
++++ b/studio/backend/core/inference/mlx_diffusion_backend.py
+@@ -51,7 +51,12 @@ from core.inference.diffusion_families import (
+     resolve_local_gguf_child,
+     supported_family_names,
+ )
+-from core.inference import hub_reachability, hub_replay, mlx_diffusion_convert as convert
++from core.inference import (
++    finished_images,
++    hub_reachability,
++    hub_replay,
++    mlx_diffusion_convert as convert,
++)
+ from core.inference.mlx_diffusion_routing import mlx_capabilities
+ from core.inference.diffusion_batched import SEED_MASK
+ from loggers import get_logger
+@@ -2031,6 +2036,29 @@ class MlxDiffusionBackend:
+                 images = []
+                 seeds_out = []
+                 per_image: list[dict[str, float]] = []
++                finished = finished_images.current()
++
++                def result_so_far() -> dict[str, Any]:
++                    return {
++                        "images": list(images),
++                        "seed": base_seed,
++                        "seeds": list(seeds_out),
++                        "negative_prompt": (negative_prompt or None) if cfg and cfg > 1.0 else None,
++                        "repo_id": state.display_repo_id or state.repo_id,
++                        "model_kind": "gguf",
++                        "gguf_filename": state.gguf_filename,
++                        # The MLX build on top of the GGUF: on-load quantization varies with RAM and env.
++                        "transformer_quant": _dense_quant_name(state.dense_bits),
++                        "text_encoder_quant": _te_quant_name(state.te_bits),
++                        "memory_mode": None,
++                        "offload_policy": "none",
++                        "speed_mode": None,
++                        "cpu_offload": False,
++                        "workflow": "txt2img",
++                        "reference_resolution": None,
++                        "localized_edit": None,
++                    }
++
+                 for index in range(batch):
+                     image_seed = (base_seed + index) & SEED_MASK
+                     offset = index * steps
+@@ -2082,6 +2110,8 @@ class MlxDiffusionBackend:
+                     per_image.append(timing)
+                     images.append(image)
+                     seeds_out.append(image_seed)
++                    if finished is not None and index + 1 < batch:
++                        finished.offer(images, result_so_far)
+                 with self._lock:
+                     if cancel.is_set():
+                         raise RuntimeError(DIFFUSION_CANCELLED_MSG)
+@@ -2097,25 +2127,7 @@ class MlxDiffusionBackend:
+                     batch,
+                     per_image,
+                 )
+-                return {
+-                    "images": images,
+-                    "seed": base_seed,
+-                    "seeds": seeds_out,
+-                    "negative_prompt": (negative_prompt or None) if cfg and cfg > 1.0 else None,
+-                    "repo_id": state.display_repo_id or state.repo_id,
+-                    "model_kind": "gguf",
+-                    "gguf_filename": state.gguf_filename,
+-                    # The MLX build on top of the GGUF: on-load quantization varies with RAM and env.
+-                    "transformer_quant": _dense_quant_name(state.dense_bits),
+-                    "text_encoder_quant": _te_quant_name(state.te_bits),
+-                    "memory_mode": None,
+-                    "offload_policy": "none",
+-                    "speed_mode": None,
+-                    "cpu_offload": False,
+-                    "workflow": "txt2img",
+-                    "reference_resolution": None,
+-                    "localized_edit": None,
+-                }
++                return result_so_far()
+             except MlxCancelled as exc:
+                 drop_exception_frames(exc)
+                 raise RuntimeError(DIFFUSION_CANCELLED_MSG) from None
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 3ea540f27b1..549761be156 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -6689,6 +6689,10 @@ class DiffusionGenerateProgressResponse(BaseModel):
+         None, description = "Live latent preview of the image being denoised, as a JPEG data URL"
+     )
+     preview_seq: int = Field(0, description = "Moves each time a new preview is published")
++    finished: list[str] = Field(
++        default_factory = list,
++        description = "Gallery ids of the images this account's running batch has finished, oldest first",
++    )
+     message: Optional[str] = Field(
+         None,
+         description = "Status text for a phase with no steps (phase 'enhance': 'Enhancing prompt...')",
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 6f75a40a6a2..4ecd9a6fef3 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -60357,7 +60357,7 @@ async def _generate_diffusion_image_run(
+     pinned_load = None,
+     coalesce: bool = False,
+ ) -> DiffusionGenerateResponse:
+-    from core.inference import image_gallery
++    from core.inference import finished_images, image_gallery
+     from core.inference.diffusion_engine_router import get_active_diffusion_engine
+     from core.inference.diffusion_hires import record_fields as hires_record_fields
+     from core.inference.diffusion_families import (
+@@ -60413,7 +60413,140 @@ async def _generate_diffusion_image_run(
+         _cancel_upsampler_warm_start()
+     # As the upsampler leaves before the DiT denoises, so does the mask segmenter (Find's SAM 3 on its keep-alive).
+     await asyncio.to_thread(_release_mask_segmenter_for_render)
++    created_at: list[float] = []
++
++    def _save_images(result: dict, indices: Any, seconds: float) -> list[dict]:
++        """``seconds``: what the images at ``indices`` took together."""
++        # A prompts/seeds LIST drives the image count and each image's own seed, so persist those as single-image recipes keyed on that seed.
++        list_driven = bool(request.prompts or request.seeds)
++        per_image_seeds = result.get("seeds")
++        if not created_at:
++            created_at.append(time.time())
++        items = []
++        for index in indices:
++            image = result["images"][index]
++            seed = (
++                per_image_seeds[index]
++                if per_image_seeds and index < len(per_image_seeds)
++                else result["seed"]
++            )
++            # A prompts-list batch records each image's OWN prompt so its recipe replays exactly.
++            typed_prompt = (
++                request.prompts[index]
++                if request.prompts and index < len(request.prompts)
++                else request.prompt
++            )
++            items.append(
++                (
++                    image,
++                    {
++                        "prompt": typed_prompt,
++                        # The caption actually encoded (FLUX.3 prompt upsampling); replaying it with
++                        # enhance_prompt=false reproduces the image.
++                        "enhanced_prompt": enhancement.caption_for(typed_prompt),
++                        "prompt_enhancement": enhancement.status_for(typed_prompt),
++                        "negative_prompt": result.get("negative_prompt"),
++                        # Persist the ACTUAL output size, not the request sliders: the conditioned workflows derive it from the upload.
++                        "width": getattr(image, "width", None) or request.width,
++                        "height": getattr(image, "height", None) or request.height,
++                        "steps": request.steps,
++                        "guidance": request.guidance,
++                        "seed": seed,
++                        # Base seed the batch launched with. The native engine derives per-image seeds as base + index, so restore replays from this base. A list-driven image carries its OWN seed.
++                        "batch_seed": seed if list_driven else result["seed"],
++                        # Position within the batch (shared timestamp), so the export filename stays unique.
++                        "batch_index": index,
++                        # The batch shares one seed, so reproducing a batch_index>0 image needs the original batch_size.
++                        "batch_size": 1 if list_driven else request.batch_size,
++                        **_coalesced_recipe(result, index),
++                        "generation_seconds": seconds,
++                        "generation_count": len(indices),
++                        **({"warmup_render": True} if result.get("warmup_render") else {}),
++                        "model": result.get("repo_id"),
++                        **({"engine": result["engine"]} if result.get("engine") else {}),
++                        # The BUILD the image came off, not just the repo id: a GGUF repo holds many quants, a dense load may be torchao-
++                        # quantised, and a bake is not the same build as the adapter-less one. Absent on records written before this existed.
++                        "model_kind": result.get("model_kind"),
++                        "gguf_filename": result.get("gguf_filename"),
++                        "transformer_quant": result.get("transformer_quant"),
++                        # Text encoder quant changes conditioning, is often the largest part; memory mode gates torchao TE.
++                        "text_encoder_quant": result.get("text_encoder_quant"),
++                        "memory_mode": result.get("memory_mode"),
++                        "offload_policy": result.get("offload_policy"),
++                        "denoiser_offload": result.get("denoiser_offload"),
++                        "speed_mode": result.get("speed_mode"),
++                        "attention_backend": result.get("attention_backend"),
++                        "transformer_cache": result.get("transformer_cache"),
++                        "cpu_offload": result.get("cpu_offload"),
++                        "baked_loras": list(result.get("baked_loras") or []),
++                        # The adapters APPLIED to this generation. A baked-but-disabled adapter is recorded above as part of the build instead.
++                        "loras": [f"{l.id}:{l.weight:g}" for l in request.loras or []],
++                        "controlnet": (
++                            f"{request.controlnet.id}:{request.controlnet.control_type}:"
++                            f"{request.controlnet.strength:g}"
++                            # strength 0 is disabled and skipped before loading/conditioning, so do not claim a ControlNet was applied in the recipe/metadata.
++                            if request.controlnet and request.controlnet.strength > 0
++                            else None
++                        ),
++                        # Uploaded images are deliberately not persisted; the client asks for them again on restore.
++                        "workflow": (
++                            "outpaint"
++                            if request.workflow == "outpaint"
++                            and result.get("workflow") == "inpaint"
++                            else result.get("workflow")
++                        ),
++                        "strength": request.strength,
++                        "upscale": request.upscale,
++                        "upscale_model": result.get("upscale_model"),
++                        **hires_record_fields(result.get("hires")),
++                        "controlnet_guidance": (
++                            f"{request.controlnet.guidance_start:g}:{request.controlnet.guidance_end:g}"
++                            if request.controlnet and request.controlnet.strength > 0
++                            else None
++                        ),
++                        "reference_image_count": len(request.reference_images or []) or None,
++                        # From the engine, not the request: an omitted resolution resolves to the family default.
++                        "reference_resolution": result.get("reference_resolution"),
++                        "localized_edit": result.get("localized_edit"),
++                        "sampler": result.get("sampler"),
++                        "schedule_type": result.get("schedule_type"),
++                        "prompt_weighting": result.get("prompt_weighting"),
++                        "clip_skip": result.get("clip_skip"),
++                        "cfg_rescale": result.get("cfg_rescale"),
++                        "variation_seed": (
++                            result["variation_seeds"][index]
++                            if result.get("variation_seeds")
++                            and index < len(result["variation_seeds"])
++                            else None
++                        ),
++                        "variation_strength": result.get("variation_strength"),
++                        **{
++                            key: result[key]
++                            for key in (
++                                "cfg_interval_end",
++                                "shift",
++                                "base_shift",
++                                "max_shift",
++                                "embeddings",
++                                "mask_blur",
++                                "inpaint_only_masked",
++                                "inpaint_padding",
++                            )
++                            if result.get(key) not in (None, [])
++                        },
++                        **(
++                            {"detailer": result["detailer"][index]}
++                            if result.get("detailer") and index < len(result["detailer"])
++                            else {}
++                        ),
++                        "created_at": created_at[0],
++                    },
++                )
++            )
++        return list(image_gallery.save_many(items))
++
+     result = None
++    early: Optional[finished_images.FinishedImages] = None
+     for attempt in range(2):
+         request = submitted
+         status = None
+@@ -60578,10 +60711,22 @@ async def _generate_diffusion_image_run(
+                         and os.environ.get("UNSLOTH_IMAGE_SERIAL_STOP", "1") != "0"
+                         and account_access.tracked_generation_account() is not None
+                     )
+-                    with _serial_image_ticket() if track else nullcontext():
+-                        result = await _image_generate_in_thread(
+-                            backend.generate, **generate_kwargs
++                    if detailer is None and captured is None:
++                        early = finished_images.FinishedImages(
++                            _save_images, current_account_id(), generation_started
+                         )
++                    try:
++                        with (
++                            _serial_image_ticket() if track else nullcontext(),
++                            finished_images.collecting(early) if early else nullcontext(),
++                        ):
++                            result = await _image_generate_in_thread(
++                                backend.generate, **generate_kwargs
++                            )
++                    finally:
++                        # After a Stop or a failure too: what is finished is in the gallery before the answer.
++                        if early is not None:
++                            await asyncio.to_thread(early.wait)
+             break
+         except ImageActivationShortfallError as exc:
+             # Tagged so the Images page can offer "Generate anyway".
+@@ -60654,134 +60799,15 @@ async def _generate_diffusion_image_run(
+     if captured is not None:
+         captured.extend(result["images"])
+     # Persist each image with its full recipe. BOTH engines batch with a distinct seed per image, returned in ``seeds``, so each is individually reproducible.
+-    created_at = time.time()
+-    per_image_seeds = result.get("seeds")
+-    # A prompts/seeds LIST drives the image count and each image's own seed, so persist those as single-image recipes keyed on that seed.
+-    list_driven = bool(request.prompts or request.seeds)
++    saved = {} if early is None else early.records
++    left = [index for index in range(len(result["images"])) if index not in saved]
++    if saved:
++        generation_seconds = early.lap()
+ 
+     def _persist() -> list[dict]:
+         _yield_to_next_render(backend)
+-        items = []
+-        for index, image in enumerate(result["images"]):
+-            seed = (
+-                per_image_seeds[index]
+-                if per_image_seeds and index < len(per_image_seeds)
+-                else result["seed"]
+-            )
+-            # A prompts-list batch records each image's OWN prompt so its recipe replays exactly.
+-            typed_prompt = (
+-                request.prompts[index]
+-                if request.prompts and index < len(request.prompts)
+-                else request.prompt
+-            )
+-            items.append(
+-                (
+-                    image,
+-                    {
+-                        "prompt": typed_prompt,
+-                        # The caption actually encoded (FLUX.3 prompt upsampling); replaying it with
+-                        # enhance_prompt=false reproduces the image.
+-                        "enhanced_prompt": enhancement.caption_for(typed_prompt),
+-                        "prompt_enhancement": enhancement.status_for(typed_prompt),
+-                        "negative_prompt": result.get("negative_prompt"),
+-                        # Persist the ACTUAL output size, not the request sliders: the conditioned workflows derive it from the upload.
+-                        "width": getattr(image, "width", None) or request.width,
+-                        "height": getattr(image, "height", None) or request.height,
+-                        "steps": request.steps,
+-                        "guidance": request.guidance,
+-                        "seed": seed,
+-                        # Base seed the batch launched with. The native engine derives per-image seeds as base + index, so restore replays from this base. A list-driven image carries its OWN seed.
+-                        "batch_seed": seed if list_driven else result["seed"],
+-                        # Position within the batch (shared timestamp), so the export filename stays unique.
+-                        "batch_index": index,
+-                        # The batch shares one seed, so reproducing a batch_index>0 image needs the original batch_size.
+-                        "batch_size": 1 if list_driven else request.batch_size,
+-                        **_coalesced_recipe(result, index),
+-                        "generation_seconds": generation_seconds,
+-                        "generation_count": len(result["images"]),
+-                        **({"warmup_render": True} if result.get("warmup_render") else {}),
+-                        "model": result.get("repo_id"),
+-                        **({"engine": result["engine"]} if result.get("engine") else {}),
+-                        # The BUILD the image came off, not just the repo id: a GGUF repo holds many quants, a dense load may be torchao-
+-                        # quantised, and a bake is not the same build as the adapter-less one. Absent on records written before this existed.
+-                        "model_kind": result.get("model_kind"),
+-                        "gguf_filename": result.get("gguf_filename"),
+-                        "transformer_quant": result.get("transformer_quant"),
+-                        # Text encoder quant changes conditioning, is often the largest part; memory mode gates torchao TE.
+-                        "text_encoder_quant": result.get("text_encoder_quant"),
+-                        "memory_mode": result.get("memory_mode"),
+-                        "offload_policy": result.get("offload_policy"),
+-                        "denoiser_offload": result.get("denoiser_offload"),
+-                        "speed_mode": result.get("speed_mode"),
+-                        "attention_backend": result.get("attention_backend"),
+-                        "transformer_cache": result.get("transformer_cache"),
+-                        "cpu_offload": result.get("cpu_offload"),
+-                        "baked_loras": list(result.get("baked_loras") or []),
+-                        # The adapters APPLIED to this generation. A baked-but-disabled adapter is recorded above as part of the build instead.
+-                        "loras": [f"{l.id}:{l.weight:g}" for l in request.loras or []],
+-                        "controlnet": (
+-                            f"{request.controlnet.id}:{request.controlnet.control_type}:"
+-                            f"{request.controlnet.strength:g}"
+-                            # strength 0 is disabled and skipped before loading/conditioning, so do not claim a ControlNet was applied in the recipe/metadata.
+-                            if request.controlnet and request.controlnet.strength > 0
+-                            else None
+-                        ),
+-                        # Uploaded images are deliberately not persisted; the client asks for them again on restore.
+-                        "workflow": (
+-                            "outpaint"
+-                            if request.workflow == "outpaint"
+-                            and result.get("workflow") == "inpaint"
+-                            else result.get("workflow")
+-                        ),
+-                        "strength": request.strength,
+-                        "upscale": request.upscale,
+-                        "upscale_model": result.get("upscale_model"),
+-                        **hires_record_fields(result.get("hires")),
+-                        "controlnet_guidance": (
+-                            f"{request.controlnet.guidance_start:g}:{request.controlnet.guidance_end:g}"
+-                            if request.controlnet and request.controlnet.strength > 0
+-                            else None
+-                        ),
+-                        "reference_image_count": len(request.reference_images or []) or None,
+-                        # From the engine, not the request: an omitted resolution resolves to the family default.
+-                        "reference_resolution": result.get("reference_resolution"),
+-                        "localized_edit": result.get("localized_edit"),
+-                        "sampler": result.get("sampler"),
+-                        "schedule_type": result.get("schedule_type"),
+-                        "prompt_weighting": result.get("prompt_weighting"),
+-                        "clip_skip": result.get("clip_skip"),
+-                        "cfg_rescale": result.get("cfg_rescale"),
+-                        "variation_seed": (
+-                            result["variation_seeds"][index]
+-                            if result.get("variation_seeds")
+-                            and index < len(result["variation_seeds"])
+-                            else None
+-                        ),
+-                        "variation_strength": result.get("variation_strength"),
+-                        **{
+-                            key: result[key]
+-                            for key in (
+-                                "cfg_interval_end",
+-                                "shift",
+-                                "base_shift",
+-                                "max_shift",
+-                                "embeddings",
+-                                "mask_blur",
+-                                "inpaint_only_masked",
+-                                "inpaint_padding",
+-                            )
+-                            if result.get(key) not in (None, [])
+-                        },
+-                        **(
+-                            {"detailer": result["detailer"][index]}
+-                            if result.get("detailer") and index < len(result["detailer"])
+-                            else {}
+-                        ),
+-                        "created_at": created_at,
+-                    },
+-                )
+-            )
+-        return list(image_gallery.save_many(items))
++        saved.update(zip(left, _save_images(result, left, generation_seconds)))
++        return [saved[index] for index in sorted(saved)]
+ 
+     # Hold generate-progress "active" across the persist so a reload mount probe cannot refresh the gallery before these records exist.
+     _diffusion_persist_active += 1
+@@ -61946,7 +61972,9 @@ async def diffusion_generate_progress(
+     # A finished generation still persisting its gallery record counts as active, so a reload probe keeps polling.
+     if _diffusion_persist_active > 0 and not progress["active"]:
+         progress = {**progress, "active": True}
+-    return DiffusionGenerateProgressResponse(**progress)
++    from core.inference.finished_images import running_ids
++
++    return DiffusionGenerateProgressResponse(**progress, finished = running_ids(current_account_id()))
+ 
+ 
+ def _stop_batched_image_work() -> bool:
+diff --git a/studio/backend/tests/test_finished_images.py b/studio/backend/tests/test_finished_images.py
+new file mode 100644
+index 00000000000..bc79bc52060
+--- /dev/null
++++ b/studio/backend/tests/test_finished_images.py
+@@ -0,0 +1,272 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Images of a batch that render one after the other reach the gallery as they finish. CPU only."""
++
++from __future__ import annotations
++
++import sys
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++_TESTS_DIR = str(Path(__file__).resolve().parent)
++if _TESTS_DIR not in sys.path:
++    sys.path.insert(0, _TESTS_DIR)
++
++import core.inference.diffusion as diffusion_module  # noqa: E402
++import core.inference.image_gallery as gallery_module  # noqa: E402
++from core.inference import finished_images as fi  # noqa: E402
++from core.inference.diffusion_families import DIFFUSION_CANCELLED_MSG  # noqa: E402
++from test_diffusion_backend import (  # noqa: E402,F401  (fixture)
++    _CountingPipe,
++    _load_zimage_backend,
++    fake_runtime,
++)
++from test_diffusion_routes import _post_load, client  # noqa: E402,F401  (fixture)
++from test_mlx_diffusion_backend import _load, env  # noqa: E402,F401  (fixture)
++
++GENERATE = "/api/inference/images/generate"
++PROGRESS = "/api/inference/images/generate-progress"
++GALLERY = "/api/inference/images/gallery"
++
++
++class _Run:
++    """A page's Generate whose fake engine finishes one image each time the test lets it."""
++
++    def __init__(
++        self,
++        client,
++        monkeypatch,
++        count = 4,
++    ):
++        self.client = client
++        self.count = count
++        self.step = threading.Semaphore(0)
++        self.stopped = False
++        self.response = None
++        backend = diffusion_module.get_diffusion_backend()
++        monkeypatch.setattr(backend, "generate", self._generate)
++        _post_load(
++            client,
++            model_path = "unsloth/Z-Image-Turbo-GGUF",
++            gguf_filename = "z-image-turbo-Q4_K_S.gguf",
++            base_repo = "unsloth/Z-Image-base",
++        )
++        self.saves = []
++        save = gallery_module.save
++
++        def _save(image, meta):
++            self.saves.append(meta["batch_index"])
++            return save(image, meta)
++
++        monkeypatch.setattr(gallery_module, "save", _save)
++
++    def _generate(
++        self,
++        *,
++        seed = None,
++        batch_size = 1,
++        **_kwargs,
++    ):
++        images: list = []
++
++        def result():
++            return {
++                "images": list(images),
++                "seed": seed,
++                "seeds": [seed + i for i in range(len(images))],
++                "repo_id": "x/z-image",
++                "workflow": "txt2img",
++            }
++
++        for index in range(batch_size):
++            assert self.step.acquire(timeout = 20)
++            if self.stopped:
++                raise RuntimeError(DIFFUSION_CANCELLED_MSG)
++            images.append(object())
++            if index + 1 < batch_size:
++                fi.current().offer(images, result)
++        return result()
++
++    def start(self):
++        def post():
++            body = {"prompt": "a sloth", "seed": 7, "batch_size": self.count}
++            self.response = self.client.post(GENERATE, json = body)
++
++        self.thread = threading.Thread(target = post, daemon = True)
++        self.thread.start()
++        return self
++
++    def finish_image(self):
++        self.step.release()
++
++    def finished(self, count):
++        deadline = time.monotonic() + 20
++        while time.monotonic() < deadline:
++            ids = self.client.get(PROGRESS).json()["finished"]
++            if len(ids) >= count:
++                return ids
++            time.sleep(0.01)
++        raise AssertionError(f"never saw {count} finished images")
++
++    def gallery(self):
++        return {image["id"]: image for image in self.client.get(GALLERY).json()["images"]}
++
++    def join(self):
++        self.thread.join(20)
++        assert self.response is not None
++        return self.response
++
++
++def test_each_image_is_in_the_gallery_while_the_rest_still_render(client, monkeypatch):  # noqa: F811
++    run = _Run(client, monkeypatch).start()
++    for count in (1, 2, 3):
++        run.finish_image()
++        ids = run.finished(count)
++        shown = run.gallery()
++        assert len(ids) == count and set(ids) == set(shown)
++        assert run.response is None
++        # in batch order, each under its own seed
++        assert [shown[i]["batch_index"] for i in ids] == list(range(count))
++        assert [shown[i]["seed"] for i in ids] == [7 + k for k in range(count)]
++    run.finish_image()
++    response = run.join()
++
++    # An API client still gets one answer with every image, in order, and nothing was saved twice.
++    images = response.json()["images"]
++    assert response.status_code == 200
++    assert [image["seed"] for image in images] == [7, 8, 9, 10]
++    assert [image["id"] for image in images][:3] == ids
++    assert run.saves == [0, 1, 2, 3]
++    assert len(run.gallery()) == 4
++    assert {(image["batch_seed"], image["batch_size"]) for image in images} == {(7, 4)}
++    assert len({image["created_at"] for image in images}) == 1
++    assert client.get(PROGRESS).json()["finished"] == []
++
++
++def test_a_stop_keeps_the_images_that_were_done(client, monkeypatch):  # noqa: F811
++    run = _Run(client, monkeypatch).start()
++    run.finish_image()
++    run.finish_image()
++    run.finished(2)
++    run.stopped = True
++    run.finish_image()
++    assert run.join().status_code == 409
++    assert sorted(image["seed"] for image in run.gallery().values()) == [7, 8]
++    assert client.get(PROGRESS).json()["finished"] == []
++
++
++def test_an_early_save_that_fails_is_saved_with_the_last_image(client, monkeypatch):  # noqa: F811
++    run = _Run(client, monkeypatch, count = 3)
++    save, failed = gallery_module.save, []
++
++    def _full_disk_once(image, meta):
++        if not failed:
++            failed.append(True)
++            raise OSError("no space left on device")
++        return save(image, meta)
++
++    monkeypatch.setattr(gallery_module, "save", _full_disk_once)
++    run.start()
++    for _ in range(3):
++        run.finish_image()
++    response = run.join()
++    assert response.status_code == 200
++    assert [image["seed"] for image in response.json()["images"]] == [7, 8, 9]
++    assert sorted(run.saves) == [0, 1, 2]
++
++
++def test_one_image_and_a_real_batch_are_saved_once_at_the_end(client, monkeypatch):  # noqa: F811
++    run = _Run(client, monkeypatch, count = 1).start()
++    run.finish_image()
++    assert len(run.join().json()["images"]) == 1
++
++    def _together(
++        *,
++        seed = None,
++        batch_size = 1,
++        **_kwargs,
++    ):
++        return {
++            "images": [object() for _ in range(batch_size)],
++            "seed": seed,
++            "seeds": [seed + i for i in range(batch_size)],
++            "repo_id": "x/z-image",
++        }
++
++    monkeypatch.setattr(diffusion_module.get_diffusion_backend(), "generate", _together)
++    run.saves.clear()
++    images = client.post(GENERATE, json = {"prompt": "p", "seed": 1, "batch_size": 4}).json()[
++        "images"
++    ]
++    assert run.saves == [0, 1, 2, 3]
++    assert {image["generation_count"] for image in images} == {4}
++
++
++def test_an_account_sees_only_its_own_finished_images():
++    alice, bob = (
++        fi.FinishedImages(lambda r, idx, s, n = name: [{"id": f"{n}{i}"} for i in idx], name)
++        for name in ("alice", "bob")
++    )
++    with fi.collecting(alice), fi.collecting(bob):
++        alice.offer(["a"], lambda: {})
++        bob.offer(["b", "b"], lambda: {})
++        alice.wait()
++        bob.wait()
++        assert fi.running_ids("alice") == ["alice0"]
++        assert fi.running_ids("bob") == ["bob0", "bob1"]
++        assert fi.running_ids("carol") == []
++    assert fi.running_ids("alice") == []
++    assert fi.current() is None
++
++
++def _collect(render):
++    """Runs ``render`` inside a scope; returns its result and the (indices, seeds so far) of each offer."""
++    offers = []
++
++    def save(result, indices, _seconds):
++        assert len(result["images"]) == len(result["seeds"]) == indices.stop
++        offers.append((list(indices), result["seeds"]))
++        return [{"id": str(i)} for i in indices]
++
++    finished = fi.FinishedImages(save, None)
++    with fi.collecting(finished):
++        result = render()
++    finished.wait()
++    return result, offers
++
++
++@pytest.mark.parametrize(
++    "fits, offers",
++    [
++        (1, [([0], [1]), ([1], [1, 2]), ([2], [1, 2, 3])]),
++        (2, [([0, 1], [1, 2])]),
++        (4, []),
++    ],
++)
++def test_the_engine_offers_what_is_done_while_more_is_left(
++    fake_runtime,  # noqa: F811
++    tmp_path,
++    fits,
++    offers,
++):
++    backend = _load_zimage_backend(tmp_path)
++    object.__setattr__(backend._state, "pipe", _CountingPipe(max_images = fits))
++    result, seen = _collect(lambda: backend.generate(prompt = "p", seeds = [1, 2, 3, 4]))
++    assert seen == offers
++    assert result["seeds"] == [1, 2, 3, 4]
++
++
++def test_the_mlx_engine_offers_every_image_but_the_last(env):  # noqa: F811
++    backend, _runtime, _calls = env
++    _load(backend)
++    result, seen = _collect(
++        lambda: backend.generate(
++            prompt = "a fox", width = 256, height = 256, steps = 1, seed = 7, batch_size = 3
++        )
++    )
++    assert seen == [([0], [7]), ([1], [7, 8])]
++    assert result["seeds"] == [7, 8, 9]
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index 325f38be96e..56b8b4ab772 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -184,6 +184,8 @@ export interface DiffusionGenerateProgress {
+   preview_seq?: number;
+   // "connection" while the run is on a saved image connection: the Stop target for a resumed run.
+   target?: "connection" | null;
++  // Gallery ids of the images the running batch has finished, oldest first. Absent on an older backend.
++  finished?: string[];
+ }
+ 
+ export interface DiffusionLoadProgress {
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index dc76d45fca5..ae113bde86a 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -393,7 +393,7 @@ import { GenerationQueuePanel } from "./generation-queue-panel";
+ import { useImageDownloadConsent } from "./image-download-consent";
+ import { collectGalleryWindow } from "./lib/gallery-window";
+ import { promptBoundaryIds } from "./lib/prompt-boundaries";
+-import { createGalleryIdleRefresh } from "./lib/gallery-idle-refresh";
++import { createFinishedImageWatch, createGalleryIdleRefresh } from "./lib/gallery-idle-refresh";
+ import { pickReleased, queueBusy, queuedJobs, runningJob } from "./lib/generation-queue";
+ import { useImageQueue } from "./use-image-queue";
+ import {
+@@ -3081,7 +3081,7 @@ export function ImagesPage({
+     [ensureThumb],
+   );
+ 
+-  const refreshLoadedGallery = useCallback(() => {
++  const refreshLoadedGallery = useCallback((select?: string) => {
+     const ticket = (refreshSeq.current += 1);
+     // Bumped FIRST so in-flight reads are discarded.
+     stripEpoch.current += 1;
+@@ -3092,7 +3092,11 @@ export function ImagesPage({
+         if (attempt > 0) await serializeById("image-pin", async () => {});
+         const epoch = stripEpoch.current;
+         const fresh = () => stripEpoch.current === epoch && refreshSeq.current === ticket;
+-        if (await resyncWindow(galleryCache.images.length, fresh)) return;
++        if (await resyncWindow(galleryCache.images.length, fresh)) {
++          const loaded = galleryCache.images.some((image) => image.id === select);
++          if (select && loaded && !pickedDuringRunRef.current) setSelectedId(select);
++          return;
++        }
+       }
+     })().catch(() => void loadGallery());
+   }, [loadGallery, resyncWindow]);
+@@ -3912,11 +3916,13 @@ export function ImagesPage({
+     if (genVisibilityListener.current)
+       document.removeEventListener("visibilitychange", genVisibilityListener.current);
+     let pollInFlight = false;
++    const watchFinished = createFinishedImageWatch(() => refreshLoadedGallery());
+     const pollGenerateOnce = async () => {
+       if (pollInFlight) return;
+       pollInFlight = true;
+       try {
+         const p = await getGenerateProgress();
++        if (isMounted.current) watchFinished(p.finished);
+         if (p.active) runTarget.current = p.target ?? undefined;
+         if (!p.active) {
+           if (genPollTimer.current) clearInterval(genPollTimer.current);
+@@ -6193,6 +6199,8 @@ export function ImagesPage({
+     // Poll the backend's per-step progress across the whole run. A named poll body also serves the
+     // visibilitychange listener, so a throttled tab catches up when visible.
+     let pollInFlight = false;
++    // As the response does at the end: the first image of the batch is the one on the stage.
++    const watchFinished = createFinishedImageWatch(refreshLoadedGallery);
+     const pollGenerateOnce = async () => {
+       if (pollInFlight) return;
+       pollInFlight = true;
+@@ -6202,6 +6210,7 @@ export function ImagesPage({
+         // A slow poll can outlive its POST or land during the next run.
+         if (!isMounted.current || pending !== pendingGallery.current) return;
+         pending?.poll(p.active);
++        watchFinished(p.finished);
+         setGenStep((prev) => {
+           if (!p.active) return null;
+           if (prev && sameGenerateProgress(prev, p)) return prev;
+@@ -6304,6 +6313,8 @@ export function ImagesPage({
+         setGenDone(i + 1);
+       }
+     } catch (err) {
++      // A stopped or failed batch keeps the images it had finished.
++      if (batchSize > 1 && isMounted.current) refreshLoadedGallery();
+       const msg = err instanceof Error ? err.message : "Image generation failed";
+       // Only a Stop the backend confirmed explains an error away.
+       const report = shouldReportGenerateError({
+diff --git a/studio/frontend/src/features/images/lib/gallery-idle-refresh.ts b/studio/frontend/src/features/images/lib/gallery-idle-refresh.ts
+index 3b7d8e7bffa..3715c32e3a9 100644
+--- a/studio/frontend/src/features/images/lib/gallery-idle-refresh.ts
++++ b/studio/frontend/src/features/images/lib/gallery-idle-refresh.ts
+@@ -1,6 +1,16 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
++/** Calls `show(first)` once per newly finished image of a running batch, so each appears while the rest renders. */
++export function createFinishedImageWatch(show: (first: string) => void) {
++  const seen = new Set<string>();
++  return (finished: string[] = []) => {
++    const before = seen.size;
++    for (const id of finished) seen.add(id);
++    if (seen.size > before) show(finished[0]);
++  };
++}
++
+ // The server can finish saving before the direct POST reaches the page. Refresh on
+ // the falling edge only. Idle alone cannot tell us which request finished, so the
+ // POST still owns selection, errors and advancing to the next run.
+diff --git a/studio/frontend/tests/image-gallery-idle-refresh.test.ts b/studio/frontend/tests/image-gallery-idle-refresh.test.ts
+index d24700e3489..9693cb7e68c 100644
+--- a/studio/frontend/tests/image-gallery-idle-refresh.test.ts
++++ b/studio/frontend/tests/image-gallery-idle-refresh.test.ts
+@@ -4,7 +4,7 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ import { lastSeedOf } from "../src/features/images/lib/seed-controls.ts";
+-import { createGalleryIdleRefresh } from "../src/features/images/lib/gallery-idle-refresh.ts";
++import { createFinishedImageWatch, createGalleryIdleRefresh } from "../src/features/images/lib/gallery-idle-refresh.ts";
+ 
+ test("a pending POST refreshes once when generation goes idle, never on startup idle", () => {
+   let calls = 0;
+@@ -61,3 +61,19 @@ test("lost-response recovery remembers activity even after the gallery goes idle
+   pending.poll(false);
+   assert.equal(pending.sawActive, true);
+ });
++
++test("each newly finished image of a batch refreshes once and names the first one", () => {
++  const shown: string[] = [];
++  const watch = createFinishedImageWatch((first) => shown.push(first));
++  watch(undefined); // an older backend
++  watch([]);
++  watch(["a"]);
++  watch(["a"]);
++  watch(["a", "b", "c"]);
++  watch([]); // the last image is being saved
++  watch(["a", "b", "c"]);
++  assert.deepEqual(shown, ["a", "a"]);
++  // "Runs": the next batch starts its own list.
++  watch(["d"]);
++  assert.deepEqual(shown, ["a", "a", "d"]);
++});
+diff --git a/studio/frontend/tests/images-gallery-thumbnails.test.ts b/studio/frontend/tests/images-gallery-thumbnails.test.ts
+index dcaab824b13..810617763b4 100644
+--- a/studio/frontend/tests/images-gallery-thumbnails.test.ts
++++ b/studio/frontend/tests/images-gallery-thumbnails.test.ts
+@@ -106,10 +106,12 @@ test("an image picked during a run takes the stage from the live preview until t
+   assert.ok(page.includes("if (visibleImages[0] && !pickedDuringRunRef.current) setSelectedId(visibleImages[0].id);"));
+   assert.ok(page.includes('if (finished.some((job) => job.status === "done")) refreshLoadedGallery();'));
+   assert.match(page, /setGenStep\(null\);\s*refreshLoadedGallery\(\);\s*void refreshStatus\(\);/);
+-  const refresh = between(page, "const refreshLoadedGallery = useCallback(() => {", "}, [loadGallery, resyncWindow]);");
++  const refresh = between(page, "const refreshLoadedGallery = useCallback((select?: string) => {", "}, [loadGallery, resyncWindow]);");
+   assert.match(
+     refresh,
+-    /attempt < PAGE_MAX_ATTEMPTS && refreshSeq\.current === ticket;[\s\S]*?if \(attempt > 0\) await serializeById\("image-pin", async \(\) => \{\}\);[\s\S]*?if \(await resyncWindow\(galleryCache\.images\.length, fresh\)\) return;/,
++    /attempt < PAGE_MAX_ATTEMPTS && refreshSeq\.current === ticket;[\s\S]*?if \(attempt > 0\) await serializeById\("image-pin", async \(\) => \{\}\);[\s\S]*?if \(await resyncWindow\(galleryCache\.images\.length, fresh\)\) \{[\s\S]*?return;/,
+   );
++  // An image the running batch just finished takes the stage unless the user picked another one.
++  assert.ok(refresh.includes("if (select && loaded && !pickedDuringRunRef.current) setSelectedId(select);"));
+   assert.ok(page.includes("selected={!stagePreviewSrc && image.id === selected?.id}"));
+ });
