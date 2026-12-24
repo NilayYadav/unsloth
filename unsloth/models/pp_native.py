@@ -4005,6 +4005,9 @@ def apply_pipeline_parallel(
         # This stage's routers report their logits into the context while its forward runs.
         pp_stage.ctx.moe = moe
         for i in owned:
+            layers[i].__dict__["_unsloth_pp_router_ctx"] = (
+                pp_stage.ctx
+            )  # _block_compile._pp_router_scratch
             for module in layers[i].modules():
                 if isinstance(module, moe.router_class):
                     module.register_forward_hook(functools.partial(_record_router, pp_stage.ctx))

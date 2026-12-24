@@ -1155,11 +1155,11 @@ _MOE_PP_BLOCK_COMPILE = {
         "[1f1b|gpipe]"
     ),
 }
-# Two stages with checkpointing, eager only: block compile's trial run calls the router again (the aux loss counts it
-# twice), and a 4-bit recompute returned float32 where the forward saved bf16.
+# Two stages with checkpointing; the default run also compiles its blocks (GPU evidence: the NCCL test).
 _MOE_PP2 = "tests/test_pp_moe_checkpoint_gloo.py::test_pp2_moe_trainer_matches_one_process"
 _MOE_PP2_CASES = {"lora": "lora_attention", "lora+experts": "lora_experts", "qlora": "qlora"}
 _MOE_PP2_FAMILIES = ("qwen3_moe", *_MOE_PP_FAMILIES)
+_MOE_PP2_COMPILE = "tests/test_pp_moe_defaults_nccl.py::test_pp2_moe_default_run_matches_one_gpu"
 # Kimi-Linear (remote code): KDA + MLA layers and the hub MoE block / gate under Unsloth's shim, right padded rows,
 # fp64 against one process, the idle-expert hook and one AdamW step. HF checkpointing only (no Unsloth checkpoint run).
 _KIMI_MOE = "tests/test_ulysses_kimi.py::test_kimi_moe_under_ulysses_matches_one_process"
@@ -1513,7 +1513,8 @@ def _moe_cells():
                             "memory": (*_WITH_UNSLOTH_GC, "unsloth_gc"),
                             "block_swap": (False,),
                         }
-                        proof = f"{_MOE_PP2}[{family}-{_MOE_PP2_CASES[precision]}]"
+                        case = f"[{family}-{_MOE_PP2_CASES[precision]}]"
+                        proof = _MOE_PP2 + case
                         cells.append(
                             Cell(
                                 name + ", two stages, checkpointing",
@@ -1521,7 +1522,16 @@ def _moe_cells():
                                 proof,
                                 proof,
                                 "eager: no compiled region",
-                                note = "default run on two GPUs: tests/test_pp_moe_defaults_nccl.py",
+                            )
+                        )
+                        cells.append(
+                            Cell(
+                                name + ", two stages, checkpointing, block compile",
+                                {**two, "compile": ("block",)},
+                                proof,
+                                _MOE_PP2_COMPILE + case,
+                                _MOE_PP2_COMPILE + case,
+                                min_torch = BLOCK_COMPILE_TORCH,
                             )
                         )
                     if evidence:

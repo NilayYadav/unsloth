@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A mixture-of-experts LoRA / QLoRA run that leaves everything at its default (offloaded gradient checkpointing;
-its layers run without torch.compile) over two GPUs (UNSLOTH_PARALLEL=pp=2) against the same run on one GPU. NCCL, fp32, tiny checkpoints."""
+"""A mixture-of-experts LoRA / QLoRA run that leaves everything at its default (offloaded gradient checkpointing,
+compiled blocks) over two GPUs (UNSLOTH_PARALLEL=pp=2) against the same run on one GPU. NCCL, fp32, tiny checkpoints."""
 
 import os
 import sys
@@ -13,6 +13,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_pp_moe_checkpoint_gloo import CASES, FAMILIES, _checkpoint, _close, _train  # noqa: E402
 
+BLOCKS = tuple(int(x) for x in torch.__version__.split(".")[:2]) >= (2, 13)
 needs_two_gpus = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2,
     reason = "two pipeline stages over NCCL need two CUDA GPUs",
@@ -32,7 +33,12 @@ def test_pp2_moe_default_run_matches_one_gpu(family, case, tmp_path):
         # Measured on 2x RTX 3090: loss 1.6e-3, gradients 1.2e-2; one GPU with and without its defaults: 1.7e-3, 1.4e-2.
         for res in two:
             assert res["memory"] == "unsloth_offload", res["memory"]  # the default stays on
-            assert res["compiled"] == "eager", res["compiled"]
+            if BLOCKS:
+                [stats] = res["blocks"].values()  # each stage's two layers really ran compiled
+                assert res["compiled"] == "block" and stats["compiled"] == 2, res["blocks"]
+                assert (
+                    not stats["fallback"] + stats["recompile_limit"] + stats["compile_error"]
+                ), stats
             assert (res["packed"] > 0) == bool(four)
             assert res["loss"] == pytest.approx(one["loss"], abs = 5e-3)
         for step, want in one["grads"].items():

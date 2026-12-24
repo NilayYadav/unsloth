@@ -1671,6 +1671,25 @@ def _detached(tensor):
 
 
 @contextlib.contextmanager
+def _pp_router_scratch(layer):
+    """A pipeline stage's routers append their logits to one list from inside the compiled block (the MoE auxiliary
+    loss). Dynamo guards on that list's length, so every layer compiled its own graph, the trial call was counted as
+    one more router, and a checkpoint recompute, which records nothing, ran another graph than the forward. Each call
+    sees an empty list; only a real forward hands its entries on."""
+    ctx = layer.__dict__.get("_unsloth_pp_router_ctx")
+    if ctx is None:
+        yield
+        return
+    outer, ctx.router_logits = ctx.router_logits, []
+    try:
+        yield
+    finally:
+        scratch, ctx.router_logits = ctx.router_logits, outer
+        if outer is not None and not _IN_TRIAL[0]:
+            outer.extend(scratch)
+
+
+@contextlib.contextmanager
 def _no_output_capture(layer):
     """Hide the trial forward from transformers output recording (an extra router_logits entry skews the aux loss)."""
     swapped = []
@@ -6229,7 +6248,7 @@ def _wrap(
                     kwargs = {**kwargs, _HF_VARLEN_KWARG: varlen}
             # Capture hooks (router_logits) append to empty scratch lists: no guard on the layer index.
             scratch = capture_scratch(owner = self) if scratch_takes_owner else capture_scratch()
-            with scratch, _no_ddp_graph_split():
+            with scratch, _pp_router_scratch(self), _no_ddp_graph_split():
                 use_graphs = graphs
                 if _AUTO_QUIET[0]:
                     # A setup check (tiny packed rows no bucket covers): compiled, no graphs, no verdict.

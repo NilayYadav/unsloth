@@ -26,6 +26,13 @@ RUN = r"""
 import json, os, sys
 import torch
 torch.set_num_threads(1)
+blocks = os.environ.get("TEST_BLOCKS") == "1"
+if blocks:  # Dynamo's graphs without Inductor: which calls share a graph and what they record is the same
+    compile_ = torch.compile
+    def aot_eager(fn = None, **kw):
+        kw.pop("options", None)
+        return compile_(fn, **{**kw, "backend": "aot_eager"})
+    torch.compile = aot_eager
 import unsloth
 from unsloth import FastLanguageModel
 from datasets import Dataset
@@ -49,6 +56,11 @@ model = FastLanguageModel.get_peft_model(
     target_modules = targets,
     **gc,
 )
+if blocks:  # the CPU loader leaves blocks alone
+    from unsloth.models import _block_compile
+    available, torch.cuda.is_available = torch.cuda.is_available, lambda: True
+    assert _block_compile.patch_block_compile(model)
+    torch.cuda.is_available = available
 packed = sum(type(p).__name__ == "Params4bit" and "experts" in n for n, p in model.named_parameters())
 grads, calls = {}, []
 def named():
@@ -68,7 +80,7 @@ args = SFTConfig(
 trainer = SFTTrainer(
     model = model, processing_class = tok, args = args, train_dataset = Dataset.from_list(rows), callbacks = [Record()]
 )
-if not gpu:  # a hook would change what block compile traces
+if not gpu and not blocks:  # a hook would change what block compile traces
     for name, module in model.named_modules():
         if type(module).__name__.endswith("DecoderLayer"):
             module.input_layernorm.register_forward_pre_hook(lambda *_: calls.append(1))
@@ -166,6 +178,7 @@ def _train(
     case,
     aux,
     gpus = "",
+    blocks = False,
 ):
     drop = (
         "UNSLOTH_ALLOW_CPU",
@@ -184,6 +197,7 @@ def _train(
         UNSLOTH_DISABLE_STATISTICS = "1",
         HF_HUB_OFFLINE = "1",
         TOKENIZERS_PARALLELISM = "false",
+        TEST_BLOCKS = str(int(blocks)),
     )
     if stages > 1:
         with socket.socket() as s:
@@ -282,6 +296,31 @@ def test_pp2_moe_trainer_matches_one_process(family, case, tmp_path):
         _close({**two[0]["weights"], **two[1]["weights"]}, one["weights"], limit)
 
 
+@pytest.mark.skipif(
+    tuple(int(x) for x in torch.__version__.split(".")[:2]) < (2, 13),
+    reason = "compiled blocks run eager over stages below torch 2.13",
+)
+def test_pp2_block_compiled_moe_counts_each_router_once(tmp_path):
+    """The router logits for the auxiliary loss leave the compiled block through one list: block compile's trial call
+    must not add to it, and its length must not give every layer (and the checkpoint recompute) a graph of its own."""
+    pytest.importorskip("torch.distributed.pipelining")
+    trl = pytest.importorskip("trl")
+    if "router_aux_loss_coef" not in getattr(trl.SFTConfig, "__dataclass_fields__", {}):
+        pytest.skip("this TRL's SFTConfig has no router_aux_loss_coef")
+    path = str(tmp_path / "model")
+    _checkpoint("qwen3_moe", path)
+    case = CASES["lora_experts"]
+    [one] = _train(str(tmp_path), "one", 1, path, case, True)
+    two = _train(str(tmp_path), "two", 2, path, case, True, blocks = True)
+    for res in two:
+        assert (res["memory"], res["compiled"]) == ("gc", "block")
+        [stats] = res["blocks"].values()
+        assert stats["compiled"] == 2 and not stats["fallback"] + stats["recompile_limit"], stats
+        assert res["loss"] == pytest.approx(one["loss"], abs = 1e-5)
+    for step, want in one["grads"].items():
+        _close({**two[0]["grads"][step], **two[1]["grads"][step]}, want, 2e-5)
+
+
 def _query(**kw):
     from unsloth import parallel_capabilities as caps
     base = dict(
@@ -310,7 +349,8 @@ def test_the_default_run_is_supported(mode, memory):
 def test_what_no_run_covers_stays_refused():
     for kw in (
         {"pp": 4},
-        {"compile": "block"},
+        {"compile": "block", "torch": (2, 12)},
+        {"compile": "block", "pp": 4},
         {"family": "glm4_moe"},
         {"mode": "full"},
         {"block_swap": True},
@@ -355,7 +395,7 @@ def test_block_compile_left_on_by_default_runs_eager_where_only_eager_is_proven(
     caps, _ = _query()
     monkeypatch.delenv("UNSLOTH_BLOCK_COMPILE", raising = False)
     monkeypatch.setenv("RANK", "0")
-    model = _compiled_model("qwen3_moe")
+    model = _compiled_model("qwen3_5_moe")
     assert caps._compile_mode(model) == "block"
     assert (
         caps.settle_pipeline_moe_defaults(_Layout(), None, model, None) is False
@@ -372,10 +412,23 @@ def test_block_compile_the_user_asked_for_keeps_the_refusal(monkeypatch):
     caps, _ = _query()
     monkeypatch.setenv("UNSLOTH_BLOCK_COMPILE", "1")
     monkeypatch.setattr(caps, "_trainer_kind", lambda cls: "sft")
-    model = _compiled_model("qwen3_moe")
+    model = _compiled_model("qwen3_5_moe")
     assert caps.settle_pipeline_moe_defaults(_Layout(), object, model, None) is False
     with pytest.raises(NotImplementedError, match = "compile='block'"):
         caps.check(caps.query_from(_Layout(), object, model, None))
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_block_compile_stays_on_where_it_is_proven(family, monkeypatch):
+    caps, query = _query(compile = "block", family = family)
+    status, cell = caps.cell_status(query)
+    assert status == "supported" and "test_pp_moe_defaults_nccl" in cell.compile, cell
+    monkeypatch.delenv("UNSLOTH_BLOCK_COMPILE", raising = False)
+    monkeypatch.setattr(caps, "_trainer_kind", lambda cls: "sft")
+    model = _compiled_model(family)
+    if tuple(int(x) for x in torch.__version__.split(".")[:2]) >= (2, 13):
+        assert caps.settle_pipeline_moe_defaults(_Layout(), object, model, None) is False
+        assert caps._compile_mode(model) == "block"
 
 
 def test_layers_another_layout_keeps_eager_still_count_as_block_compiled():
