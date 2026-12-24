@@ -483,21 +483,39 @@ def test_gate_survives_a_probe_that_raises(monkeypatch):
     assert "TORCHDYNAMO_DISABLE" not in os.environ
 
 
+def _raiser(module, error):
+    def find_spec(
+        name,
+        path = None,
+        target = None,
+    ):
+        if name == module:
+            raise error
+
+    return find_spec
+
+
 def _gate(monkeypatch, *, triton_importable, headers_ok):
     monkeypatch.setattr(sys, "platform", "win32")
     # setenv first: delenv(raising=False) records nothing when absent, so the gate's write leaks.
     monkeypatch.setenv("TORCHDYNAMO_DISABLE", "")
     monkeypatch.delenv("TORCHDYNAMO_DISABLE")
-    monkeypatch.setitem(
-        sys.modules, "triton", types.ModuleType("triton") if triton_importable else None
-    )
+    if isinstance(triton_importable, Exception):
+        finder = types.SimpleNamespace(find_spec = _raiser("triton", triton_importable))
+        monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+        monkeypatch.setitem(sys.modules, "triton", None)
+        del sys.modules["triton"]
+    else:
+        monkeypatch.setitem(
+            sys.modules, "triton", types.ModuleType("triton") if triton_importable else None
+        )
     # Live, this would read the test host's own torch and answer for the wrong machine.
     monkeypatch.setattr(_msvc_env, "_torch_is_rocm_build", lambda: False)
     monkeypatch.setattr(_msvc_env, "crt_headers_reachable", lambda: headers_ok)
     records = []
     logger = logging.getLogger("test_gate_7595")
-    monkeypatch.setattr(logger, "warning", lambda msg, *a: records.append(("warning", msg)))
-    monkeypatch.setattr(logger, "info", lambda msg, *a: records.append(("info", msg)))
+    monkeypatch.setattr(logger, "warning", lambda msg, *a: records.append(("warning", msg % a)))
+    monkeypatch.setattr(logger, "info", lambda msg, *a: records.append(("info", msg % a)))
     _msvc_env.gate_torch_compile_on_windows(logger)
     return records
 
@@ -536,6 +554,55 @@ def test_gate_enables_when_triton_and_headers_present(monkeypatch):
     records = _gate(monkeypatch, triton_importable = True, headers_ok = True)
     assert "TORCHDYNAMO_DISABLE" not in os.environ
     assert records == [("info", "Triton available — torch.compile enabled")]
+
+
+def test_gate_keeps_the_refusal_of_the_process_that_started_the_worker(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_TRITON_REFUSED", "1")
+    records = _gate(monkeypatch, triton_importable = True, headers_ok = True)
+    assert os.environ["TORCHDYNAMO_DISABLE"] == "1" and sys.modules["triton"] is None
+    assert [kind for kind, _ in records] == ["warning"]
+    assert "refused Triton earlier" in records[0][1] and "restart Studio" in records[0][1]
+
+
+def test_gate_does_not_call_a_refused_triton_missing(monkeypatch):
+    """Nor does it pass the refusal on: `import unsloth` still waits for Windows to allow the file."""
+    monkeypatch.delenv("UNSLOTH_TRITON_REFUSED", raising = False)
+    refused = ImportError(
+        "DLL load failed while importing libtriton: An Application Control policy has blocked this file."
+    )
+    records = _gate(monkeypatch, triton_importable = refused, headers_ok = True)
+    assert os.environ["TORCHDYNAMO_DISABLE"] == "1" and "UNSLOTH_TRITON_REFUSED" not in os.environ
+    assert (
+        len(records) == 1
+        and "Smart App Control" in records[0][1]
+        and "pip install" not in records[0][1]
+    )
+
+
+def test_gate_leaves_a_triton_too_old_for_smart_app_control_alone(monkeypatch):
+    """Before the toolchain probe, which may already compile Triton's first file."""
+    from core import _triton_guard
+
+    monkeypatch.setattr(
+        _triton_guard, "_too_old_for_smart_app_control", lambda: "Triton 3.6 is old"
+    )
+    records = _gate(monkeypatch, triton_importable = True, headers_ok = True)
+    assert os.environ["TORCHDYNAMO_DISABLE"] == "1" and sys.modules["triton"] is None
+    assert len(records) == 1 and records[0][0] == "warning" and "Triton 3.6 is old" in records[0][1]
+
+
+@pytest.mark.parametrize("value, on", [("1", False), ("0", True)])
+def test_gate_does_not_call_a_switched_off_compile_enabled(monkeypatch, value, on):
+    real = monkeypatch.delenv
+
+    def delenv(name, *args, **kwargs):
+        if name != "TORCHDYNAMO_DISABLE":
+            return real(name, *args, **kwargs)
+        monkeypatch.setenv(name, value)
+
+    monkeypatch.setattr(monkeypatch, "delenv", delenv)
+    records = _gate(monkeypatch, triton_importable = True, headers_ok = True)
+    assert len(records) == 1 and ("torch.compile enabled" in records[0][1]) is on
 
 
 def test_gate_does_not_disable_where_triton_already_compiles(monkeypatch, tmp_path):
