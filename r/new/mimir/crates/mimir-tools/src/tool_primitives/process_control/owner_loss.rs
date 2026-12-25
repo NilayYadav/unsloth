@@ -177,7 +177,9 @@ impl Ownership {
         processes
             .flatten()
             .filter_map(|process| process.file_name().to_str()?.parse::<u32>().ok())
-            .filter(|pid| *pid != guardian_pid)
+            // Started by the shell, so numbered after it: reading every process of the
+            // machine would leave the group running long enough to escape.
+            .filter(|pid| *pid != guardian_pid && *pid > guardian.group.unsigned_abs())
             .any(|pid| {
                 // After the name in parentheses: state, parent, group.
                 let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));

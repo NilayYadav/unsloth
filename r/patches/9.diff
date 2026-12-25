@@ -152,10 +152,10 @@ index 6870bcb3ed..c2fede39dd 100644
      /// Returns whether the command lifetime `deadline` expired before the group
      /// retired; a bounded forced cleanup within that lifetime returns `false`.
 diff --git a/mimir/crates/mimir-tools/src/tool_primitives/process_control/owner_loss.rs b/mimir/crates/mimir-tools/src/tool_primitives/process_control/owner_loss.rs
-index 0b1f9d3837..395cf56d69 100644
+index 0b1f9d3837..43d2977db4 100644
 --- a/mimir/crates/mimir-tools/src/tool_primitives/process_control/owner_loss.rs
 +++ b/mimir/crates/mimir-tools/src/tool_primitives/process_control/owner_loss.rs
-@@ -156,6 +156,44 @@ impl Ownership {
+@@ -156,6 +156,46 @@ impl Ownership {
          self.guardian.clone()
      }
  
@@ -180,7 +180,9 @@ index 0b1f9d3837..395cf56d69 100644
 +        processes
 +            .flatten()
 +            .filter_map(|process| process.file_name().to_str()?.parse::<u32>().ok())
-+            .filter(|pid| *pid != guardian_pid)
++            // Started by the shell, so numbered after it: reading every process of the
++            // machine would leave the group running long enough to escape.
++            .filter(|pid| *pid != guardian_pid && *pid > guardian.group.unsigned_abs())
 +            .any(|pid| {
 +                // After the name in parentheses: state, parent, group.
 +                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
