@@ -1,0 +1,12 @@
+tests/test_media_auto_gpu_faster_card.py
+tests/test_diffusion_auto_gpu.py
+tests/test_media_auto_gpu_ordinary_host.py
+tests/test_media_auto_gpu_outgoing_model.py
+tests/test_media_auto_gpu_mig_and_event_loop.py
+tests/test_mig_instance_memory_readers.py
+tests/test_diffusion_auto_placement.py
+tests/test_media_auto_switch.py
+tests/test_diffusion_engine_load_contract.py
+tests/test_gpu_arbitration_sim.py
+tests/test_image_plan_outgoing_ram.py
+tests/test_auto_one_card.py
