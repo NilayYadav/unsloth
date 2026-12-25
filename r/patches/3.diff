@@ -44,10 +44,30 @@ index bf824736ca..10a39b1e40 100644
          }
      }
 diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
-index b665a554b2..ce35ff6c01 100644
+index b665a554b2..222eb32405 100644
 --- a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
 +++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
-@@ -106,6 +106,27 @@ fn reply(blocks: Vec<Vec<StreamEvent>>, stop_reason: StopReason) -> Vec<StreamEv
+@@ -72,6 +72,19 @@ fn block(index: usize, block_type: &str, call: Option<&str>, body: StreamEvent)
+     ]
+ }
+ 
++fn thought(text: &str) -> Vec<StreamEvent> {
++    block(
++        0,
++        "thinking",
++        None,
++        StreamEvent::ThinkingDelta {
++            index: 0,
++            thinking: text.into(),
++            kind: ThinkingKind::Full,
++        },
++    )
++}
++
+ fn answer(text: &str) -> Vec<StreamEvent> {
+     block(
+         0,
+@@ -106,6 +119,27 @@ fn reply(blocks: Vec<Vec<StreamEvent>>, stop_reason: StopReason) -> Vec<StreamEv
      events
  }
  
