@@ -1,0 +1,12 @@
+name: macOS arm64 packages
+on: push
+jobs:
+  m1:
+    runs-on: macos-15
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -u m1.py b13656-mix-4a00bd3 b13656-mix-852f67f
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: result, path: out }
