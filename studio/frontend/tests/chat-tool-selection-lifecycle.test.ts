@@ -568,7 +568,7 @@ test("a held edit committed on leave cannot re-arm Research on an incompatible l
   store.getState().setActiveThreadId(null);
   const commit = runtime.commitHeldThreadScopedEditsToTheirThread();
   assert.equal(store.getState().deepResearchEnabled, false);
-  assert.equal(store.getState().mcpEnabledForChat, false);
+  assert.equal(store.getState().mcpEnabledForChat, true);
   await commit;
   assert.equal(threadRows.rows.get(THREAD)?.deepResearchEnabled, false);
   assert.equal(threadRows.rows.get(THREAD)?.mcpEnabledForChat, true);
