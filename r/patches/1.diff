@@ -275,10 +275,21 @@ index 19b3c7eba3..f4fedea9c3 100644
              &mut request.session_config,
              runtime.model_catalog.clone(),
 diff --git a/mimir/crates/mimir-cli/src/runtime/host/configuration.rs b/mimir/crates/mimir-cli/src/runtime/host/configuration.rs
-index 25c3fc3ef0..4eb7d95a02 100644
+index 25c3fc3ef0..b29f4e643f 100644
 --- a/mimir/crates/mimir-cli/src/runtime/host/configuration.rs
 +++ b/mimir/crates/mimir-cli/src/runtime/host/configuration.rs
-@@ -99,6 +99,16 @@ impl SessionHost {
+@@ -78,6 +78,10 @@ impl SessionHost {
+         Ok(true)
+     }
+ 
++    #[expect(
++        clippy::too_many_lines,
++        reason = "one replacement generation is prepared, checked and committed in order"
++    )]
+     pub(crate) async fn apply_configuration(
+         &mut self,
+         runtime: &RuntimeHost,
+@@ -99,6 +103,16 @@ impl SessionHost {
          next_config.thinking_effort = effective.reasoning;
          effective.apply_model_preferences(&mut next_config);
          let (credentials, _) = runtime.config_store().load_auth();

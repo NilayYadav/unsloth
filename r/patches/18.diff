@@ -1,0 +1,462 @@
+diff --git a/mimir/crates/mimir-agent/src/history_compression/mod.rs b/mimir/crates/mimir-agent/src/history_compression/mod.rs
+index ee059559f9..175ec360d9 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/mod.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/mod.rs
+@@ -7,7 +7,7 @@
+ mod processor;
+ 
+ pub(crate) use processor::{
+-    ActiveCheckpointContext, CHECKPOINT_ISSUE_UPDATES_KEY, HistoryProcessor,
++    ActiveCheckpointContext, ActiveCut, CHECKPOINT_ISSUE_UPDATES_KEY, HistoryProcessor,
+ };
+ 
+ pub(crate) const CHECKPOINT_ISSUE_UPDATES: usize = 8;
+diff --git a/mimir/crates/mimir-agent/src/history_compression/processor.rs b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+index 67b91549d4..9cb1a3de3c 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/processor.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+@@ -107,10 +107,19 @@ pub(crate) struct ActiveCheckpointContext<'a> {
+     pub(crate) execution: &'a ExecutionController,
+     pub(crate) cause: &'a str,
+ 
+-    /// Require the automatic savings floor for this checkpoint. Overflow
+-    /// recovery disables the floor: any reduction beats failing the retried
+-    /// request.
+-    pub(crate) savings_floor: bool,
++    pub(crate) cut: ActiveCut,
++}
++
++/// What a checkpoint during a run may fold and must save.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum ActiveCut {
++    /// The reply still has room: only a cut above the savings floor pays.
++    Proactive,
++    /// The reply has too little room: any saving counts.
++    Pressed,
++    /// The provider refused the request: any saving counts, and the newest
++    /// round may fold although the model has not seen it.
++    Refused,
+ }
+ 
+ #[derive(Debug)]
+@@ -345,7 +354,7 @@ async fn prepare_active_checkpoint(
+     summary: &SummaryRuntime,
+     cancellation: &CompressionCancellation,
+     represented_observation_sequence: Option<u64>,
+-    savings_floor: bool,
++    cut: ActiveCut,
+     context_window: u64,
+ ) -> Result<Option<PreparedCheckpoint>> {
+     let (mut facts, raw_entries) = recover_checkpoint(&snapshot.projected_entries);
+@@ -360,8 +369,9 @@ async fn prepare_active_checkpoint(
+     let started = Instant::now();
+     let current_chars = message_chars(snapshot.model_messages.iter().cloned());
+ 
+-    // Only the newest complete tool round may stay verbatim, and only while it
+-    // fits its share of the window. Rounds the previous checkpoint kept fold
++    // Only the newest complete tool round stays verbatim. The model has not
++    // seen a new one yet, so it stays whatever its size: folded, it would be
++    // asked for again and again. Rounds the previous checkpoint kept fold
+     // now, so a run with one new round since then can still be compacted.
+     let carried_rounds = complete_tool_rounds(carried);
+     let raw_rounds = complete_tool_rounds(raw_entries);
+@@ -373,7 +383,9 @@ async fn prepare_active_checkpoint(
+                 .last()
+                 .map(|(start, end)| &carried[*start..=*end])
+         });
+-    let keep_newest = newest_round.is_some_and(|round| recent_round_fits(round, context_window));
++    let unseen = cut != ActiveCut::Refused && !raw_rounds.is_empty();
++    let keep_newest =
++        unseen || newest_round.is_some_and(|round| recent_round_fits(round, context_window));
+     let kept_carried_round = carried_rounds
+         .last()
+         .copied()
+@@ -421,7 +433,7 @@ async fn prepare_active_checkpoint(
+             return Ok(None);
+         }
+     };
+-    if savings_floor && !clears_floor(raw_cut) {
++    if cut == ActiveCut::Proactive && !clears_floor(raw_cut) {
+         tracing::debug!(target: "mimir_agent", reason = "insufficient_possible_savings", "active checkpoint preparation skipped");
+         return Ok(None);
+     }
+@@ -462,7 +474,7 @@ async fn prepare_active_checkpoint(
+     // Proactive mid-run cuts must clear the automatic projected-savings floor.
+     // Overflow recovery
+     // accepts any reduction: a small cut still lets the retried request fit.
+-    let reducing = if savings_floor {
++    let reducing = if cut == ActiveCut::Proactive {
+         checkpoint_reducing(
+             candidate_chars,
+             current_chars,
+@@ -730,8 +742,13 @@ fn fit_checkpoint_budget(
+         return;
+     }
+     let budget = context_window / ACTIVE_CHECKPOINT_WINDOW_DIVISOR;
+-    let kept =
++    let mut kept =
+         crate::context_analyzer::analyze_context(None, None, observation_messages).total_tokens;
++    if kept >= budget {
++        // The share cannot be met. The sections get half of it, or the list of
++        // what was done would shrink to one row.
++        kept = budget / 2;
++    }
+     while facts.shrink < MAX_CHECKPOINT_SHRINK {
+         let rendered = Message::user(
+             facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active),
+@@ -1113,7 +1130,7 @@ impl HistoryProcessor {
+                 &agent.runtime.summary,
+                 &cancellation,
+                 represented_observation_sequence,
+-                context.savings_floor,
++                context.cut,
+                 agent.model_context_window(agent.model.model.as_deref().unwrap_or_default()),
+             )
+             .await
+@@ -4446,7 +4463,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             128_000,
+         )
+         .await
+@@ -4802,7 +4819,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             128_000,
+         )
+         .await
+@@ -4816,7 +4833,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            true,
++            ActiveCut::Proactive,
+             128_000,
+         )
+         .await
+@@ -4855,7 +4872,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            true,
++            ActiveCut::Proactive,
+             32_768,
+         )
+         .await
+@@ -5497,7 +5514,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             128_000,
+         )
+         .await
+@@ -5530,7 +5547,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             128_000,
+         )
+         .await
+@@ -5577,7 +5594,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             128_000,
+         )
+         .await
+@@ -6022,7 +6039,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             128_000,
+         )
+         .await
+@@ -6104,7 +6121,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            true,
++            ActiveCut::Proactive,
+             272_000,
+         )
+         .await
+@@ -6161,7 +6178,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             32_768,
+         )
+         .await
+@@ -6196,7 +6213,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             32_768,
+         )
+         .await
+@@ -6211,7 +6228,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             272_000,
+         )
+         .await
+@@ -6219,6 +6236,70 @@ mod tests {
+         assert!(unchanged.is_none());
+     }
+ 
++    #[tokio::test]
++    async fn a_round_the_model_has_not_seen_stays_whatever_its_size() {
++        let mut entries = vec![projected_message("task", Message::user("active task"))];
++        append_large_tool_rounds(&mut entries, 0..2, "seen");
++        entries.push(projected_message(
++            "call-2",
++            tool_call_message("call-2", "shell"),
++        ));
++        entries.push(projected_message(
++            "result-2",
++            Message::tool_result("call-2", "shell", "y".repeat(60_000), false),
++        ));
++        let (summary, _) = summary_capture(Duration::ZERO, "unused");
++        for (cut, boundary, kept) in [
++            (ActiveCut::Proactive, "result-1", 2),
++            (ActiveCut::Pressed, "result-1", 2),
++            (ActiveCut::Refused, "result-2", 0),
++        ] {
++            let prepared = prepare_active_checkpoint(
++                active_snapshot("unseen-round", entries.clone()),
++                &summary,
++                &test_cancellation(),
++                None,
++                cut,
++                32_768,
++            )
++            .await
++            .expect("active checkpoint preparation should succeed")
++            .expect("the older rounds fold");
++            assert_eq!(prepared.source_boundary, boundary);
++            assert_eq!(prepared.observation_messages.len(), kept);
++        }
++    }
++
++    #[test]
++    fn a_large_kept_round_leaves_the_list_of_commands() {
++        let mut facts = CheckpointFacts {
++            budget_divisor: checkpoint_budget_divisor(16_384),
++            ..CheckpointFacts::default()
++        };
++        for index in 0..10 {
++            facts.commands.push(CommandFact {
++                command: format!("cat report_{index}.txt"),
++                count: 1,
++                exit_code: Some(0),
++                timed_out: false,
++                outcome: "read".to_string(),
++                failures: Vec::new(),
++            });
++        }
++        let kept = [Message::tool_result(
++            "call",
++            "shell",
++            "y".repeat(20_000),
++            false,
++        )];
++        fit_checkpoint_budget(&mut facts, &kept, 16_384);
++        let rendered =
++            facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active);
++        for index in 0..10 {
++            assert!(rendered.contains(&format!("cat report_{index}.txt")));
++        }
++    }
++
+     #[tokio::test]
+     async fn small_windows_shrink_checkpoint_sections() {
+         assert_eq!(checkpoint_budget_divisor(0), 1);
+@@ -6517,7 +6598,7 @@ mod tests {
+             &summary,
+             &test_cancellation(),
+             None,
+-            false,
++            ActiveCut::Refused,
+             32_768,
+         )
+         .await
+diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+index e0b1003e41..82ca716f71 100644
+--- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
++++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+@@ -14,6 +14,7 @@ use crate::{
+     context_analyzer::{ContextAnalysis, context_safety_tokens},
+     contract::RequestGuidance,
+     events::{AgentControl, SessionEvent},
++    history_compression::ActiveCut,
+ };
+ 
+ use super::{
+@@ -257,7 +258,7 @@ pub(super) async fn process_active_checkpoint(
+     graceful_cancel: &CancellationToken,
+     execution: &ExecutionController,
+     cause: &str,
+-    savings_floor: bool,
++    cut: ActiveCut,
+ ) -> Result<Option<crate::HistoryCompressionOutcome>> {
+     match agent
+         .runtime
+@@ -270,7 +271,7 @@ pub(super) async fn process_active_checkpoint(
+                 graceful_cancel,
+                 execution,
+                 cause,
+-                savings_floor,
++                cut,
+             },
+         )
+         .await
+@@ -313,7 +314,7 @@ async fn checkpoint_and_rebuild_after_overflow(
+         graceful_cancel,
+         execution,
+         "provider context overflow",
+-        false,
++        ActiveCut::Refused,
+     )
+     .await?
+     else {
+@@ -628,10 +629,14 @@ async fn prepare_model_turn(
+         // A request with little room for the reply accepts any reduction, as
+         // provider overflow recovery does; otherwise the reply is cut short or
+         // the turn fails before it is sent.
+-        let fits = crate::history_compression::keeps_half_output_room(
++        let cut = if crate::history_compression::keeps_half_output_room(
+             before_checkpoint_tokens,
+             state.context_window,
+-        );
++        ) {
++            ActiveCut::Proactive
++        } else {
++            ActiveCut::Pressed
++        };
+         let Some(outcome) = process_active_checkpoint(
+             agent,
+             event_tx,
+@@ -639,7 +644,7 @@ async fn prepare_model_turn(
+             graceful_cancel,
+             execution,
+             "assembled request pressure",
+-            fits,
++            cut,
+         )
+         .await?
+         else {
+diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/cancellation.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/cancellation.rs
+index 38d3574b44..28a879994f 100644
+--- a/mimir/crates/mimir-agent/src/runner/run_loop/tests/cancellation.rs
++++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/cancellation.rs
+@@ -22,7 +22,7 @@ async fn active_checkpoint_distinguishes_graceful_and_hard_cancellation() {
+         &graceful_cancel,
+         &ExecutionController::new(None),
+         "test graceful cancellation",
+-        false,
++        crate::history_compression::ActiveCut::Refused,
+     )
+     .await
+     .expect("graceful cancellation should not be an error");
+@@ -38,7 +38,7 @@ async fn active_checkpoint_distinguishes_graceful_and_hard_cancellation() {
+         &no_graceful_cancel,
+         &ExecutionController::new(None),
+         "test hard cancellation",
+-        false,
++        crate::history_compression::ActiveCut::Refused,
+     )
+     .await;
+     assert!(matches!(hard, Err(MimirError::Cancelled)));
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
+index 6f20babe35..28b9fe3cf9 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
+@@ -492,6 +492,27 @@ pub(in crate::runner) fn project_largest_file_read_for_pressure(
+ 
+ pub(super) const CLEARED_OUTPUT_NOTE: &str = "[Older output cleared to fit the context window. Rerun the command or read the file again if you still need it, with narrower output.]";
+ 
++/// Where to read on after the rows of a file read that are still shown.
++fn read_on_note(shown: &str) -> Option<String> {
++    let mut path = None;
++    let mut last = None;
++    for line in shown.lines() {
++        if let Some(named) = line
++            .strip_prefix("--- ")
++            .and_then(|line| line.strip_suffix(" ---"))
++        {
++            path = Some(named);
++        } else if let Some((number, _)) = mimir_tools::source_rows::split_numbered_row(line) {
++            last = path.map(|path| (path, number));
++        }
++    }
++    let (path, number) = last?;
++    Some(format!(
++        "[This page ends here, the window has no room for more rows. Next read: read_file({})]",
++        serde_json::json!({"paths": [path], "start_line": number + 1})
++    ))
++}
++
+ /// Last resort when a request still exceeds the window after checkpointing:
+ /// shortens the oldest text tool output to its first lines plus a note. Only
+ /// this request changes; history keeps the full output.
+@@ -516,10 +537,16 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
+             .get(..text.floor_char_boundary(keep))
+             .and_then(|head| head.rfind('\n').map(|end| &head[..end]))
+             .unwrap_or_default();
++        let is_read = matches!(
++            ToolOutputProfile::from_details(&result.details),
++            Some(ToolOutputProfile::FileRead(_))
++        );
++        let next_page = is_read.then(|| read_on_note(head)).flatten();
++        let note = next_page.as_deref().unwrap_or(CLEARED_OUTPUT_NOTE);
+         let replacement = if head.is_empty() {
+-            CLEARED_OUTPUT_NOTE.to_string()
++            note.to_string()
+         } else {
+-            format!("{head}\n{CLEARED_OUTPUT_NOTE}")
++            format!("{head}\n{note}")
+         };
+         let reduction = OutputReduction::new(
+             OutputReductionKind::GenericExcerpt,
+@@ -682,3 +709,20 @@ fn byte_index_after_chars(content: &str, chars: usize) -> usize {
+         .nth(chars)
+         .map_or(content.len(), |(index, _)| index)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::read_on_note;
++
++    #[test]
++    fn a_shortened_read_says_where_to_read_on() {
++        let shown = "--- a.csv ---\n[Lines: 1-2 of 2]\n1\tx\n2\ty\n\n--- b.csv ---\n[Lines: 5-90 of 90]\n5\tp\n6\tq";
++        assert_eq!(
++            read_on_note(shown).as_deref(),
++            Some(
++                r#"[This page ends here, the window has no room for more rows. Next read: read_file({"paths":["b.csv"],"start_line":7})]"#
++            )
++        );
++        assert_eq!(read_on_note("--- a.csv ---\n[Lines: 1-2 of 2]"), None);
++    }
++}

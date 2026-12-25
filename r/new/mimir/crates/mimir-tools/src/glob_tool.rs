@@ -67,6 +67,10 @@ impl Tool for GlobTool {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one search validates its input, walks the tree and reports in order"
+    )]
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

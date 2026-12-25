@@ -1,0 +1,58 @@
+diff --git a/mimir/crates/mimir-agent/src/context_analyzer.rs b/mimir/crates/mimir-agent/src/context_analyzer.rs
+index 4af41e7094..3809edba60 100644
+--- a/mimir/crates/mimir-agent/src/context_analyzer.rs
++++ b/mimir/crates/mimir-agent/src/context_analyzer.rs
+@@ -106,8 +106,18 @@ fn reconcile_prompt_tokens_from_anchor(
+             provider_confirmed: false,
+         };
+     };
+-    let delta = i128::from(local_tokens) - i128::from(anchor_tokens(anchor));
+-    let used = (i128::from(anchor.confirmed_prompt_tokens) + delta).clamp(0, i128::from(u64::MAX));
++    // Text denser than the estimate stays that dense: scale what changed since
++    // by what the provider counted, so a page of numbers is not taken for half
++    // its size.
++    let counted = i128::from(anchor.confirmed_prompt_tokens);
++    let estimated = i128::from(anchor.local_prompt_tokens);
++    let mut delta = i128::from(local_tokens) - i128::from(anchor_tokens(anchor));
++    let mut floor = 0;
++    if estimated > 0 && counted > estimated {
++        delta = delta.saturating_mul(counted) / estimated;
++        floor = i128::from(local_tokens);
++    }
++    let used = (counted + delta).clamp(floor, i128::from(u64::MAX));
+     PromptTokenUsage {
+         used_prompt_tokens: u64::try_from(used).unwrap_or(u64::MAX),
+         confirmed_prompt_tokens: anchor.confirmed_prompt_tokens,
+@@ -214,6 +224,32 @@ mod tests {
+     use super::*;
+     use crate::history_compression::{checkpoint_input_pressure, keeps_half_output_room};
+ 
++    #[test]
++    fn text_denser_than_the_estimate_is_counted_as_dense() {
++        // The provider counted twice the estimate: a page of numbers.
++        let page = "7,".repeat(16_000);
++        let mut answer = Message::assistant("read on");
++        if let Message::Assistant(message) = &mut answer {
++            message.request_token_anchor = Some(Box::new(RequestTokenAnchor {
++                provider_id: Some("p".into()),
++                model_id: Some("m".into()),
++                local_accounting: Some(LOCAL_TOKEN_ACCOUNTING.into()),
++                confirmed_prompt_tokens: 16_000,
++                local_prompt_tokens: 8_000,
++                local_messages_tokens: 6_000,
++            }));
++        }
++        let messages = [answer, Message::tool_result("c", "read_file", page, false)];
++        // 8,000 estimated tokens came since, which are 16,000: with the old
++        // count of 24,000 the request went out and passed the 32k window.
++        let used = |local| reconcile_prompt_tokens(&messages, local, "p", "m").used_prompt_tokens;
++        assert_eq!(used(16_000), 32_000);
++        // What a checkpoint takes away was dense too.
++        assert_eq!(used(4_000), 8_000);
++        assert_eq!(used(0), 0);
++        assert!(checkpoint_input_pressure(used(16_000), 32_768));
++    }
++
+     #[test]
+     fn small_windows_keep_room_for_work() {
+         for (window, reserve) in [(0, 0), (4_096, 512), (8_192, 1_024), (16_384, 2_048)] {

@@ -107,10 +107,19 @@ pub(crate) struct ActiveCheckpointContext<'a> {
     pub(crate) execution: &'a ExecutionController,
     pub(crate) cause: &'a str,
 
-    /// Require the automatic savings floor for this checkpoint. Overflow
-    /// recovery disables the floor: any reduction beats failing the retried
-    /// request.
-    pub(crate) savings_floor: bool,
+    pub(crate) cut: ActiveCut,
+}
+
+/// What a checkpoint during a run may fold and must save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveCut {
+    /// The reply still has room: only a cut above the savings floor pays.
+    Proactive,
+    /// The reply has too little room: any saving counts.
+    Pressed,
+    /// The provider refused the request: any saving counts, and the newest
+    /// round may fold although the model has not seen it.
+    Refused,
 }
 
 #[derive(Debug)]
@@ -273,10 +282,16 @@ async fn prepare_checkpoint(
     terminal_run: TerminalRun,
     summary: &SummaryRuntime,
     cancellation: &CompressionCancellation,
+    context_window: u64,
 ) -> Result<PreparedCheckpoint> {
     let started = Instant::now();
-    let (facts, usage, mut timing) =
+    let (mut facts, usage, mut timing) =
         CheckpointFacts::from_snapshot(&snapshot, summary, cancellation).await?;
+    facts.quote_originals(
+        &snapshot,
+        &terminal_run.observation_messages,
+        context_window,
+    );
     cancellation.check()?;
     timing.load = load;
     timing.prepare = started.elapsed();
@@ -345,7 +360,7 @@ async fn prepare_active_checkpoint(
     summary: &SummaryRuntime,
     cancellation: &CompressionCancellation,
     represented_observation_sequence: Option<u64>,
-    savings_floor: bool,
+    cut: ActiveCut,
     context_window: u64,
 ) -> Result<Option<PreparedCheckpoint>> {
     let (mut facts, raw_entries) = recover_checkpoint(&snapshot.projected_entries);
@@ -360,8 +375,9 @@ async fn prepare_active_checkpoint(
     let started = Instant::now();
     let current_chars = message_chars(snapshot.model_messages.iter().cloned());
 
-    // Only the newest complete tool round may stay verbatim, and only while it
-    // fits its share of the window. Rounds the previous checkpoint kept fold
+    // Only the newest complete tool round stays verbatim. The model has not
+    // seen a new one yet, so it stays whatever its size: folded, it would be
+    // asked for again and again. Rounds the previous checkpoint kept fold
     // now, so a run with one new round since then can still be compacted.
     let carried_rounds = complete_tool_rounds(carried);
     let raw_rounds = complete_tool_rounds(raw_entries);
@@ -373,7 +389,9 @@ async fn prepare_active_checkpoint(
                 .last()
                 .map(|(start, end)| &carried[*start..=*end])
         });
-    let keep_newest = newest_round.is_some_and(|round| recent_round_fits(round, context_window));
+    let unseen = cut != ActiveCut::Refused && !raw_rounds.is_empty();
+    let keep_newest =
+        unseen || newest_round.is_some_and(|round| recent_round_fits(round, context_window));
     let kept_carried_round = carried_rounds
         .last()
         .copied()
@@ -421,7 +439,7 @@ async fn prepare_active_checkpoint(
             return Ok(None);
         }
     };
-    if savings_floor && !clears_floor(raw_cut) {
+    if cut == ActiveCut::Proactive && !clears_floor(raw_cut) {
         tracing::debug!(target: "mimir_agent", reason = "insufficient_possible_savings", "active checkpoint preparation skipped");
         return Ok(None);
     }
@@ -451,6 +469,7 @@ async fn prepare_active_checkpoint(
             .iter()
             .map(ProjectedSessionEntry::message),
     );
+    facts.quote_originals(&snapshot, &observation_messages, context_window);
     fit_checkpoint_budget(&mut facts, &observation_messages, context_window);
     let candidate_chars = message_chars(
         std::iter::once(Message::user(facts.render_for(
@@ -462,7 +481,7 @@ async fn prepare_active_checkpoint(
     // Proactive mid-run cuts must clear the automatic projected-savings floor.
     // Overflow recovery
     // accepts any reduction: a small cut still lets the retried request fit.
-    let reducing = if savings_floor {
+    let reducing = if cut == ActiveCut::Proactive {
         checkpoint_reducing(
             candidate_chars,
             current_chars,
@@ -716,6 +735,8 @@ fn checkpoint_budget_divisor(context_window: u64) -> usize {
 const ACTIVE_CHECKPOINT_WINDOW_DIVISOR: u64 = 8;
 /// The most an active checkpoint's deterministic sections shrink to fit.
 const MAX_CHECKPOINT_SHRINK: usize = 16;
+/// The least room of the lists of commands and of viewed files.
+const LISTED_CHARS: usize = 1_000;
 
 /// Shrinks the deterministic sections (commands, viewed code, artifacts and
 /// tool results) until the rendered checkpoint and the messages it keeps fit
@@ -730,8 +751,13 @@ fn fit_checkpoint_budget(
         return;
     }
     let budget = context_window / ACTIVE_CHECKPOINT_WINDOW_DIVISOR;
-    let kept =
+    let mut kept =
         crate::context_analyzer::analyze_context(None, None, observation_messages).total_tokens;
+    if kept >= budget {
+        // The share cannot be met. The sections get half of it, or the list of
+        // what was done would shrink to one row.
+        kept = budget / 2;
+    }
     while facts.shrink < MAX_CHECKPOINT_SHRINK {
         let rendered = Message::user(
             facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active),
@@ -759,10 +785,29 @@ fn preserved_active_user_message(entry: &ProjectedSessionEntry) -> Option<Messag
         .then_some(message)
 }
 
+/// Characters the messages put into a request: their text and tool calls. A
+/// written file is all in the call, and its result is one line.
 fn message_chars(messages: impl IntoIterator<Item = Message>) -> usize {
     messages
         .into_iter()
-        .map(|message| message.model_text().chars().count())
+        .map(|message| {
+            let calls = message
+                .get_tool_call_blocks()
+                .into_iter()
+                .map(|block| match block {
+                    mimir_types::ContentBlock::ToolCall {
+                        arguments,
+                        raw_arguments,
+                        ..
+                    } => raw_arguments.as_ref().map_or_else(
+                        || arguments.to_string().chars().count(),
+                        |raw| raw.chars().count(),
+                    ),
+                    _ => 0,
+                })
+                .sum::<usize>();
+            message.model_text().chars().count() + calls
+        })
         .sum()
 }
 
@@ -882,6 +927,8 @@ impl HistoryProcessor {
         }
         let summary = Arc::clone(&agent.runtime.summary);
         let shutdown = agent.runtime.cancel_token.clone();
+        let context_window =
+            agent.model_context_window(agent.model.model.as_deref().unwrap_or_default());
         let cancellation = CancellationToken::new();
         let task_cancel = cancellation.clone();
         *preparation = Some(PreparationTask {
@@ -889,7 +936,15 @@ impl HistoryProcessor {
             handle: tokio::spawn(async move {
                 let cancellation =
                     CompressionCancellation::new(&task_cancel, &task_cancel, &shutdown);
-                prepare_checkpoint(snapshot, load, terminal_run, &summary, &cancellation).await
+                prepare_checkpoint(
+                    snapshot,
+                    load,
+                    terminal_run,
+                    &summary,
+                    &cancellation,
+                    context_window,
+                )
+                .await
             }),
         });
         Ok(())
@@ -1094,7 +1149,7 @@ impl HistoryProcessor {
                 &agent.runtime.summary,
                 &cancellation,
                 represented_observation_sequence,
-                context.savings_floor,
+                context.cut,
                 agent.model_context_window(agent.model.model.as_deref().unwrap_or_default()),
             )
             .await
@@ -1455,6 +1510,7 @@ impl HistoryProcessor {
             terminal_run,
             &agent.runtime.summary,
             cancellation,
+            context_window,
         )
         .await?;
         tracing::debug!(target: "mimir_agent", preparation_reused = false, foreground_wait_ms = wait_started.elapsed().as_millis(), "checkpoint preparation completed");
@@ -1657,6 +1713,9 @@ struct CheckpointFacts {
     /// sections so an active checkpoint fits its share of the window; 0 and 1
     /// keep them.
     shrink: usize,
+    /// Exact lines of folded results. Never recovered from an earlier
+    /// checkpoint: each one chooses them from the saved originals.
+    evidence: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2051,7 +2110,9 @@ impl CheckpointFacts {
                 tracing::debug!(target: "mimir_agent", outcome = if valid { "completed" } else { "empty_invalid_or_exhausted" }, elapsed_ms = started.elapsed().as_millis(), model = summary.model(), provider = summary.provider_name(), usage = ?completion.usage, "rolling summary completed");
                 if valid {
                     self.conversation_summary = conversation_summary;
-                    self.discoveries = discoveries;
+                    if let Some(discoveries) = discoveries {
+                        self.discoveries = discoveries;
+                    }
                     self.narrative_carried_forward = false;
                 }
                 completion.usage
@@ -2142,12 +2203,45 @@ impl CheckpointFacts {
         Ok((usage, timing))
     }
 
+    fn quote_originals(
+        &mut self,
+        snapshot: &SessionProjectionSnapshot,
+        kept: &[Message],
+        context_window: u64,
+    ) {
+        let requests = self
+            .tasks
+            .iter()
+            .flat_map(|task| {
+                std::iter::once(&task.request)
+                    .chain(task.follow_ups.iter().map(|follow_up| &follow_up.prompt))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.evidence = super::evidence::render_evidence(
+            &snapshot.display_items,
+            kept,
+            &requests,
+            context_window,
+        );
+    }
+
     fn budget(&self, chars: usize) -> usize {
         chars / self.budget_divisor.max(1)
     }
 
     fn shrunk(&self, chars: usize) -> usize {
         self.budget(chars) / self.shrink.max(1)
+    }
+
+    /// Room for a list of what was done. It keeps some rows however far a
+    /// checkpoint shrinks, or the model starts over with the first file.
+    fn listed(&self, chars: usize) -> usize {
+        if self.evidence.is_empty() {
+            self.shrunk(chars).max(self.budget(chars).min(LISTED_CHARS))
+        } else {
+            self.shrunk(chars)
+        }
     }
 
     fn outcome(&self, response: &str) -> String {
@@ -2472,25 +2566,35 @@ impl CheckpointFacts {
             &mut output,
             "COMMANDS AND RESULTS",
             self.commands.iter(),
-            self.shrunk(COMMAND_SECTION_CHARS),
+            self.listed(COMMAND_SECTION_CHARS),
         );
         let mut viewed = self.viewed_code.clone();
-        let include_content = viewed.len() <= VIEWED_RANGES
-            && viewed.iter().map(|read| read.lines).sum::<u64>()
-                <= VIEWED_LINES
-                    / u64::try_from(
-                        self.budget_divisor
-                            .max(1)
-                            .saturating_mul(self.shrink.max(1)),
-                    )
-                    .unwrap_or(1)
-            && viewed
-                .iter()
-                .map(|read| read.content.chars().count())
-                .sum::<usize>()
-                <= self.shrunk(VIEWED_CHARS);
-        if !include_content {
-            for read in &mut viewed {
+        // The newest views keep their code while it fits; the others keep their
+        // path and range.
+        let mut lines = VIEWED_LINES
+            / u64::try_from(
+                self.budget_divisor
+                    .max(1)
+                    .saturating_mul(self.shrink.max(1)),
+            )
+            .unwrap_or(1);
+        let encoded = |read: &ViewedCodeFact| {
+            serde_json::to_string(read).map_or(usize::MAX, |line| line.chars().count() + 1)
+        };
+        let contents = viewed
+            .iter_mut()
+            .map(|read| std::mem::take(&mut read.content))
+            .collect::<Vec<_>>();
+        let bare = viewed.iter().map(encoded).sum::<usize>();
+        let mut chars = self.shrunk(VIEWED_CHARS).saturating_sub(bare);
+        for (read, content) in viewed.iter_mut().zip(contents).rev() {
+            let bare = encoded(read);
+            read.content = content;
+            let extra = encoded(read).saturating_sub(bare);
+            if read.lines <= lines && extra <= chars {
+                lines -= read.lines;
+                chars -= extra;
+            } else {
                 read.content.clear();
             }
         }
@@ -2498,7 +2602,7 @@ impl CheckpointFacts {
             &mut output,
             "VIEWED CODE",
             viewed.iter(),
-            self.shrunk(VIEWED_SECTION_CHARS),
+            self.listed(VIEWED_SECTION_CHARS),
         );
         push_json_section(
             &mut output,
@@ -2534,6 +2638,8 @@ impl CheckpointFacts {
             output.push_str(&line);
             output.push('\n');
         }
+        // After the task: its outcome and the summary can be older than these.
+        output.push_str(&self.evidence);
         output
     }
 
@@ -2610,6 +2716,7 @@ fn is_checkpoint_section_heading(heading: &str) -> bool {
             | "RAW ARTIFACTS"
             | "SUBAGENTS"
             | "TOOL RESULTS"
+            | super::evidence::EVIDENCE_HEADING
             | "CONVERSATION SUMMARY"
             | "DISCOVERIES FOR FUTURE STEPS"
             | "UNRESOLVED WORK"
@@ -3229,9 +3336,10 @@ fn truncate_head_tail(text: &str, limit: usize) -> String {
     format!("{head}{MARKER}{tail}")
 }
 
-/// Requires both summary sections, tolerating heading decoration. Invalid
-/// structure never replaces the previous narrative or discoveries.
-fn parse_conversation_summary_output(output: &str) -> (Option<String>, Vec<String>) {
+/// Requires the summary section, tolerating heading decoration. The prompt
+/// lets the model omit the discoveries, and then the earlier ones stay.
+/// Invalid structure never replaces the previous narrative or discoveries.
+fn parse_conversation_summary_output(output: &str) -> (Option<String>, Option<Vec<String>>) {
     let mut summary: Option<Vec<&str>> = None;
     let mut discoveries: Vec<String> = Vec::new();
     let mut in_discoveries = false;
@@ -3255,16 +3363,13 @@ fn parse_conversation_summary_output(output: &str) -> (Option<String>, Vec<Strin
             lines.push(line);
         }
     }
-    if !in_discoveries {
-        return (None, Vec::new());
-    }
     discoveries.truncate(DISCOVERIES);
     let conversation_summary = summary
         .map(|lines| lines.join("\n"))
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
         .map(|text| bounded(&text, CONVERSATION_SUMMARY_CHARS));
-    (conversation_summary, discoveries)
+    (conversation_summary, in_discoveries.then_some(discoveries))
 }
 
 /// Normalizes one discovery line: bullet markers are stripped, empty lines
@@ -3300,7 +3405,7 @@ fn deterministic_response_summary(response: &str) -> String {
     bounded(&one_line(response), TOOL_RESULT_CHARS)
 }
 
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -3339,7 +3444,7 @@ fn sanitize_factual_text(text: &str) -> String {
         .join("\n")
 }
 
-fn bounded(text: &str, max_chars: usize) -> String {
+pub(super) fn bounded(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
     }
@@ -4193,6 +4298,50 @@ mod tests {
         assert_eq!(recovered.discoveries, facts.discoveries);
     }
 
+    #[test]
+    fn a_checkpoint_quotes_what_an_earlier_one_dropped() {
+        // The earlier checkpoint has the task and no word of the reports.
+        let checkpoint = ProjectedSessionEntry::Compaction(mimir_memory::ProjectedMessage {
+            entry_id: "checkpoint".to_string(),
+            message: Message::user(
+                "History processor:\n\n## CURRENT TASK\n{\"request\":\"Name the code of each report.\"}\n",
+            ),
+        });
+        let mut snapshot = active_snapshot("quoted-originals", vec![checkpoint]);
+        Arc::get_mut(&mut snapshot)
+            .expect("the only owner")
+            .display_items = (0..30)
+            .map(|index| {
+                let text = format!(
+                    "opening\nThe code of report {index} is K-{}\nend",
+                    index * 37
+                );
+                super::super::evidence::tests::read(index, &text)
+            })
+            .collect();
+        let (mut facts, _) = recover_checkpoint(&snapshot.projected_entries);
+        facts.quote_originals(&snapshot, &[], 16_384);
+        let rendered =
+            facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active);
+        for index in 0..30 {
+            assert!(rendered.contains(&format!("report {index} is K-{}\n", index * 37)));
+        }
+        // The next checkpoint reads its own quotes from the originals again.
+        assert!(CheckpointFacts::recover(&rendered).evidence.is_empty());
+    }
+
+    #[test]
+    fn a_summary_without_discoveries_is_kept() {
+        assert_eq!(
+            parse_conversation_summary_output("## CONVERSATION SUMMARY\nThe guard is fixed."),
+            (Some("The guard is fixed.".to_string()), None)
+        );
+        assert_eq!(
+            parse_conversation_summary_output("The guard is fixed."),
+            (None, None)
+        );
+    }
+
     #[tokio::test]
     async fn conversation_summary_failure_and_empty_parse_stay_deterministic() {
         let prior = CheckpointFacts {
@@ -4405,7 +4554,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             128_000,
         )
         .await
@@ -4761,7 +4910,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             128_000,
         )
         .await
@@ -4775,12 +4924,52 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            true,
+            ActiveCut::Proactive,
             128_000,
         )
         .await
         .expect("floor-gated active checkpoint preparation should succeed");
         assert!(proactive.is_none());
+    }
+
+    #[tokio::test]
+    async fn written_files_count_as_checkpoint_savings() {
+        let mut entries = vec![projected_message("task", Message::user("active task"))];
+        for index in 0..8 {
+            let call_id = format!("call-{index}");
+            entries.push(projected_message(
+                &call_id,
+                Message::assistant_blocks(vec![ContentBlock::ToolCall {
+                    raw_arguments: None,
+                    invocation: None,
+                    id: call_id.clone(),
+                    name: "write_file".to_string(),
+                    arguments: serde_json::json!({
+                        "path": format!("out_{index}.txt"),
+                        "content": "word ".repeat(1_800),
+                    }),
+                    provider_data: serde_json::Value::Null,
+                    provider_metadata: ProviderMetadata::default(),
+                }]),
+            ));
+            entries.push(projected_message(
+                &format!("result-{index}"),
+                Message::tool_result(&call_id, "write_file", "Wrote the file", false),
+            ));
+        }
+        let (summary, _) = summary_capture(Duration::ZERO, "");
+        let prepared = prepare_active_checkpoint(
+            active_snapshot("written-files", entries),
+            &summary,
+            &test_cancellation(),
+            None,
+            ActiveCut::Proactive,
+            32_768,
+        )
+        .await
+        .expect("active checkpoint preparation should succeed")
+        .expect("folding eight written files clears the savings floor");
+        assert_eq!(prepared.source_boundary, "result-6");
     }
 
     #[tokio::test]
@@ -5416,7 +5605,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             128_000,
         )
         .await
@@ -5449,7 +5638,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             128_000,
         )
         .await
@@ -5496,7 +5685,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             128_000,
         )
         .await
@@ -5941,7 +6130,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             128_000,
         )
         .await
@@ -6023,7 +6212,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            true,
+            ActiveCut::Proactive,
             272_000,
         )
         .await
@@ -6080,7 +6269,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             32_768,
         )
         .await
@@ -6115,7 +6304,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             32_768,
         )
         .await
@@ -6130,12 +6319,100 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             272_000,
         )
         .await
         .expect("active checkpoint preparation should succeed");
         assert!(unchanged.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_round_the_model_has_not_seen_stays_whatever_its_size() {
+        let mut entries = vec![projected_message("task", Message::user("active task"))];
+        append_large_tool_rounds(&mut entries, 0..2, "seen");
+        entries.push(projected_message(
+            "call-2",
+            tool_call_message("call-2", "shell"),
+        ));
+        entries.push(projected_message(
+            "result-2",
+            Message::tool_result("call-2", "shell", "y".repeat(60_000), false),
+        ));
+        let (summary, _) = summary_capture(Duration::ZERO, "unused");
+        for (cut, boundary, kept) in [
+            (ActiveCut::Proactive, "result-1", 2),
+            (ActiveCut::Pressed, "result-1", 2),
+            (ActiveCut::Refused, "result-2", 0),
+        ] {
+            let prepared = prepare_active_checkpoint(
+                active_snapshot("unseen-round", entries.clone()),
+                &summary,
+                &test_cancellation(),
+                None,
+                cut,
+                32_768,
+            )
+            .await
+            .expect("active checkpoint preparation should succeed")
+            .expect("the older rounds fold");
+            assert_eq!(prepared.source_boundary, boundary);
+            assert_eq!(prepared.observation_messages.len(), kept);
+        }
+    }
+
+    #[test]
+    fn a_shrunk_checkpoint_names_the_files_that_were_read() {
+        let mut facts = CheckpointFacts {
+            budget_divisor: checkpoint_budget_divisor(8_192),
+            shrink: MAX_CHECKPOINT_SHRINK,
+            ..CheckpointFacts::default()
+        };
+        for index in 0..10 {
+            facts.viewed_code.push(ViewedCodeFact {
+                path: format!("inbox/{index}.txt"),
+                start_line: Some(1),
+                end_line: Some(73),
+                lines: 73,
+                content: "row\n".repeat(73),
+                changed_since_viewed: false,
+            });
+        }
+        let rendered =
+            facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active);
+        for index in 0..10 {
+            assert!(rendered.contains(&format!("inbox/{index}.txt")));
+        }
+    }
+
+    #[test]
+    fn a_large_kept_round_leaves_the_list_of_commands() {
+        let mut facts = CheckpointFacts {
+            budget_divisor: checkpoint_budget_divisor(16_384),
+            ..CheckpointFacts::default()
+        };
+        for index in 0..10 {
+            facts.commands.push(CommandFact {
+                command: format!("cat report_{index}.txt"),
+                count: 1,
+                exit_code: Some(0),
+                timed_out: false,
+                outcome: "read".to_string(),
+                failures: Vec::new(),
+            });
+        }
+        let kept = [Message::tool_result(
+            "call",
+            "shell",
+            "y".repeat(20_000),
+            false,
+        )];
+        fit_checkpoint_budget(&mut facts, &kept, 16_384);
+        let rendered =
+            facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active);
+        for index in 0..10 {
+            assert!(rendered.contains(&format!("cat report_{index}.txt")));
+        }
     }
 
     #[tokio::test]
@@ -6279,6 +6556,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_newest_views_keep_their_code_when_not_all_fit() {
+        let mut facts = CheckpointFacts::default();
+        for index in 0..4 {
+            facts.viewed_code.push(ViewedCodeFact {
+                path: format!("src/part_{index}.rs"),
+                start_line: Some(1),
+                end_line: Some(100),
+                lines: 100,
+                content: format!("fn part_{index}() {{}}\n").repeat(1_500),
+                changed_since_viewed: false,
+            });
+        }
+        let rendered = facts.render(SessionCompactionTrigger::Automatic);
+        let kept = CheckpointFacts::recover(&rendered)
+            .viewed_code
+            .into_iter()
+            .map(|read| (read.path, !read.content.is_empty()))
+            .collect::<Vec<_>>();
+        let expected = [false, false, true, true];
+        assert_eq!(kept.len(), expected.len());
+        for (index, (view, expected)) in kept.into_iter().zip(expected).enumerate() {
+            assert_eq!(view, (format!("src/part_{index}.rs"), expected));
+        }
+    }
+
     fn viewed(facts: &CheckpointFacts) -> Vec<(String, Option<u64>, String, bool)> {
         facts
             .viewed_code
@@ -6410,7 +6713,7 @@ mod tests {
             &summary,
             &test_cancellation(),
             None,
-            false,
+            ActiveCut::Refused,
             32_768,
         )
         .await

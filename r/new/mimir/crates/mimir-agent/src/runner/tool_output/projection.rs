@@ -492,6 +492,27 @@ pub(in crate::runner) fn project_largest_file_read_for_pressure(
 
 pub(super) const CLEARED_OUTPUT_NOTE: &str = "[Older output cleared to fit the context window. Rerun the command or read the file again if you still need it, with narrower output.]";
 
+/// Where to read on after the rows of a file read that are still shown.
+fn read_on_note(shown: &str) -> Option<String> {
+    let mut path = None;
+    let mut last = None;
+    for line in shown.lines() {
+        if let Some(named) = line
+            .strip_prefix("--- ")
+            .and_then(|line| line.strip_suffix(" ---"))
+        {
+            path = Some(named);
+        } else if let Some((number, _)) = mimir_tools::source_rows::split_numbered_row(line) {
+            last = path.map(|path| (path, number));
+        }
+    }
+    let (path, number) = last?;
+    Some(format!(
+        "[This page ends here, the window has no room for more rows. Next read: read_file({})]",
+        serde_json::json!({"paths": [path], "start_line": number + 1})
+    ))
+}
+
 /// Last resort when a request still exceeds the window after checkpointing:
 /// shortens the oldest text tool output to its first lines plus a note. Only
 /// this request changes; history keeps the full output.
@@ -516,10 +537,16 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
             .get(..text.floor_char_boundary(keep))
             .and_then(|head| head.rfind('\n').map(|end| &head[..end]))
             .unwrap_or_default();
+        let is_read = matches!(
+            ToolOutputProfile::from_details(&result.details),
+            Some(ToolOutputProfile::FileRead(_))
+        );
+        let next_page = is_read.then(|| read_on_note(head)).flatten();
+        let note = next_page.as_deref().unwrap_or(CLEARED_OUTPUT_NOTE);
         let replacement = if head.is_empty() {
-            CLEARED_OUTPUT_NOTE.to_string()
+            note.to_string()
         } else {
-            format!("{head}\n{CLEARED_OUTPUT_NOTE}")
+            format!("{head}\n{note}")
         };
         let reduction = OutputReduction::new(
             OutputReductionKind::GenericExcerpt,
@@ -681,4 +708,21 @@ fn byte_index_after_chars(content: &str, chars: usize) -> usize {
         .char_indices()
         .nth(chars)
         .map_or(content.len(), |(index, _)| index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_on_note;
+
+    #[test]
+    fn a_shortened_read_says_where_to_read_on() {
+        let shown = "--- a.csv ---\n[Lines: 1-2 of 2]\n1\tx\n2\ty\n\n--- b.csv ---\n[Lines: 5-90 of 90]\n5\tp\n6\tq";
+        assert_eq!(
+            read_on_note(shown).as_deref(),
+            Some(
+                r#"[This page ends here, the window has no room for more rows. Next read: read_file({"paths":["b.csv"],"start_line":7})]"#
+            )
+        );
+        assert_eq!(read_on_note("--- a.csv ---\n[Lines: 1-2 of 2]"), None);
+    }
 }

@@ -1,0 +1,75 @@
+diff --git a/mimir/crates/mimir-agent/src/history_compression/processor.rs b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+index 9cb1a3de3c..05448c3d89 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/processor.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+@@ -728,6 +728,8 @@ fn checkpoint_budget_divisor(context_window: u64) -> usize {
+ const ACTIVE_CHECKPOINT_WINDOW_DIVISOR: u64 = 8;
+ /// The most an active checkpoint's deterministic sections shrink to fit.
+ const MAX_CHECKPOINT_SHRINK: usize = 16;
++/// The least room of the lists of commands and of viewed files.
++const LISTED_CHARS: usize = 1_000;
+ 
+ /// Shrinks the deterministic sections (commands, viewed code, artifacts and
+ /// tool results) until the rendered checkpoint and the messages it keeps fit
+@@ -2188,6 +2190,12 @@ impl CheckpointFacts {
+         self.budget(chars) / self.shrink.max(1)
+     }
+ 
++    /// Room for a list of what was done. It keeps some rows however far a
++    /// checkpoint shrinks, or the model starts over with the first file.
++    fn listed(&self, chars: usize) -> usize {
++        self.shrunk(chars).max(self.budget(chars).min(LISTED_CHARS))
++    }
++
+     fn outcome(&self, response: &str) -> String {
+         bounded(&one_line(response), self.budget(TOOL_RESULT_CHARS))
+     }
+@@ -2510,7 +2518,7 @@ impl CheckpointFacts {
+             &mut output,
+             "COMMANDS AND RESULTS",
+             self.commands.iter(),
+-            self.shrunk(COMMAND_SECTION_CHARS),
++            self.listed(COMMAND_SECTION_CHARS),
+         );
+         let mut viewed = self.viewed_code.clone();
+         // The newest views keep their code while it fits; the others keep their
+@@ -2546,7 +2554,7 @@ impl CheckpointFacts {
+             &mut output,
+             "VIEWED CODE",
+             viewed.iter(),
+-            self.shrunk(VIEWED_SECTION_CHARS),
++            self.listed(VIEWED_SECTION_CHARS),
+         );
+         push_json_section(
+             &mut output,
+@@ -6270,6 +6278,30 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_shrunk_checkpoint_names_the_files_that_were_read() {
++        let mut facts = CheckpointFacts {
++            budget_divisor: checkpoint_budget_divisor(8_192),
++            shrink: MAX_CHECKPOINT_SHRINK,
++            ..CheckpointFacts::default()
++        };
++        for index in 0..10 {
++            facts.viewed_code.push(ViewedCodeFact {
++                path: format!("inbox/{index}.txt"),
++                start_line: Some(1),
++                end_line: Some(73),
++                lines: 73,
++                content: "row\n".repeat(73),
++                changed_since_viewed: false,
++            });
++        }
++        let rendered =
++            facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active);
++        for index in 0..10 {
++            assert!(rendered.contains(&format!("inbox/{index}.txt")));
++        }
++    }
++
+     #[test]
+     fn a_large_kept_round_leaves_the_list_of_commands() {
+         let mut facts = CheckpointFacts {

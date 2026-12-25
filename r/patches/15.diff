@@ -1,0 +1,164 @@
+diff --git a/mimir/crates/mimir-agent/src/context_analyzer.rs b/mimir/crates/mimir-agent/src/context_analyzer.rs
+index ab74b20d62..4af41e7094 100644
+--- a/mimir/crates/mimir-agent/src/context_analyzer.rs
++++ b/mimir/crates/mimir-agent/src/context_analyzer.rs
+@@ -212,7 +212,7 @@ fn estimate_content_block_tokens(block: &ContentBlock) -> u64 {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::history_compression::checkpoint_input_pressure;
++    use crate::history_compression::{checkpoint_input_pressure, keeps_half_output_room};
+ 
+     #[test]
+     fn small_windows_keep_room_for_work() {
+@@ -227,5 +227,12 @@ mod tests {
+             assert!(!checkpoint_input_pressure(window / 2, window));
+             assert!(checkpoint_input_pressure(window * 3 / 4, window));
+         }
++        // Pressure starts with the whole output room, and from half of it on
++        // any saving counts.
++        for (window, input) in [(8_192, 6_200), (32_768, 25_000), (131_072, 118_000)] {
++            assert!(checkpoint_input_pressure(input, window));
++            assert!(keeps_half_output_room(input, window));
++            assert!(!keeps_half_output_room(input + window / 32, window));
++        }
+     }
+ }
+diff --git a/mimir/crates/mimir-agent/src/history_compression/mod.rs b/mimir/crates/mimir-agent/src/history_compression/mod.rs
+index b8921e985a..ee059559f9 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/mod.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/mod.rs
+@@ -72,7 +72,28 @@ const CHECKPOINT_OUTPUT_ROOM_CAP: u64 = 16_384;
+ pub(crate) const fn checkpoint_input_pressure(input_tokens: u64, context_window: u64) -> bool {
+     // Reserve admission's safety budget before applying the proactive margin.
+     // Otherwise small windows can fail admission before checkpoint pressure.
+-    let usable = context_window.saturating_sub(crate::context_analyzer::context_safety_tokens(context_window));
++    let usable = context_window.saturating_sub(crate::context_analyzer::context_safety_tokens(
++        context_window,
++    ));
++    context_window > 0
++        && input_tokens >= usable.saturating_sub(checkpoint_output_room(context_window))
++}
++
++/// Whether a request that is under pressure still leaves half of the output
++/// room. Below that a checkpoint is worth any saving.
++pub(crate) const fn keeps_half_output_room(input_tokens: u64, context_window: u64) -> bool {
++    input_tokens
++        .saturating_add(crate::context_analyzer::context_safety_tokens(
++            context_window,
++        ))
++        .saturating_add(checkpoint_output_room(context_window) / 2)
++        < context_window
++}
++
++const fn checkpoint_output_room(context_window: u64) -> u64 {
++    let usable = context_window.saturating_sub(crate::context_analyzer::context_safety_tokens(
++        context_window,
++    ));
+     // A fixed tenth left about 2.9k of output in a 32k window and turns ended
+     // at the output limit; a quarter left a checkpoint only a quarter of the
+     // window of working room. DeepSeek's completions at 32k were 1.5k at the
+@@ -83,12 +104,11 @@ pub(crate) const fn checkpoint_input_pressure(input_tokens: u64, context_window:
+     } else {
+         CHECKPOINT_OUTPUT_ROOM_CAP
+     };
+-    let room = if room > usable / 10 {
++    if room > usable / 10 {
+         room
+     } else {
+         usable / 10
+-    };
+-    context_window > 0 && input_tokens >= usable.saturating_sub(room)
++    }
+ }
+ 
+ /// Result of an idle manual history-compression request.
+diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+index 4f16dd07f9..e0b1003e41 100644
+--- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
++++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+@@ -78,6 +78,21 @@ fn fit_request_output_budget(
+     true
+ }
+ 
++/// A reply shorter than this cannot carry a tool call or an answer.
++const MIN_REPLY_TOKENS: u64 = 1_024;
++
++/// Tokens the input must give up so that the smallest useful reply fits: a
++/// sixteenth of the window, at most `MIN_REPLY_TOKENS`.
++fn missing_reply_tokens(input_tokens: u64, context_window: u64) -> u64 {
++    if context_window == 0 {
++        return 0;
++    }
++    input_tokens
++        .saturating_add(context_safety_tokens(context_window))
++        .saturating_add((context_window / 16).min(MIN_REPLY_TOKENS))
++        .saturating_sub(context_window)
++}
++
+ pub(super) fn local_context_overflow_error(input_tokens: u64, context_window: u64) -> MimirError {
+     let reserve = context_safety_tokens(context_window);
+     let used = input_tokens.saturating_add(reserve);
+@@ -490,14 +505,11 @@ async fn fit_assembled_request(
+ ) -> Result<()> {
+     loop {
+         let input_tokens = request_input_tokens(request_bundle, analysis);
+-        if fit_request_output_budget(request_bundle, input_tokens, context_window) {
++        let required_tokens = missing_reply_tokens(input_tokens, context_window);
++        if required_tokens == 0 {
++            fit_request_output_budget(request_bundle, input_tokens, context_window);
+             return Ok(());
+         }
+-
+-        let required_tokens = input_tokens
+-            .saturating_add(context_safety_tokens(context_window))
+-            .saturating_sub(context_window)
+-            .max(1);
+         let required_chars = usize::try_from(required_tokens.saturating_mul(4))
+             .unwrap_or(usize::MAX)
+             .saturating_add(16);
+@@ -516,6 +528,9 @@ async fn fit_assembled_request(
+             ),
+         };
+         let Some(compaction) = compaction else {
++            if fit_request_output_budget(request_bundle, input_tokens, context_window) {
++                return Ok(());
++            }
+             return Err(assembled_overflow_error(
+                 input_tokens,
+                 context_window,
+@@ -610,11 +625,13 @@ async fn prepare_model_turn(
+ 
+     let before_checkpoint_tokens = request_input_tokens(&state.request_bundle, &state.analysis);
+     if request_needs_checkpoint(&state.request_bundle, &state.analysis, state.context_window) {
+-        // A request that no longer fits accepts any reduction, as provider
+-        // overflow recovery does; otherwise the turn fails before it is sent.
+-        let fits = before_checkpoint_tokens
+-            .saturating_add(context_safety_tokens(state.context_window))
+-            < state.context_window;
++        // A request with little room for the reply accepts any reduction, as
++        // provider overflow recovery does; otherwise the reply is cut short or
++        // the turn fails before it is sent.
++        let fits = crate::history_compression::keeps_half_output_room(
++            before_checkpoint_tokens,
++            state.context_window,
++        );
+         let Some(outcome) = process_active_checkpoint(
+             agent,
+             event_tx,
+@@ -1255,4 +1272,15 @@ mod tests {
+         assert!(message.contains("18029 tokens (was 17477)"), "{message}");
+         assert!(message.contains("exceed_context_size"), "{message}");
+     }
++
++    #[test]
++    fn a_request_keeps_room_for_a_useful_reply() {
++        assert_eq!(missing_reply_tokens(1_000_000, 0), 0);
++        // 8,192 less the reserve of 1,024 and a reply of 512.
++        assert_eq!(missing_reply_tokens(6_656, 8_192), 0);
++        assert_eq!(missing_reply_tokens(7_000, 8_192), 344);
++        assert_eq!(missing_reply_tokens(27_648, 32_768), 0);
++        assert_eq!(missing_reply_tokens(28_600, 32_768), 952);
++        assert_eq!(missing_reply_tokens(125_952, 131_072), 0);
++    }
+ }

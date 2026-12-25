@@ -35,7 +35,7 @@ pub struct ReadPage {
 }
 
 impl ReadPage {
-    const MIN_CHARS: usize = 16 * 1024;
+    const MIN_CHARS: usize = 4 * 1024;
     const MAX_CHARS: usize = 64 * 1024;
 
     /// The page for a context window of `tokens`; zero means unknown.
@@ -369,4 +369,23 @@ fn contract_error(content: impl Into<String>) -> ToolResult {
 
 fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::ReadPage;
+
+    #[test]
+    fn a_page_is_a_quarter_of_a_small_window_too() {
+        for (window, chars) in [
+            (0, 32_768),
+            (4_096, 4_096),
+            (8_192, 8_192),
+            (16_384, 16_384),
+            (32_768, 32_768),
+            (262_144, 65_536),
+        ] {
+            assert_eq!(ReadPage::for_context_window(window).chars, chars);
+        }
+    }
 }

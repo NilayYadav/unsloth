@@ -78,6 +78,10 @@ impl SessionHost {
         Ok(true)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one replacement generation is prepared, checked and committed in order"
+    )]
     pub(crate) async fn apply_configuration(
         &mut self,
         runtime: &RuntimeHost,

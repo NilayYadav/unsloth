@@ -1,0 +1,82 @@
+diff --git a/mimir/crates/mimir-agent/src/history_compression/processor.rs b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+index 0eb3c46e13..536db470f6 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/processor.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+@@ -759,10 +759,29 @@ fn preserved_active_user_message(entry: &ProjectedSessionEntry) -> Option<Messag
+         .then_some(message)
+ }
+ 
++/// Characters the messages put into a request: their text and tool calls. A
++/// written file is all in the call, and its result is one line.
+ fn message_chars(messages: impl IntoIterator<Item = Message>) -> usize {
+     messages
+         .into_iter()
+-        .map(|message| message.model_text().chars().count())
++        .map(|message| {
++            let calls = message
++                .get_tool_call_blocks()
++                .into_iter()
++                .map(|block| match block {
++                    mimir_types::ContentBlock::ToolCall {
++                        arguments,
++                        raw_arguments,
++                        ..
++                    } => raw_arguments.as_ref().map_or_else(
++                        || arguments.to_string().chars().count(),
++                        |raw| raw.chars().count(),
++                    ),
++                    _ => 0,
++                })
++                .sum::<usize>();
++            message.model_text().chars().count() + calls
++        })
+         .sum()
+ }
+ 
+@@ -4795,6 +4814,46 @@ mod tests {
+         assert!(proactive.is_none());
+     }
+ 
++    #[tokio::test]
++    async fn written_files_count_as_checkpoint_savings() {
++        let mut entries = vec![projected_message("task", Message::user("active task"))];
++        for index in 0..8 {
++            let call_id = format!("call-{index}");
++            entries.push(projected_message(
++                &call_id,
++                Message::assistant_blocks(vec![ContentBlock::ToolCall {
++                    raw_arguments: None,
++                    invocation: None,
++                    id: call_id.clone(),
++                    name: "write_file".to_string(),
++                    arguments: serde_json::json!({
++                        "path": format!("out_{index}.txt"),
++                        "content": "word ".repeat(1_800),
++                    }),
++                    provider_data: serde_json::Value::Null,
++                    provider_metadata: ProviderMetadata::default(),
++                }]),
++            ));
++            entries.push(projected_message(
++                &format!("result-{index}"),
++                Message::tool_result(&call_id, "write_file", "Wrote the file", false),
++            ));
++        }
++        let (summary, _) = summary_capture(Duration::ZERO, "");
++        let prepared = prepare_active_checkpoint(
++            active_snapshot("written-files", entries),
++            &summary,
++            &test_cancellation(),
++            None,
++            true,
++            32_768,
++        )
++        .await
++        .expect("active checkpoint preparation should succeed")
++        .expect("folding eight written files clears the savings floor");
++        assert_eq!(prepared.source_boundary, "result-6");
++    }
++
+     #[tokio::test]
+     async fn panicked_background_preparation_does_not_reject_automatic_processing() {
+         let (_, provider) = summary_capture(Duration::ZERO, "unused");

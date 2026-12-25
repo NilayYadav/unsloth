@@ -1,0 +1,86 @@
+diff --git a/mimir/crates/mimir-agent/src/history_compression/processor.rs b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+index 536db470f6..67b91549d4 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/processor.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+@@ -2496,22 +2496,32 @@ impl CheckpointFacts {
+             self.shrunk(COMMAND_SECTION_CHARS),
+         );
+         let mut viewed = self.viewed_code.clone();
+-        let include_content = viewed.len() <= VIEWED_RANGES
+-            && viewed.iter().map(|read| read.lines).sum::<u64>()
+-                <= VIEWED_LINES
+-                    / u64::try_from(
+-                        self.budget_divisor
+-                            .max(1)
+-                            .saturating_mul(self.shrink.max(1)),
+-                    )
+-                    .unwrap_or(1)
+-            && viewed
+-                .iter()
+-                .map(|read| read.content.chars().count())
+-                .sum::<usize>()
+-                <= self.shrunk(VIEWED_CHARS);
+-        if !include_content {
+-            for read in &mut viewed {
++        // The newest views keep their code while it fits; the others keep their
++        // path and range.
++        let mut lines = VIEWED_LINES
++            / u64::try_from(
++                self.budget_divisor
++                    .max(1)
++                    .saturating_mul(self.shrink.max(1)),
++            )
++            .unwrap_or(1);
++        let encoded = |read: &ViewedCodeFact| {
++            serde_json::to_string(read).map_or(usize::MAX, |line| line.chars().count() + 1)
++        };
++        let contents = viewed
++            .iter_mut()
++            .map(|read| std::mem::take(&mut read.content))
++            .collect::<Vec<_>>();
++        let bare = viewed.iter().map(encoded).sum::<usize>();
++        let mut chars = self.shrunk(VIEWED_CHARS).saturating_sub(bare);
++        for (read, content) in viewed.iter_mut().zip(contents).rev() {
++            let bare = encoded(read);
++            read.content = content;
++            let extra = encoded(read).saturating_sub(bare);
++            if read.lines <= lines && extra <= chars {
++                lines -= read.lines;
++                chars -= extra;
++            } else {
+                 read.content.clear();
+             }
+         }
+@@ -6350,6 +6360,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn the_newest_views_keep_their_code_when_not_all_fit() {
++        let mut facts = CheckpointFacts::default();
++        for index in 0..4 {
++            facts.viewed_code.push(ViewedCodeFact {
++                path: format!("src/part_{index}.rs"),
++                start_line: Some(1),
++                end_line: Some(100),
++                lines: 100,
++                content: format!("fn part_{index}() {{}}\n").repeat(1_500),
++                changed_since_viewed: false,
++            });
++        }
++        let rendered = facts.render(SessionCompactionTrigger::Automatic);
++        let kept = CheckpointFacts::recover(&rendered)
++            .viewed_code
++            .into_iter()
++            .map(|read| (read.path, !read.content.is_empty()))
++            .collect::<Vec<_>>();
++        let expected = [false, false, true, true];
++        assert_eq!(kept.len(), expected.len());
++        for (index, (view, expected)) in kept.into_iter().zip(expected).enumerate() {
++            assert_eq!(view, (format!("src/part_{index}.rs"), expected));
++        }
++    }
++
+     fn viewed(facts: &CheckpointFacts) -> Vec<(String, Option<u64>, String, bool)> {
+         facts
+             .viewed_code

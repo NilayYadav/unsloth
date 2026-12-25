@@ -1,0 +1,134 @@
+diff --git a/mimir/crates/mimir-agent/src/context_analyzer.rs b/mimir/crates/mimir-agent/src/context_analyzer.rs
+index ac45014af1..ab74b20d62 100644
+--- a/mimir/crates/mimir-agent/src/context_analyzer.rs
++++ b/mimir/crates/mimir-agent/src/context_analyzer.rs
+@@ -15,8 +15,18 @@ const APPROX_CHARS_PER_TOKEN: u64 = 4;
+ // pressure useful without coupling the core analyzer to provider or model naming conventions.
+ const CONSERVATIVE_IMAGE_TOKENS: u64 = 8_192;
+ 
+-/// Reserve shared by request admission and proactive history checkpoints.
+-pub(crate) const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
++const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
++
++/// Reserve shared by request admission and proactive history checkpoints: an
++/// eighth of the window, capped so windows from 32k up keep the full reserve.
++pub(crate) const fn context_safety_tokens(context_window: u64) -> u64 {
++    let share = context_window / 8;
++    if share < CONTEXT_SAFETY_TOKENS {
++        share
++    } else {
++        CONTEXT_SAFETY_TOKENS
++    }
++}
+ 
+ /// Identity of the local estimator used by persisted request-token anchors.
+ pub const LOCAL_TOKEN_ACCOUNTING: &str = "mimir_chars4_images8192_v1";
+@@ -198,3 +208,24 @@ fn estimate_content_block_tokens(block: &ContentBlock) -> u64 {
+ }
+ 
+ // ─── Tests ───────────────────────────────────────────────────────────────────
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::history_compression::checkpoint_input_pressure;
++
++    #[test]
++    fn small_windows_keep_room_for_work() {
++        for (window, reserve) in [(0, 0), (4_096, 512), (8_192, 1_024), (16_384, 2_048)] {
++            assert_eq!(context_safety_tokens(window), reserve);
++        }
++        for window in [32_768, 131_072, 1_048_576] {
++            assert_eq!(context_safety_tokens(window), CONTEXT_SAFETY_TOKENS);
++        }
++        // More than half of a small window holds input before a checkpoint.
++        for window in [4_096, 8_192, 16_384] {
++            assert!(!checkpoint_input_pressure(window / 2, window));
++            assert!(checkpoint_input_pressure(window * 3 / 4, window));
++        }
++    }
++}
+diff --git a/mimir/crates/mimir-agent/src/history_compression/mod.rs b/mimir/crates/mimir-agent/src/history_compression/mod.rs
+index a77ed7f75f..b8921e985a 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/mod.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/mod.rs
+@@ -72,7 +72,7 @@ const CHECKPOINT_OUTPUT_ROOM_CAP: u64 = 16_384;
+ pub(crate) const fn checkpoint_input_pressure(input_tokens: u64, context_window: u64) -> bool {
+     // Reserve admission's safety budget before applying the proactive margin.
+     // Otherwise small windows can fail admission before checkpoint pressure.
+-    let usable = context_window.saturating_sub(crate::context_analyzer::CONTEXT_SAFETY_TOKENS);
++    let usable = context_window.saturating_sub(crate::context_analyzer::context_safety_tokens(context_window));
+     // A fixed tenth left about 2.9k of output in a 32k window and turns ended
+     // at the output limit; a quarter left a checkpoint only a quarter of the
+     // window of working room. DeepSeek's completions at 32k were 1.5k at the
+diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+index fd1800c055..4f16dd07f9 100644
+--- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
++++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
+ 
+ use crate::{
+     Agent, ExecutionController, SessionMode,
+-    context_analyzer::{CONTEXT_SAFETY_TOKENS, ContextAnalysis},
++    context_analyzer::{ContextAnalysis, context_safety_tokens},
+     contract::RequestGuidance,
+     events::{AgentControl, SessionEvent},
+ };
+@@ -66,7 +66,7 @@ fn fit_request_output_budget(
+ 
+     let available = context_window
+         .saturating_sub(input_tokens)
+-        .saturating_sub(CONTEXT_SAFETY_TOKENS);
++        .saturating_sub(context_safety_tokens(context_window));
+     let Ok(available) = u32::try_from(available) else {
+         return true;
+     };
+@@ -79,13 +79,14 @@ fn fit_request_output_budget(
+ }
+ 
+ pub(super) fn local_context_overflow_error(input_tokens: u64, context_window: u64) -> MimirError {
+-    let used = input_tokens.saturating_add(CONTEXT_SAFETY_TOKENS);
++    let reserve = context_safety_tokens(context_window);
++    let used = input_tokens.saturating_add(reserve);
+     MimirError::ContextOverflow {
+         used,
+         limit: context_window,
+         breakdown: mimir_types::ContextTokenBreakdown {
+             total_tokens: used,
+-            output_reserve_tokens: CONTEXT_SAFETY_TOKENS,
++            output_reserve_tokens: reserve,
+             ..mimir_types::ContextTokenBreakdown::default()
+         },
+     }
+@@ -494,7 +495,7 @@ async fn fit_assembled_request(
+         }
+ 
+         let required_tokens = input_tokens
+-            .saturating_add(CONTEXT_SAFETY_TOKENS)
++            .saturating_add(context_safety_tokens(context_window))
+             .saturating_sub(context_window)
+             .max(1);
+         let required_chars = usize::try_from(required_tokens.saturating_mul(4))
+@@ -532,8 +533,9 @@ async fn fit_assembled_request(
+ }
+ 
+ fn assembled_overflow_error(input_tokens: u64, context_window: u64, reason: &str) -> MimirError {
++    let reserve = context_safety_tokens(context_window);
+     MimirError::Provider(format!(
+-        "Assembled request needs an estimated {input_tokens} input tokens plus {CONTEXT_SAFETY_TOKENS} safety tokens, exceeding the {context_window}-token context window; recovery stopped because {reason}"
++        "Assembled request needs an estimated {input_tokens} input tokens plus {reserve} safety tokens, exceeding the {context_window}-token context window; recovery stopped because {reason}"
+     ))
+ }
+ 
+@@ -610,8 +612,9 @@ async fn prepare_model_turn(
+     if request_needs_checkpoint(&state.request_bundle, &state.analysis, state.context_window) {
+         // A request that no longer fits accepts any reduction, as provider
+         // overflow recovery does; otherwise the turn fails before it is sent.
+-        let fits =
+-            before_checkpoint_tokens.saturating_add(CONTEXT_SAFETY_TOKENS) < state.context_window;
++        let fits = before_checkpoint_tokens
++            .saturating_add(context_safety_tokens(state.context_window))
++            < state.context_window;
+         let Some(outcome) = process_active_checkpoint(
+             agent,
+             event_tx,

@@ -15,8 +15,18 @@ const APPROX_CHARS_PER_TOKEN: u64 = 4;
 // pressure useful without coupling the core analyzer to provider or model naming conventions.
 const CONSERVATIVE_IMAGE_TOKENS: u64 = 8_192;
 
-/// Reserve shared by request admission and proactive history checkpoints.
-pub(crate) const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
+const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
+
+/// Reserve shared by request admission and proactive history checkpoints: an
+/// eighth of the window, capped so windows from 32k up keep the full reserve.
+pub(crate) const fn context_safety_tokens(context_window: u64) -> u64 {
+    let share = context_window / 8;
+    if share < CONTEXT_SAFETY_TOKENS {
+        share
+    } else {
+        CONTEXT_SAFETY_TOKENS
+    }
+}
 
 /// Identity of the local estimator used by persisted request-token anchors.
 pub const LOCAL_TOKEN_ACCOUNTING: &str = "mimir_chars4_images8192_v1";
@@ -96,8 +106,18 @@ fn reconcile_prompt_tokens_from_anchor(
             provider_confirmed: false,
         };
     };
-    let delta = i128::from(local_tokens) - i128::from(anchor_tokens(anchor));
-    let used = (i128::from(anchor.confirmed_prompt_tokens) + delta).clamp(0, i128::from(u64::MAX));
+    // Text denser than the estimate stays that dense: scale what changed since
+    // by what the provider counted, so a page of numbers is not taken for half
+    // its size.
+    let counted = i128::from(anchor.confirmed_prompt_tokens);
+    let estimated = i128::from(anchor.local_prompt_tokens);
+    let mut delta = i128::from(local_tokens) - i128::from(anchor_tokens(anchor));
+    let mut floor = 0;
+    if estimated > 0 && counted > estimated {
+        delta = delta.saturating_mul(counted) / estimated;
+        floor = i128::from(local_tokens);
+    }
+    let used = (counted + delta).clamp(floor, i128::from(u64::MAX));
     PromptTokenUsage {
         used_prompt_tokens: u64::try_from(used).unwrap_or(u64::MAX),
         confirmed_prompt_tokens: anchor.confirmed_prompt_tokens,
@@ -198,3 +218,57 @@ fn estimate_content_block_tokens(block: &ContentBlock) -> u64 {
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history_compression::{checkpoint_input_pressure, keeps_half_output_room};
+
+    #[test]
+    fn text_denser_than_the_estimate_is_counted_as_dense() {
+        // The provider counted twice the estimate: a page of numbers.
+        let page = "7,".repeat(16_000);
+        let mut answer = Message::assistant("read on");
+        if let Message::Assistant(message) = &mut answer {
+            message.request_token_anchor = Some(Box::new(RequestTokenAnchor {
+                provider_id: Some("p".into()),
+                model_id: Some("m".into()),
+                local_accounting: Some(LOCAL_TOKEN_ACCOUNTING.into()),
+                confirmed_prompt_tokens: 16_000,
+                local_prompt_tokens: 8_000,
+                local_messages_tokens: 6_000,
+            }));
+        }
+        let messages = [answer, Message::tool_result("c", "read_file", page, false)];
+        // 8,000 estimated tokens came since, which are 16,000: with the old
+        // count of 24,000 the request went out and passed the 32k window.
+        let used = |local| reconcile_prompt_tokens(&messages, local, "p", "m").used_prompt_tokens;
+        assert_eq!(used(16_000), 32_000);
+        // What a checkpoint takes away was dense too.
+        assert_eq!(used(4_000), 8_000);
+        assert_eq!(used(0), 0);
+        assert!(checkpoint_input_pressure(used(16_000), 32_768));
+    }
+
+    #[test]
+    fn small_windows_keep_room_for_work() {
+        for (window, reserve) in [(0, 0), (4_096, 512), (8_192, 1_024), (16_384, 2_048)] {
+            assert_eq!(context_safety_tokens(window), reserve);
+        }
+        for window in [32_768, 131_072, 1_048_576] {
+            assert_eq!(context_safety_tokens(window), CONTEXT_SAFETY_TOKENS);
+        }
+        // More than half of a small window holds input before a checkpoint.
+        for window in [4_096, 8_192, 16_384] {
+            assert!(!checkpoint_input_pressure(window / 2, window));
+            assert!(checkpoint_input_pressure(window * 3 / 4, window));
+        }
+        // Pressure starts with the whole output room, and from half of it on
+        // any saving counts.
+        for (window, input) in [(8_192, 6_200), (32_768, 25_000), (131_072, 118_000)] {
+            assert!(checkpoint_input_pressure(input, window));
+            assert!(keeps_half_output_room(input, window));
+            assert!(!keeps_half_output_room(input + window / 32, window));
+        }
+    }
+}
