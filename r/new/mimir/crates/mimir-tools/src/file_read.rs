@@ -55,7 +55,7 @@ impl ReadPage {
             lines: if tokens >= 64_000 { 800 } else { 400 },
             // About four characters per token, 2.5 where numbers fill the page.
             chars: tokens
-                .max((tokens.saturating_sub(4 * 1024) * 5 / 2).min(32 * 1024))
+                .max((tokens.saturating_sub(5 * 1024) * 5 / 2).min(32 * 1024))
                 .clamp(Self::MIN_CHARS, Self::MAX_CHARS),
         }
     }
@@ -385,8 +385,8 @@ mod page_tests {
         for (window, chars) in [
             (0, 32_768),
             (4_096, 4_096),
-            (8_192, 10_240),
-            (16_384, 30_720),
+            (8_192, 8_192),
+            (16_384, 28_160),
             (32_768, 32_768),
             (48_000, 48_000),
             (262_144, 65_536),

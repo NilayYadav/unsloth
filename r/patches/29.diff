@@ -1,5 +1,5 @@
 diff --git a/mimir/crates/mimir-tools/src/file_read.rs b/mimir/crates/mimir-tools/src/file_read.rs
-index 997a260219..25c01cf2ab 100644
+index 997a260219..0961b762d0 100644
 --- a/mimir/crates/mimir-tools/src/file_read.rs
 +++ b/mimir/crates/mimir-tools/src/file_read.rs
 @@ -29,8 +29,8 @@ pub struct ReadFileTool;
@@ -21,7 +21,7 @@ index 997a260219..25c01cf2ab 100644
 -            chars: tokens.clamp(Self::MIN_CHARS, Self::MAX_CHARS),
 +            // About four characters per token, 2.5 where numbers fill the page.
 +            chars: tokens
-+                .max((tokens.saturating_sub(4 * 1024) * 5 / 2).min(32 * 1024))
++                .max((tokens.saturating_sub(5 * 1024) * 5 / 2).min(32 * 1024))
 +                .clamp(Self::MIN_CHARS, Self::MAX_CHARS),
          }
      }
@@ -35,10 +35,9 @@ index 997a260219..25c01cf2ab 100644
          for (window, chars) in [
              (0, 32_768),
              (4_096, 4_096),
--            (8_192, 8_192),
+             (8_192, 8_192),
 -            (16_384, 16_384),
-+            (8_192, 10_240),
-+            (16_384, 30_720),
++            (16_384, 28_160),
              (32_768, 32_768),
 +            (48_000, 48_000),
              (262_144, 65_536),

@@ -569,6 +569,19 @@ async fn fit_assembled_request(
     }
 }
 
+/// A request with little room for the reply accepts any reduction, as provider
+/// overflow recovery does; otherwise the reply is cut short, the turn fails
+/// before it is sent, or old output is shortened anew in each request.
+fn checkpoint_cut(input_tokens: u64, context_window: u64) -> ActiveCut {
+    if missing_reply_tokens(input_tokens, context_window) == 0
+        && crate::history_compression::keeps_half_output_room(input_tokens, context_window)
+    {
+        ActiveCut::Proactive
+    } else {
+        ActiveCut::Pressed
+    }
+}
+
 fn assembled_overflow_error(input_tokens: u64, context_window: u64, reason: &str) -> MimirError {
     let reserve = context_safety_tokens(context_window);
     MimirError::Provider(format!(
@@ -647,17 +660,7 @@ async fn prepare_model_turn(
 
     let before_checkpoint_tokens = request_input_tokens(&state.request_bundle, &state.analysis);
     if request_needs_checkpoint(&state.request_bundle, &state.analysis, state.context_window) {
-        // A request with little room for the reply accepts any reduction, as
-        // provider overflow recovery does; otherwise the reply is cut short or
-        // the turn fails before it is sent.
-        let cut = if crate::history_compression::keeps_half_output_room(
-            before_checkpoint_tokens,
-            state.context_window,
-        ) {
-            ActiveCut::Proactive
-        } else {
-            ActiveCut::Pressed
-        };
+        let cut = checkpoint_cut(before_checkpoint_tokens, state.context_window);
         let Some(outcome) = process_active_checkpoint(
             agent,
             event_tx,
@@ -1309,5 +1312,11 @@ mod tests {
         assert_eq!(missing_reply_tokens(29_696, 32_768), 0);
         assert_eq!(missing_reply_tokens(30_000, 32_768), 304);
         assert_eq!(missing_reply_tokens(125_952, 131_072), 0);
+        // A small window has no room left when its checkpoint starts.
+        assert!(matches!(checkpoint_cut(29_800, 32_768), ActiveCut::Pressed));
+        assert!(matches!(
+            checkpoint_cut(115_000, 131_072),
+            ActiveCut::Proactive
+        ));
     }
 }
