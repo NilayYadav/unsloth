@@ -1,0 +1,106 @@
+name: r
+on:
+  push:
+    branches: [mimir-w49]
+    paths: ["r/**", ".github/workflows/r.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mimir-w49-r
+  cancel-in-progress: true
+env:
+  CARGO_TERM_PROGRESS_WHEN: never
+  CARGO_INCREMENTAL: "0"
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [new, head]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env: {CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH
+      - run: cargo guests
+        working-directory: r/${{ matrix.tree }}/mimir
+      - run: |
+          cargo test --locked --workspace --no-fail-fast --lib --bins 2>&1 | tee test.txt; a=${PIPESTATUS[0]}
+          T=$(ls crates/*/tests/*.rs | xargs -n1 basename | sed 's/.rs$//' | grep -v external_frontend | sed 's/^/--test /' | tr '\n' ' ')
+          cargo test --locked --workspace --no-fail-fast $T 2>&1 | tee -a test.txt; b=${PIPESTATUS[0]}; exit $((a | b))
+        working-directory: r/${{ matrix.tree }}/mimir
+      - if: always()
+        run: |
+          for i in $(seq 25); do cargo test --locked -p mimir-agent --lib runner_preserves_shell_deadline_metadata 2>&1 | grep -oE 'metadata \.\.\. [a-zA-Z]+'; done | sort | uniq -c
+          pip install -q uv
+          for v in 3.9 3.10 3.11 3.13 3.14; do uv python install -q $v; echo "== python $v"; PATH=$(dirname $(uv python find $v)):$PATH cargo test --locked -p mimir-agent --test real_work_vcr 2>&1 | grep -E '^test '; done
+        working-directory: r/${{ matrix.tree }}/mimir
+      - if: always()
+        run: cargo fmt --all --check; cargo clippy --locked --workspace --all-targets --message-format short 2>&1 | grep -E 'warning|error' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c
+        working-directory: r/${{ matrix.tree }}/mimir
+  front:
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [new, head]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env: {CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH
+      - run: cargo guests
+        working-directory: r/${{ matrix.tree }}/mimir
+      - run: timeout 3000 python3 tools/quality/verify_sdk.py 2>&1 | tail -60
+        working-directory: r/${{ matrix.tree }}/mimir
+      - run: timeout 2000 cargo test --locked -p mimir-cli --test external_frontend_cli --no-fail-fast 2>&1 | tail -150
+        working-directory: r/${{ matrix.tree }}/mimir
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          pip install -q ziglang cargo-zigbuild
+          mkdir -p ~/zb; printf '#!/bin/sh\nexec %s -m ziglang "$@"\n' "$(which python3)" > ~/zb/zig; chmod +x ~/zb/zig; export PATH=~/zb:$PATH
+          rustup target add x86_64-unknown-linux-gnu
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu.2.31 -p mimir-cli --bin mimir
+          cp target/x86_64-unknown-linux-gnu/release/mimir "$RUNNER_TEMP/mimir_r"; cd "$RUNNER_TEMP"; sha256sum mimir_r; ./mimir_r --version
+          strings -a mimir_r | grep -oE 'GLIBC_2[.][0-9]+' | sort -uV | tail -1
+        working-directory: r/new/mimir
+      - uses: actions/upload-artifact@v4
+        with: {name: r-binary, path: "${{ runner.temp }}/mimir_r", retention-days: 1}
+  old:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          set +e
+          cargo test --locked -p mimir-agent -p mimir-tools -p mimir-provider -p mimir-memory --lib --no-fail-fast -- replies a_thought_alone an_empty_reply thoughts_alone a_reply_cut after_a_cut pieces_of local_servers_report instructions completed_large_output a_kept_process a_result_says 2>&1 | tee old.txt
+          grep -q 'test result' old.txt
+        working-directory: r/old/mimir
+  steps:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          cd start/mimir; rc=0
+          for p in $(ls -v ../../patches/*.diff); do
+            patch -s -p2 < "$p"; echo "== $p"; cargo check --locked --workspace --all-targets --message-format short 2>&1 | grep -vE 'Checking|Compiling|Download' | tail -20; [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+          done; exit $rc
+        working-directory: r
