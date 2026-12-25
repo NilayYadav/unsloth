@@ -453,8 +453,89 @@ def _outgoing_vram_bytes() -> dict[int, int]:
         return {}
 
 
+RANK_FASTER_ENV = "UNSLOTH_DIFFUSION_RANK_FASTER"
+# A faster card may have a desktop open, but not less room than that: it must hold what the roomiest one would.
+_FASTER_CARD_ROOM = 0.9
+# bf16 and INT8 run natively from Ampere on, so an older card down to here renders what a newer one does.
+_AMPERE = (8, 0)
+
+
+def _faster_card(
+    chosen: int,
+    free: dict[int, float],
+    total: dict[int, float],
+    room: dict[int, float],
+    caps: dict[int, tuple[int, int]],
+    *,
+    keep_generation: bool = False,
+) -> int:
+    """``chosen`` (an nvidia-smi index), or an idle card that is clearly faster (chat's rule, #25189) with about as much
+    room. Most free VRAM alone takes a 3090 over a 4090 that shows the desktop. ``keep_generation``: no card older than
+    ``chosen``, for a precision that needs its tensor cores. Never raises; unknown speeds keep ``chosen``."""
+    if (os.environ.get(RANK_FASTER_ENV) or "").strip().lower() in ("0", "off", "false", "no"):
+        return chosen
+    try:
+        floor = caps[chosen] if keep_generation else min(caps[chosen], _AMPERE)
+        rows = [
+            (index, int(free[index]))
+            for index in free
+            if index == chosen
+            or (
+                caps.get(index, (0, 0)) >= floor and room[index] >= _FASTER_CARD_ROOM * room[chosen]
+            )
+        ]
+        if len(rows) < 2:
+            return chosen
+        from utils.hardware import hardware as hw
+        from utils.hardware import nvidia
+
+        from .auto_one_card import lead_card
+
+        if hw._cuda_cards_identical([index for index, _free in rows]) is True:
+            return chosen
+        card = lead_card(rows, total, room, nvidia.get_cuda_card_speeds(), chosen)
+        if card != chosen:
+            from loggers import get_logger
+            get_logger(__name__).info(
+                "diffusion.device: GPU %d is faster than GPU %d and has the room, so the model goes there (%s=0 keeps "
+                "the older rule)",
+                card,
+                chosen,
+                RANK_FASTER_ENV,
+            )
+        return card
+    except Exception:  # noqa: BLE001
+        return chosen
+
+
+def _faster_ordinal_first(
+    ordered: list[int], readings: dict[int, tuple[int, int, int]]
+) -> list[int]:
+    """``ordered`` with a clearly faster card moved to the front (:func:`_faster_card`); ``readings``: ordinal ->
+    (room, free, total) bytes."""
+    try:
+        from utils.hardware import hardware as hw
+        from utils.hardware import nvidia
+
+        if len(readings) < 2 or hw.IS_ROCM or not hw._cuda_order_matches_smi():
+            return ordered
+        rows = {physical_gpu_id_for_ordinal(o): (o, *reading) for o, reading in readings.items()}
+        chosen = physical_gpu_id_for_ordinal(ordered[0])
+        if None in rows or chosen not in rows:
+            return ordered
+        room, free, total = ({i: row[k] for i, row in rows.items()} for k in (1, 2, 3))
+        card = _faster_card(
+            chosen, free, total, room, nvidia.get_compute_capabilities(), keep_generation = True
+        )
+        first = rows[card][0]
+        return [first, *(o for o in ordered if o != first)]
+    except Exception:  # noqa: BLE001 -- the free-VRAM order stands
+        return ordered
+
+
 def rank_cuda_ordinals(ordinals: list[int]) -> list[int]:
     outgoing = _outgoing_vram_bytes()
+    readings: dict[int, tuple[int, int, int]] = {}
 
     def _free_vram(ordinal: int) -> int:
         try:
@@ -464,13 +545,16 @@ def rank_cuda_ordinals(ordinals: list[int]) -> list[int]:
             free = min(free + outgoing.get(physical_gpu_id_for_ordinal(ordinal), 0), total)
             from .diffusion_memory import _user_budget_reserve_mib
 
-            if _user_budget_reserve_mib(1 << 20) <= 0:
-                return int(free)
-            return _ranking_room_mib(int(free) >> 20, int(total) >> 20) << 20
+            room = int(free)
+            if _user_budget_reserve_mib(1 << 20) > 0:
+                room = _ranking_room_mib(int(free) >> 20, int(total) >> 20) << 20
+            readings[ordinal] = (room, int(free), int(total))
+            return room
         except Exception:  # noqa: BLE001 -- an unreadable card sorts last rather than failing the load
             return -(1 << 62)
 
-    return sorted(ordinals, key = lambda ordinal: (-_free_vram(ordinal), ordinal))
+    ordered = sorted(ordinals, key = lambda ordinal: (-_free_vram(ordinal), ordinal))
+    return _faster_ordinal_first(ordered, readings)
 
 
 def resolve_selected_cuda_ordinals(gpu_ids: Optional[list[int]]) -> list[int]:
@@ -527,7 +611,7 @@ _AUTO_FREE_TIE_BYTES = 256 * 1024**2
 _PINNED_AWAY_FROM_ZERO = False
 
 
-def resolve_auto_cuda_ordinal() -> Optional[int]:
+def resolve_auto_cuda_ordinal(*, keep_generation: bool = False) -> Optional[int]:
     """The torch ordinal an AUTOMATIC diffusion load should run on, or None to keep the current device.
 
     Bare "cuda" is the current device, PCI slot 0 under Studio's PCI_BUS_ID order, so on a multi-GPU host
@@ -540,8 +624,9 @@ def resolve_auto_cuda_ordinal() -> Optional[int]:
     shared host pool, which would outrank a discrete card), a CUDA order other than nvidia-smi's (its rows are
     then not torch's ordinals), an integrated GPU (its rows are a carve-out or N/A, and its real budget is the
     shared host pool), missing nvidia-smi telemetry and any failure. Never raises. Only cards at least as
-    capable as the current one compete. A pinned plan (auto-switch, or the route's own ranking) is returned
-    as is.
+    capable as the current one compete for the most room; a clearly faster one with as much room then wins, also an
+    older one from Ampere on unless ``keep_generation`` (:func:`_faster_card`). A pinned plan (auto-switch, or the
+    route's own ranking) is returned as is.
     """
     planned = _PLANNED_ORDINAL.get()
     if planned is not _UNPLANNED:
@@ -583,6 +668,7 @@ def resolve_auto_cuda_ordinal() -> Optional[int]:
         budgeted = False
     outgoing = _outgoing_vram_bytes()
     free_by_ordinal: dict[int, float] = {}
+    free, totals_by_index, room = {}, {}, {}
     for device in devices:
         index, total, used = (
             device.get("index"),
@@ -591,10 +677,9 @@ def resolve_auto_cuda_ordinal() -> Optional[int]:
         )
         if index not in visible or total is None or used is None:
             continue
-        if caps.get(index, (0, 0)) < floor:
-            continue
         free_bytes = max(float(total) - float(used), 0.0) * 1024**3
         free_bytes = min(free_bytes + outgoing.get(index, 0), float(total) * 1024**3)
+        free[index], totals_by_index[index] = free_bytes, float(total) * 1024**3
         if budgeted:
             try:
                 free_bytes = float(
@@ -602,11 +687,20 @@ def resolve_auto_cuda_ordinal() -> Optional[int]:
                 )
             except Exception:  # noqa: BLE001 -- never raises: keep the raw reading
                 pass
-        free_by_ordinal[visible.index(index)] = free_bytes
+        room[index] = free_bytes
+        if caps.get(index, (0, 0)) >= floor:
+            free_by_ordinal[visible.index(index)] = free_bytes
     if not free_by_ordinal:
         return None
     best = max(free_by_ordinal.values())
-    winner = min(o for o, free in free_by_ordinal.items() if best - free <= _AUTO_FREE_TIE_BYTES)
+    winner = min(o for o, left in free_by_ordinal.items() if best - left <= _AUTO_FREE_TIE_BYTES)
+    faster = _faster_card(
+        visible[winner], free, totals_by_index, room, caps, keep_generation = keep_generation
+    )
+    if faster != visible[winner]:
+        winner = visible.index(faster)
+        if not winner:
+            return 0
     if winner:
         # Physical rows hide MIG slices (CUDA ordinals are slices or absent before R570), so a
         # row-ranked winner is not a CUDA card; unknown MIG status or MIG in the set keeps card 0.
