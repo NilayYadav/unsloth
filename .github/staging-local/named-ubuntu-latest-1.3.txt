@@ -1,0 +1,7 @@
+tests/test_grpo_prefix_grouper_capability.py
+tests/test_legacy_block_compile_install.py
+tests/test_int8_lora_exact_linears.py
+tests/test_packed_block_compile.py
+tests/test_packed_large_head.py
+tests/test_parallel_cp_compose_gloo.py
+tests/test_parallel_env.py

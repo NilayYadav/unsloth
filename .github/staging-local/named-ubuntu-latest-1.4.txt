@@ -1,0 +1,17 @@
+tests/test_oom_does_not_latch_fast_paths.py
+tests/test_parallel_capabilities_evidence.py
+tests/test_pp_moe_checkpoint_gloo.py
+tests/test_packed_forward_no_cache.py
+tests/test_offloaded_recompute_strides_gloo.py
+tests/test_pp_schedules_gloo.py
+tests/test_rocm_torch_gates.py
+tests/test_strict_dynamo_flag.py
+tests/test_varlen_pack.py
+tests/test_tiling_block_compile.py
+tests/test_ulysses_deepseek.py
+tests/python/test_block_compile_ddp_no_split.py
+tests/test_trainer_checkpoints_save_and_resume.py
+tests/test_two_forwards_before_one_backward.py
+tests/utils/test_rocm_sdpa_check.py
+tests/utils/test_hybrid_packing_default.py
+tests/test_cpu_load_without_triton.py
