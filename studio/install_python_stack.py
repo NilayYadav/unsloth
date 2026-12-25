@@ -1257,17 +1257,146 @@ def _ffmpeg_on_loader_path() -> bool:
     return True
 
 
-def _smart_app_control_on() -> bool:
+def _smart_app_control_state() -> int:
+    """0 off, 1 on, 2 evaluation: Windows may turn it on by itself."""
     if not IS_WINDOWS:
-        return False
+        return 0
     try:
         import winreg
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\CI\Policy"
         ) as key:
-            return winreg.QueryValueEx(key, "VerifiedAndReputablePolicyState")[0] == 1
+            return int(winreg.QueryValueEx(key, "VerifiedAndReputablePolicyState")[0])
     except (ImportError, OSError):
-        return False
+        return 0
+
+
+def _smart_app_control_on() -> bool:
+    return _smart_app_control_state() == 1
+
+
+_LAUNCHER_SCRIPT = r"""#!{python}
+import sys
+from {module} import {top}
+if __name__ == "__main__":
+    sys.argv[0] = sys.argv[0].removeprefix("\\\\?\\").removesuffix("-script.py")
+    sys.exit({attr}())
+"""
+
+
+def _launcher_python(scripts: Path) -> str:
+    """What a script names after #!. The launcher reads it in the ANSI code page, Python in UTF-8."""
+    python = str(scripts / "python.exe")
+    # Relative to the folder above the script; Python then sees its own paths as \\?\C:\...
+    return f'"{python}"' if python.isascii() else r"Scripts\python.exe"
+
+
+def _known_launcher(prefix: Path) -> "bytes | None":
+    """The first of setuptools' launchers that starts here. They run NAME-script.py beside them."""
+    arm = ("cli-arm64.exe",) if platform.machine().lower() == "arm64" else ()
+    for name in (*arm, "cli-64.exe", "cli-32.exe"):
+        try:
+            launcher = (
+                Path(importlib.util.find_spec("setuptools").origin).parent / name
+            ).read_bytes()
+            with tempfile.TemporaryDirectory(prefix = "launcher-", dir = prefix) as folder:
+                probe = Path(folder, "probe.exe")
+                probe.write_bytes(launcher)
+                Path(folder, "probe-script.py").write_text(
+                    f"#!{_launcher_python(prefix / 'Scripts')}\nraise SystemExit(7)\n",
+                    encoding = "utf-8",
+                )
+                started = subprocess.run(
+                    [str(probe)],
+                    stdin = subprocess.DEVNULL,
+                    capture_output = True,
+                    timeout = 120,
+                    **_windows_hidden_subprocess_kwargs(),
+                )
+            if started.returncode == 7:
+                return launcher
+        except (AttributeError, OSError, TypeError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def _use_known_launchers(site_packages: Path, scripts: Path, launcher: bytes) -> int:
+    """Swap the launchers uv made for *launcher*, and return how many.
+
+    uv writes this environment's path into every launcher, so no other PC has the same file and
+    Smart App Control refuses it. The name stays, so every shell still finds it, and RECORD
+    follows, so uv and pip remove both files. unsloth.exe has its own backups (studio update).
+    """
+    import base64
+    import csv
+    import hashlib
+    import io
+    from importlib.metadata import distributions
+
+    def replace(target: Path, data: bytes) -> None:
+        part = target.with_name(target.name + ".part")
+        try:
+            part.write_bytes(data)
+            os.replace(part, target)
+        finally:
+            part.unlink(missing_ok = True)
+
+    def described(name: str, data: bytes) -> list:
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+        return [name, f"sha256={digest}", str(len(data))]
+
+    done = 0
+    for dist in distributions(path = [str(site_packages)]):
+        try:
+            entries = {e.name: e for e in dist.entry_points if e.group == "console_scripts"}
+            rows = list(csv.reader(io.StringIO(dist.read_text("RECORD") or ""))) if entries else []
+            swaps, record = [], None
+            for index, row in enumerate(rows):
+                name = row[0].replace("\\", "/") if row else ""
+                if name.endswith(".dist-info/RECORD"):
+                    record = Path(dist.locate_file(name))
+                folder, _, leaf = name.rpartition("/")
+                stem = leaf.removesuffix(".exe")
+                # uv also makes pip3.13.exe, which no entry point names.
+                entry = entries.get("pip" if re.fullmatch(r"pip3[.]\d+", stem) else stem)
+                target = scripts / leaf
+                if (
+                    stem == leaf
+                    or not folder.lower().endswith("/scripts")
+                    or stem == "unsloth"
+                    or not (entry and entry.attr)
+                    or not target.is_file()
+                    or target.read_bytes() == launcher
+                ):
+                    continue
+                script = _LAUNCHER_SCRIPT.format(
+                    python = _launcher_python(scripts),
+                    module = entry.module,
+                    top = entry.attr.partition(".")[0],
+                    attr = entry.attr,
+                ).encode()
+                rows[index] = described(name, launcher)
+                swaps.append((target, f"{folder}/{stem}-script.py", script))
+            if not swaps or record is None:
+                continue
+            added = {name for _, name, _ in swaps}
+            rows = [row for row in rows if not row or row[0] not in added]
+            rows += [described(name, script) for _, name, script in swaps]
+            text = io.StringIO()
+            csv.writer(text, lineterminator = "\n").writerows(rows)
+            for target, name, script in swaps:
+                replace(scripts / name.rpartition("/")[2], script)
+            # Before the launchers: a file larger than its row is never reported as damaged.
+            replace(record, text.getvalue().encode())
+            for target, _, _ in swaps:
+                try:
+                    replace(target, launcher)
+                    done += 1
+                except OSError:
+                    continue  # it runs right now, so the next update does it
+        except (OSError, ValueError, csv.Error):
+            continue
+    return done
 
 
 def _installed_torchcodec_loads() -> bool:
@@ -13103,6 +13232,14 @@ def install_python_stack() -> int:
             "configured mirror; refusing to mark this update complete."
         )
         return 1
+
+    # 14d. Last of the installs: Smart App Control refuses pip.exe and the other launchers uv makes.
+    if _smart_app_control_state():
+        _launcher = _known_launcher(Path(sys.prefix))
+        if _launcher:
+            _use_known_launchers(
+                Path(sysconfig.get_path("purelib")), Path(sysconfig.get_path("scripts")), _launcher
+            )
 
     # 15. Record success, written last so an earlier kill leaves none.
     if (
