@@ -1,0 +1,98 @@
+diff --git a/mimir/crates/mimir-agent/src/history_compression/evidence.rs b/mimir/crates/mimir-agent/src/history_compression/evidence.rs
+index 5c6c4b5311..54c5094e69 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/evidence.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/evidence.rs
+@@ -13,7 +13,7 @@ use super::processor::{bounded, one_line};
+ use crate::ToolOutputProjection;
+ 
+ pub(super) const EVIDENCE_HEADING: &str = "DONE SO FAR";
+-const EVIDENCE_NOTE: &str = "Calls already made, oldest first, with lines quoted from results that are no longer shown. A file can be read again and a command run again.\n";
++const EVIDENCE_NOTE: &str = "Calls already made, oldest first. Of a result that is no longer shown, only the lines quoted here are left. A file can be read again and a command run again.\n";
+ const MAX_EVIDENCE_CHARS: usize = 32_000;
+ const LINE_CHARS: usize = 320;
+ const SOURCE_CHARS: usize = 160;
+@@ -72,9 +72,10 @@ pub(super) fn render_evidence(
+     }
+     let chosen = choose_lines(&folded, requests, evidence_budget(context_window));
+     let mut output = String::new();
+-    let mut listed = folded.iter().zip(chosen).collect::<Vec<_>>();
+-    listed.sort_by_key(|(result, _)| result.first);
+-    for (result, picked) in listed {
++    let notices = missing_lines(&folded, &chosen, evidence_budget(context_window));
++    let mut listed = folded.iter().zip(chosen).zip(notices).collect::<Vec<_>>();
++    listed.sort_by_key(|((result, _), _)| result.first);
++    for ((result, picked), notice) in listed {
+         let Some(mut picked) = picked else {
+             continue;
+         };
+@@ -87,6 +88,7 @@ pub(super) fn render_evidence(
+             output.push_str(&result.lines[line]);
+             output.push('\n');
+         }
++        output.push_str(&notice);
+     }
+     if output.is_empty() {
+         return output;
+@@ -94,6 +96,38 @@ pub(super) fn render_evidence(
+     format!("\n## {EVIDENCE_HEADING}\n{EVIDENCE_NOTE}{output}")
+ }
+ 
++/// How many lines of each result are gone: without it the rows still shown were
++/// taken for all of them. A few are not worth a line. Quoted lines take the room
++/// first, then the newest results.
++fn missing_lines(folded: &[Folded], chosen: &[Option<Vec<usize>>], budget: usize) -> Vec<String> {
++    let used = folded
++        .iter()
++        .zip(chosen)
++        .filter_map(|(result, picked)| {
++            let quoted = picked
++                .as_ref()?
++                .iter()
++                .map(|line| result.lines[*line].chars().count() + 5);
++            Some(result.label().chars().count() + 3 + quoted.sum::<usize>())
++        })
++        .sum::<usize>();
++    let mut room = budget.saturating_sub(used);
++    let mut notices = vec![String::new(); folded.len()];
++    for (index, picked) in chosen.iter().enumerate().rev() {
++        let missing = picked
++            .as_ref()
++            .map_or(0, |picked| folded[index].lines.len() - picked.len());
++        if missing >= ROWS_ALIKE {
++            let notice = format!("  [{missing} more lines, no longer shown]\n");
++            if let Some(left) = room.checked_sub(notice.len()) {
++                room = left;
++                notices[index] = notice;
++            }
++        }
++    }
++    notices
++}
++
+ fn folded_results(originals: &[SessionDisplayEntry], kept: &[Message]) -> Vec<Folded> {
+     let kept = kept
+         .iter()
+@@ -529,6 +563,23 @@ pub(super) mod tests {
+         assert!(text.chars().count() <= evidence_budget(16_384) + 400);
+     }
+ 
++    #[test]
++    fn a_folded_result_says_how_many_lines_are_gone() {
++        let originals = reports(2);
++        let kept = [Message::tool_result("call-1", "shell", "", false)];
++        let asked = ["code".to_string()];
++        let text = render_evidence(&originals, &kept, &asked, 32_768);
++        let quoted = text.matches("  > ").count();
++        assert!(quoted > 0);
++        let notice = format!("  [{} more lines, no longer shown]\n", 61 - quoted);
++        assert_eq!(text.matches("no longer shown]").count(), 1, "{text}");
++        assert!(text.contains(&notice), "{notice} in {text}");
++        // Quoted lines and names take the room first.
++        let text = render_evidence(&reports(40), &[], &asked, 8_192);
++        assert!(text.contains("The code of report 39 is"), "{text}");
++        assert!(text.chars().count() <= evidence_budget(8_192) + 400);
++    }
++
+     #[test]
+     fn a_line_two_reads_share_is_quoted_from_the_newer_one() {
+         let originals = [
