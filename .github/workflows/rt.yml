@@ -1,0 +1,30 @@
+name: rt
+on:
+  push:
+    branches: [mimir-w49]
+    paths: ["rt/**", ".github/workflows/rt.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mimir-w49-rt
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [11, 12, 13, 14, 15, 16, 17]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          pip install -q huggingface_hub
+          mkdir ll; gh release download b13708 -R ggml-org/llama.cpp -p "llama-b13708-bin-ubuntu-x64.tar.gz" -D ll; tar xzf ll/*.tar.gz -C ll
+          python -c "from huggingface_hub import hf_hub_download as d; print(d('unsloth/Qwen3.5-4B-GGUF','Qwen3.5-4B-UD-Q4_K_XL.gguf',local_dir='model'))"
+      - run: python rt/replay.py $(find $PWD/ll -name llama-server | head -1) model/Qwen3.5-4B-UD-Q4_K_XL.gguf ${{ matrix.seed }} 4
