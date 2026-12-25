@@ -17,10 +17,11 @@ const CONSERVATIVE_IMAGE_TOKENS: u64 = 8_192;
 
 const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
 
-/// Reserve shared by request admission and proactive history checkpoints: an
-/// eighth of the window, capped so windows from 32k up keep the full reserve.
+/// Reserve shared by request admission and proactive history checkpoints: a
+/// sixteenth of the window, capped so windows from 64k up keep the full reserve.
+/// New text held at most 6% of the window more than its estimate in real runs.
 pub(crate) const fn context_safety_tokens(context_window: u64) -> u64 {
-    let share = context_window / 8;
+    let share = context_window / 16;
     if share < CONTEXT_SAFETY_TOKENS {
         share
     } else {
@@ -29,7 +30,7 @@ pub(crate) const fn context_safety_tokens(context_window: u64) -> u64 {
 }
 
 /// Identity of the local estimator used by persisted request-token anchors.
-pub const LOCAL_TOKEN_ACCOUNTING: &str = "mimir_chars4_images8192_v1";
+pub const LOCAL_TOKEN_ACCOUNTING: &str = "mimir_chars4_digits1_images8192_v2";
 
 // ─── Context analysis ────────────────────────────────────────────────────────
 
@@ -132,9 +133,14 @@ fn reconcile_prompt_tokens_from_anchor(
 
 // ─── Analysis ────────────────────────────────────────────────────────────────
 
-fn estimate_tokens(text: &str) -> u64 {
-    let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
-    len.div_ceil(APPROX_CHARS_PER_TOKEN)
+/// Many tokenizers give every digit its own token, so a table of numbers or a
+/// log has about two characters a token, not four.
+pub(crate) fn estimate_tokens(text: &str) -> u64 {
+    let digits = text.bytes().filter(u8::is_ascii_digit).count();
+    let count = |bytes: usize| u64::try_from(bytes).unwrap_or(u64::MAX);
+    count(text.len() - digits)
+        .div_ceil(APPROX_CHARS_PER_TOKEN)
+        .saturating_add(count(digits))
 }
 
 /// Analyze context window usage by category.
@@ -225,6 +231,13 @@ mod tests {
     use crate::history_compression::{checkpoint_input_pressure, keeps_half_output_room};
 
     #[test]
+    fn every_digit_counts_as_a_token() {
+        assert_eq!(estimate_tokens("four words of text.."), 5);
+        // Tokenizers with one token a digit count 16.
+        assert_eq!(estimate_tokens("2025-04-01,12.50"), 13);
+    }
+
+    #[test]
     fn text_denser_than_the_estimate_is_counted_as_dense() {
         // The provider counted twice the estimate: a page of numbers.
         let page = "7,".repeat(16_000);
@@ -252,20 +265,20 @@ mod tests {
 
     #[test]
     fn small_windows_keep_room_for_work() {
-        for (window, reserve) in [(0, 0), (4_096, 512), (8_192, 1_024), (16_384, 2_048)] {
+        for (window, reserve) in [(0, 0), (4_096, 256), (8_192, 512), (32_768, 2_048)] {
             assert_eq!(context_safety_tokens(window), reserve);
         }
-        for window in [32_768, 131_072, 1_048_576] {
+        for window in [65_536, 131_072, 1_048_576] {
             assert_eq!(context_safety_tokens(window), CONTEXT_SAFETY_TOKENS);
         }
-        // More than half of a small window holds input before a checkpoint.
-        for window in [4_096, 8_192, 16_384] {
-            assert!(!checkpoint_input_pressure(window / 2, window));
+        // Input fills three quarters of a small window before a checkpoint.
+        for window in [4_096, 8_192, 16_384, 32_768] {
+            assert!(!checkpoint_input_pressure(window * 3 / 4 - 1, window));
             assert!(checkpoint_input_pressure(window * 3 / 4, window));
         }
         // Pressure starts with the whole output room, and from half of it on
         // any saving counts.
-        for (window, input) in [(8_192, 6_200), (32_768, 25_000), (131_072, 118_000)] {
+        for (window, input) in [(8_192, 6_700), (32_768, 27_000), (131_072, 118_000)] {
             assert!(checkpoint_input_pressure(input, window));
             assert!(keeps_half_output_room(input, window));
             assert!(!keeps_half_output_room(input + window / 32, window));

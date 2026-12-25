@@ -1,0 +1,172 @@
+diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+index 52af8b1067..daeefff7fd 100644
+--- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
++++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+@@ -320,16 +320,11 @@ async fn checkpoint_and_rebuild_after_overflow(
+     else {
+         return Ok(None);
+     };
+-    if !matches!(
++    let nothing_folded = !matches!(
+         outcome,
+         crate::HistoryCompressionOutcome::Applied { .. }
+             | crate::HistoryCompressionOutcome::TimeUnavailable
+-    ) {
+-        let error = context_overflow_without_checkpoint(error);
+-        let failed_response = request::provider_error_response(model, &error);
+-        record_completed_model_turn(agent, event_tx, turn, &failed_response).await?;
+-        return Err(error);
+-    }
++    );
+     let checkpoint_projection = match &outcome {
+         crate::HistoryCompressionOutcome::Applied { projection, .. } => {
+             Some(Arc::clone(projection))
+@@ -338,6 +333,26 @@ async fn checkpoint_and_rebuild_after_overflow(
+     };
+     let (mut request_bundle, mut analysis, context_window) =
+         build_request_frame(agent, request_guidance, *mode, prompt_context, execution)?;
++    // Nothing to fold, as when the first result alone is too large: show the
++    // part that fits.
++    if nothing_folded
++        && (context_window == 0
++            || fit_assembled_request(
++                agent,
++                event_tx,
++                &mut request_bundle,
++                &mut analysis,
++                context_window,
++                true,
++            )
++            .await
++            .is_err())
++    {
++        let error = context_overflow_without_checkpoint(error);
++        let failed_response = request::provider_error_response(model, &error);
++        record_completed_model_turn(agent, event_tx, turn, &failed_response).await?;
++        return Err(error);
++    }
+     let input_tokens = request_input_tokens(&request_bundle, &analysis);
+ 
+     if let Some(projection) = checkpoint_projection {
+@@ -497,15 +512,23 @@ fn initial_cancellation(
+         .then(|| ModelTurnPreparation::Complete(Box::new(request::cancelled_response(model)))))
+ }
+ 
++/// `refused`: the provider did not take this request, so it holds at least a
++/// whole window, whatever the estimate says.
+ async fn fit_assembled_request(
+     agent: &Agent,
+     event_tx: &crate::SessionEventEmitter,
+     request_bundle: &mut request::CompletionRequestBundle,
+     analysis: &mut ContextAnalysis,
+     context_window: u64,
++    refused: bool,
+ ) -> Result<()> {
++    let uncounted = if refused {
++        context_window.saturating_sub(request_input_tokens(request_bundle, analysis))
++    } else {
++        0
++    };
+     loop {
+-        let input_tokens = request_input_tokens(request_bundle, analysis);
++        let input_tokens = request_input_tokens(request_bundle, analysis).saturating_add(uncounted);
+         let required_tokens = missing_reply_tokens(input_tokens, context_window);
+         if required_tokens == 0 {
+             fit_request_output_budget(request_bundle, input_tokens, context_window);
+@@ -669,6 +692,7 @@ async fn prepare_model_turn(
+         &mut state.request_bundle,
+         &mut state.analysis,
+         state.context_window,
++        false,
+     )
+     .await?;
+     state
+diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
+index dbb37e57c8..daf590178a 100644
+--- a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
++++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
+@@ -4,6 +4,7 @@
+ /// Replays replies as raw stream events and records each request.
+ #[derive(Clone)]
+ struct ReplyScriptProvider {
++    window: u64,
+     replies: Arc<Mutex<VecDeque<Vec<StreamEvent>>>>,
+     requests: Arc<Mutex<Vec<CompletionRequest>>>,
+ }
+@@ -11,6 +12,7 @@ struct ReplyScriptProvider {
+ impl ReplyScriptProvider {
+     fn new(replies: impl IntoIterator<Item = Vec<StreamEvent>>) -> Self {
+         Self {
++            window: TEST_CONTEXT_WINDOW,
+             replies: Arc::new(Mutex::new(replies.into_iter().collect())),
+             requests: Arc::new(Mutex::new(Vec::new())),
+         }
+@@ -28,7 +30,7 @@ impl Provider for ReplyScriptProvider {
+     }
+ 
+     fn context_window(&self, _: &str) -> u64 {
+-        TEST_CONTEXT_WINDOW
++        self.window
+     }
+ 
+     fn capabilities(&self, _: &str) -> ProviderCapabilities {
+@@ -240,3 +242,59 @@ async fn a_reply_cut_inside_a_call_runs_the_complete_calls_before_it() {
+     assert_eq!(runs.load(Ordering::SeqCst), 1);
+     assert!(results[1].contains("cut off before it was complete"), "{results:?}");
+ }
++
++struct LongTool;
++
++#[async_trait]
++impl mimir_tools::Tool for LongTool {
++    fn name(&self) -> &'static str {
++        "long"
++    }
++
++    fn input_schema(&self) -> serde_json::Value {
++        serde_json::json!({"type": "object"})
++    }
++
++    async fn execute(
++        &self,
++        _input: serde_json::Value,
++        _ctx: &mimir_tools::ToolContext,
++    ) -> mimir_tools::ToolResult {
++        mimir_tools::ToolResult::success("first line\n".to_string() + &"a, b; c.\n".repeat(1_700))
++    }
++}
++
++#[tokio::test]
++async fn a_first_result_the_provider_refuses_is_shown_as_far_as_it_fits() {
++    let mut provider = ReplyScriptProvider::new([
++        reply(vec![call(0, "long", "{}")], StopReason::ToolUse),
++        vec![StreamEvent::Error {
++            failure: mimir_types::ProviderFailure::context_overflow(
++                "request (16723 tokens) exceeds the available context size (16384 tokens)",
++                None,
++            ),
++        }],
++        reply(vec![answer("Done.")], StopReason::EndTurn),
++    ]);
++    provider.window = 16_384;
++    let captured = provider.clone();
++    let agent = Agent::builder()
++        .provider(provider)
++        .tool(LongTool)
++        .build()
++        .unwrap();
++
++    let output = run_agent(&agent, RunInput::new("Run it")).await.unwrap();
++
++    assert_eq!(output.text(), "Done.");
++    let shown = captured.requests()[1..]
++        .iter()
++        .map(|request| {
++            let result = request.messages.iter().find_map(Message::as_tool_result);
++            result.expect("the result").model_content_text()
++        })
++        .collect::<Vec<_>>();
++    assert_eq!(shown.len(), 2);
++    assert!(shown[1].starts_with("first line\n"));
++    assert!(shown[1].len() + 7_000 < shown[0].len());
++}

@@ -518,8 +518,9 @@ fn read_on_note(shown: &str) -> Option<String> {
 /// this request changes; history keeps the full output.
 pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
     messages: &mut [mimir_types::Message],
-    required_savings_bytes: usize,
+    required_tokens: u64,
 ) -> Option<crate::events::ToolResultCompaction> {
+    let required_tokens = usize::try_from(required_tokens).unwrap_or(usize::MAX);
     for message in messages {
         let mimir_types::Message::ToolResult(result) = message else {
             continue;
@@ -527,6 +528,11 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
         let mimir_types::ToolResultContent::Text(text) = &mut result.content else {
             continue;
         };
+        // Dense text gives up fewer characters for the same tokens.
+        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(text));
+        let required_savings_bytes = required_tokens
+            .saturating_mul(text.len())
+            .div_ceil(tokens.unwrap_or(usize::MAX).max(1));
         if text.ends_with(CLEARED_OUTPUT_NOTE) || text.len() <= CLEARED_OUTPUT_NOTE.len() * 2 {
             continue;
         }

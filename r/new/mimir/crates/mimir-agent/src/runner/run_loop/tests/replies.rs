@@ -4,6 +4,7 @@
 /// Replays replies as raw stream events and records each request.
 #[derive(Clone)]
 struct ReplyScriptProvider {
+    window: u64,
     replies: Arc<Mutex<VecDeque<Vec<StreamEvent>>>>,
     requests: Arc<Mutex<Vec<CompletionRequest>>>,
 }
@@ -11,6 +12,7 @@ struct ReplyScriptProvider {
 impl ReplyScriptProvider {
     fn new(replies: impl IntoIterator<Item = Vec<StreamEvent>>) -> Self {
         Self {
+            window: TEST_CONTEXT_WINDOW,
             replies: Arc::new(Mutex::new(replies.into_iter().collect())),
             requests: Arc::new(Mutex::new(Vec::new())),
         }
@@ -28,7 +30,7 @@ impl Provider for ReplyScriptProvider {
     }
 
     fn context_window(&self, _: &str) -> u64 {
-        TEST_CONTEXT_WINDOW
+        self.window
     }
 
     fn capabilities(&self, _: &str) -> ProviderCapabilities {
@@ -239,4 +241,60 @@ async fn a_reply_cut_inside_a_call_runs_the_complete_calls_before_it() {
     assert_eq!(results[0], "mutated", "{results:?}");
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert!(results[1].contains("cut off before it was complete"), "{results:?}");
+}
+
+struct LongTool;
+
+#[async_trait]
+impl mimir_tools::Tool for LongTool {
+    fn name(&self) -> &'static str {
+        "long"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: &mimir_tools::ToolContext,
+    ) -> mimir_tools::ToolResult {
+        mimir_tools::ToolResult::success("first line\n".to_string() + &"a, b; c.\n".repeat(1_700))
+    }
+}
+
+#[tokio::test]
+async fn a_first_result_the_provider_refuses_is_shown_as_far_as_it_fits() {
+    let mut provider = ReplyScriptProvider::new([
+        reply(vec![call(0, "long", "{}")], StopReason::ToolUse),
+        vec![StreamEvent::Error {
+            failure: mimir_types::ProviderFailure::context_overflow(
+                "request (16723 tokens) exceeds the available context size (16384 tokens)",
+                None,
+            ),
+        }],
+        reply(vec![answer("Done.")], StopReason::EndTurn),
+    ]);
+    provider.window = 16_384;
+    let captured = provider.clone();
+    let agent = Agent::builder()
+        .provider(provider)
+        .tool(LongTool)
+        .build()
+        .unwrap();
+
+    let output = run_agent(&agent, RunInput::new("Run it")).await.unwrap();
+
+    assert_eq!(output.text(), "Done.");
+    let shown = captured.requests()[1..]
+        .iter()
+        .map(|request| {
+            let result = request.messages.iter().find_map(Message::as_tool_result);
+            result.expect("the result").model_content_text()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(shown.len(), 2);
+    assert!(shown[1].starts_with("first line\n"));
+    assert!(shown[1].len() + 7_000 < shown[0].len());
 }

@@ -49,15 +49,17 @@ index ac45014af1..ab74b20d62 100644
 +    }
 +}
 diff --git a/mimir/crates/mimir-agent/src/history_compression/mod.rs b/mimir/crates/mimir-agent/src/history_compression/mod.rs
-index a77ed7f75f..b8921e985a 100644
+index a77ed7f75f..2af6a84ac7 100644
 --- a/mimir/crates/mimir-agent/src/history_compression/mod.rs
 +++ b/mimir/crates/mimir-agent/src/history_compression/mod.rs
-@@ -72,7 +72,7 @@ const CHECKPOINT_OUTPUT_ROOM_CAP: u64 = 16_384;
+@@ -72,7 +72,9 @@ const CHECKPOINT_OUTPUT_ROOM_CAP: u64 = 16_384;
  pub(crate) const fn checkpoint_input_pressure(input_tokens: u64, context_window: u64) -> bool {
      // Reserve admission's safety budget before applying the proactive margin.
      // Otherwise small windows can fail admission before checkpoint pressure.
 -    let usable = context_window.saturating_sub(crate::context_analyzer::CONTEXT_SAFETY_TOKENS);
-+    let usable = context_window.saturating_sub(crate::context_analyzer::context_safety_tokens(context_window));
++    let usable = context_window.saturating_sub(crate::context_analyzer::context_safety_tokens(
++        context_window,
++    ));
      // A fixed tenth left about 2.9k of output in a 32k window and turns ended
      // at the output limit; a quarter left a checkpoint only a quarter of the
      // window of working room. DeepSeek's completions at 32k were 1.5k at the
