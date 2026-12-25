@@ -18,6 +18,8 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 
 const CLEANUP_LIMIT: Duration = Duration::from_secs(1);
+/// Process numbers after a shell's own that are looked at for its group.
+const MAX_YOUNGER_PROCESSES: usize = 4096;
 
 #[derive(Clone)]
 pub(super) struct Retirement {
@@ -171,15 +173,18 @@ impl Ownership {
         }) else {
             return false;
         };
-        let Ok(processes) = std::fs::read_dir("/proc") else {
+        // Listing /proc takes long on a busy machine, and the group would run on
+        // meanwhile. What the shell started is numbered between it and the newest.
+        let Some(newest) = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|load| load.split_whitespace().last()?.parse::<u32>().ok())
+        else {
             return false;
         };
-        processes
-            .flatten()
-            .filter_map(|process| process.file_name().to_str()?.parse::<u32>().ok())
-            // Started by the shell, so numbered after it: reading every process of the
-            // machine would leave the group running long enough to escape.
-            .filter(|pid| *pid != guardian_pid && *pid > guardian.group.unsigned_abs())
+        (guardian.group.unsigned_abs()..=newest)
+            .skip(1)
+            .take(MAX_YOUNGER_PROCESSES)
+            .filter(|pid| *pid != guardian_pid)
             .any(|pid| {
                 // After the name in parentheses: state, parent, group.
                 let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
