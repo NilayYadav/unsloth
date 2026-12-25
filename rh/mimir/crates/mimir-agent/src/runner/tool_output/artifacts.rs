@@ -443,6 +443,13 @@ pub(super) fn runtime_artifact_hint_at_root(
     artifact: &RawOutputArtifact,
 ) -> Option<String> {
     let verified = verified_artifact(root, artifact)?;
+    if std::env::var("MIMIR_HINT").is_ok_and(|hint| hint == "d") {
+        let file = verified.path.display();
+        return Some(format!(
+            r#"The whole output ({} bytes) is in {file}. Look up lines in it with `grep -n -i WORD {file}`, or with `grep -o -i ".\{{0,80\}}WORD.\{{0,80\}}" {file}` where lines are very long."#,
+            artifact.bytes,
+        ));
+    }
     if std::env::var("MIMIR_HINT").is_ok_and(|hint| hint != "a") {
         return Some(format!(
             "The whole output ({} bytes) is in `{}`. To find the lines you need, use `search_contents_by_grep` with this file as `path`, or `read_file` with a line range.",

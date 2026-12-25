@@ -28,7 +28,7 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        arm: [base, a, b, c]
+        arm: [base, a, b, d]
         part:
           - {name: s1, args: "--tasks log --seeds 1,2,3,4,5 --claimed 32768"}
           - {name: s2, args: "--tasks log --seeds 6,7,8,9,10 --claimed 32768"}
