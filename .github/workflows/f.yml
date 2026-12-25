@@ -1,0 +1,57 @@
+name: f
+on:
+  push:
+    branches: [mimir-w49]
+    paths: ["f/**", ".github/workflows/f.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mimir-w49-f
+  cancel-in-progress: true
+env:
+  CARGO_TERM_PROGRESS_WHEN: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+defaults:
+  run:
+    shell: bash
+jobs:
+  flake:
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [new, head]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          set +e
+          sed -i 's/assert_eq!(shell\["status"\], "terminated");/assert_eq!(shell["status"], "terminated", "RESULT {:?}", result.content);/' crates/mimir-agent/src/runner/tool_runtime_tests.rs
+          cargo test --locked -p mimir-agent --lib --no-run 2>&1 | tail -3
+          B=$(ls -t target/debug/deps/mimir_agent-* | grep -v '\.d$' | head -1); cd crates/mimir-agent
+          for i in $(seq 200); do ../../$B > out.txt 2>&1; grep -E '\.\.\. FAILED' out.txt; grep -A3 'RESULT' out.txt | head -4; done > all.txt; echo "200 runs of the whole library tests"; grep FAILED all.txt | sort | uniq -c; grep RESULT all.txt | sort | uniq -c | head -5; head -c 1500 all.txt
+        working-directory: r/${{ matrix.tree }}/mimir
+  front:
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [new, head]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH
+      - run: cargo guests 2>&1 | tail -2
+        working-directory: r/${{ matrix.tree }}/mimir
+      - run: |
+          set +e
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc; df -h / | tail -1; free -m | head -2; sudo swapon --show
+          ( while sleep 120; do echo "[$(date +%T)] free $(free -m | awk '/Mem/{print $7}') MB, disk $(df -m / | awk 'NR==2{print $4}') MB, $(ps -eo comm,rss --sort=-rss | sed -n 2,4p | tr '\n' ' ')"; done ) &
+          timeout 18000 cargo test --locked -p mimir-cli --test external_frontend_cli --no-fail-fast -- --test-threads=1; r=$?; kill %1; exit $r
+        working-directory: r/${{ matrix.tree }}/mimir
