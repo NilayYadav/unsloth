@@ -3558,6 +3558,7 @@ mod tests {
             } else {
                 self.text.to_string()
             };
+            let thinks = text.starts_with("Hmm");
             self.requests.lock().expect("capture lock").push(request);
             if self.fail {
                 return Err(MimirError::Provider("summary provider failed".to_string()));
@@ -3575,7 +3576,7 @@ mod tests {
             .expect("summary stream receiver");
             tx.send(StreamEvent::ContentBlockStart {
                 index: 0,
-                block_type: "text".to_string(),
+                block_type: if thinks { "thinking" } else { "text" }.to_string(),
                 id: None,
                 name: None,
                 provider_data: serde_json::Value::Null,
@@ -3583,9 +3584,16 @@ mod tests {
             .await
             .expect("summary stream receiver");
             if !text.is_empty() {
-                tx.send(StreamEvent::TextDelta { index: 0, text })
-                    .await
-                    .expect("summary stream receiver");
+                let event = if thinks {
+                    StreamEvent::ThinkingDelta {
+                        index: 0,
+                        thinking: text,
+                        kind: mimir_types::ThinkingKind::Full,
+                    }
+                } else {
+                    StreamEvent::TextDelta { index: 0, text }
+                };
+                tx.send(event).await.expect("summary stream receiver");
             }
             tx.send(StreamEvent::ContentBlockStop { index: 0 })
                 .await
@@ -4328,6 +4336,26 @@ mod tests {
         }
         // The next checkpoint reads its own quotes from the originals again.
         assert!(CheckpointFacts::recover(&rendered).evidence.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_summary_is_asked_for_after_one_that_was_only_a_thought() {
+        let response = "test passed ".repeat(30);
+        for (text, sent) in [("Hmm, let me see", 1), ("All tests passed.", 2)] {
+            let (summary, capture) = summary_capture(Duration::ZERO, text);
+            for _ in 0..2 {
+                let (line, _) = summarize_tool_response(
+                    Some(&summary),
+                    &response,
+                    Duration::from_secs(1),
+                    &test_cancellation(),
+                )
+                .await
+                .expect("a line for the checkpoint");
+                assert!(line.contains("passed"), "{line}");
+            }
+            assert_eq!(capture.requests.lock().expect("capture lock").len(), sent);
+        }
     }
 
     #[test]

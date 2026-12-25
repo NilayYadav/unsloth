@@ -4,7 +4,14 @@
 
 //! Shared runtime for all model-generated summaries.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 // Provider tokenizers are not exposed, so cap the conservative token-to-character estimate.
 const SUMMARY_INPUT_HARD_CAP_CHARS: usize = 24_000;
@@ -29,6 +36,9 @@ pub(crate) struct SummaryRuntime {
     workspace: PathBuf,
 
     usage_recorder: Option<crate::UsageRecorder>,
+    /// A summary request ended without a word of its answer: the model spent
+    /// it on a thought. The next one would too, so none is sent.
+    only_thinks: AtomicBool,
     #[cfg(test)]
     usage_observation_handshake: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
@@ -119,6 +129,7 @@ impl SummaryRuntime {
             session_id,
             workspace,
             usage_recorder: None,
+            only_thinks: AtomicBool::new(false),
             #[cfg(test)]
             usage_observation_handshake: None,
         })
@@ -290,6 +301,14 @@ impl SummaryRuntime {
         if let Some(failure) = self.budget_failure(request.max_tokens) {
             return TimedSummaryCompletion::Failed(failure);
         }
+        if self.only_thinks.load(Ordering::Relaxed) {
+            return TimedSummaryCompletion::Failed(crate::CompletionFailure {
+                error: MimirError::Config(
+                    "summary skipped: an earlier one held only a thought".into(),
+                ),
+                usage: None,
+            });
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         tokio::pin!(cancellation);
         let request = self.prepare_request(request);
@@ -317,12 +336,16 @@ impl SummaryRuntime {
         };
         let mut accumulator = StreamAccumulator::new();
         let mut usage_observed = false;
+        let (mut thought, mut answer) = (false, false);
         loop {
             let event = tokio::select! {
                 biased;
                 event = stream.recv() => event,
                 () = &mut cancellation => return settle_interrupted_summary(&mut stream, &accumulator, usage_observed, false).await,
-                () = tokio::time::sleep_until(deadline) => return settle_interrupted_summary(&mut stream, &accumulator, usage_observed, true).await,
+                () = tokio::time::sleep_until(deadline) => {
+                    self.only_thinks.fetch_or(thought && !answer, Ordering::Relaxed);
+                    return settle_interrupted_summary(&mut stream, &accumulator, usage_observed, true).await;
+                }
             };
             let Some(event) = event else {
                 break;
@@ -341,6 +364,9 @@ impl SummaryRuntime {
                     usage: usage_observed.then(|| accumulator.usage().clone()),
                 });
             }
+            thought |= matches!(event, StreamEvent::ThinkingDelta { .. });
+            answer |=
+                matches!(&event, StreamEvent::TextDelta { text, .. } if !text.trim().is_empty());
             accumulator.process_event(event);
             #[cfg(test)]
             if reports_usage && let Some((observed, resume)) = &self.usage_observation_handshake {
@@ -348,6 +374,8 @@ impl SummaryRuntime {
                 resume.notified().await;
             }
         }
+        self.only_thinks
+            .fetch_or(thought && !answer, Ordering::Relaxed);
         let outcome = tokio::select! {
             biased;
             outcome = stream.finish() => outcome,
