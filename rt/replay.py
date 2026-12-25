@@ -6,7 +6,7 @@ while True:
     try: urllib.request.urlopen('http://127.0.0.1:8099/health',timeout=5); break
     except OSError: time.sleep(1)
 d=tempfile.mkdtemp()+'/project'; os.makedirs(d); mtasks.make('sum',d,int(seed)); want=open(d+'.sum').read().strip()
-for arm in ('t0','t1','t2','t3','ref'):
+for arm in ('t0','t1','t4','t5','t2','t3','ref'):
     for k in range(n):
         body=dict(messages=J[arm],tools=J['tools'],temperature=.7,top_p=.8,top_k=20,min_p=0.0,presence_penalty=1.5,seed=100+k,max_tokens=1100,chat_template_kwargs={'enable_thinking':False}); t=time.time()
         r=json.load(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8099/v1/chat/completions',json.dumps(body).encode(),{'Content-Type':'application/json'}),timeout=3000)); m=r['choices'][0]['message']; c=[(x['function']['name'],x['function']['arguments']) for x in m.get('tool_calls') or []]
