@@ -1,0 +1,83 @@
+diff --git a/mimir/crates/mimir-agent/src/context_analyzer.rs b/mimir/crates/mimir-agent/src/context_analyzer.rs
+index 4c707d8cd7..b2f5b56eb2 100644
+--- a/mimir/crates/mimir-agent/src/context_analyzer.rs
++++ b/mimir/crates/mimir-agent/src/context_analyzer.rs
+@@ -271,14 +271,14 @@ mod tests {
+         for window in [65_536, 131_072, 1_048_576] {
+             assert_eq!(context_safety_tokens(window), CONTEXT_SAFETY_TOKENS);
+         }
+-        // Input fills three quarters of a small window before a checkpoint.
+-        for window in [4_096, 8_192, 16_384, 32_768] {
+-            assert!(!checkpoint_input_pressure(window * 3 / 4 - 1, window));
+-            assert!(checkpoint_input_pressure(window * 3 / 4, window));
++        // A small window fills up until a reply of 1,024 tokens just fits.
++        for (window, input) in [(8_192, 6_656), (16_384, 14_336), (32_768, 29_696)] {
++            assert!(!checkpoint_input_pressure(input - 1, window));
++            assert!(checkpoint_input_pressure(input, window));
+         }
+         // Pressure starts with the whole output room, and from half of it on
+         // any saving counts.
+-        for (window, input) in [(8_192, 6_700), (32_768, 27_000), (131_072, 118_000)] {
++        for (window, input) in [(8_192, 7_000), (32_768, 30_000), (131_072, 118_000)] {
+             assert!(checkpoint_input_pressure(input, window));
+             assert!(keeps_half_output_room(input, window));
+             assert!(!keeps_half_output_room(input + window / 32, window));
+diff --git a/mimir/crates/mimir-agent/src/history_compression/mod.rs b/mimir/crates/mimir-agent/src/history_compression/mod.rs
+index b9687af45d..5b77b5cb3e 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/mod.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/mod.rs
+@@ -69,6 +69,17 @@ pub(crate) fn bounded_issue_updates(authored: impl IntoIterator<Item = String>)
+ /// window. Below the trigger a request still gets this room plus the
+ /// admission safety budget as `max_tokens`.
+ const CHECKPOINT_OUTPUT_ROOM_CAP: u64 = 16_384;
++/// Below this window history stays whole while the smallest useful reply fits.
++/// Work that just fills the window needs what a checkpoint would take out, and
++/// a longer reply goes on after the checkpoint that follows it.
++const SMALL_WINDOW: u64 = 65_536;
++
++/// A reply shorter than this cannot carry a tool call or an answer: an eighth
++/// of the window, at most 1,024 tokens.
++pub(crate) const fn smallest_reply_tokens(context_window: u64) -> u64 {
++    let share = context_window / 8;
++    if share < 1_024 { share } else { 1_024 }
++}
+ 
+ pub(crate) const fn checkpoint_input_pressure(input_tokens: u64, context_window: u64) -> bool {
+     // Reserve admission's safety budget before applying the proactive margin.
+@@ -92,6 +103,9 @@ pub(crate) const fn keeps_half_output_room(input_tokens: u64, context_window: u6
+ }
+ 
+ const fn checkpoint_output_room(context_window: u64) -> u64 {
++    if context_window < SMALL_WINDOW {
++        return smallest_reply_tokens(context_window);
++    }
+     let usable = context_window.saturating_sub(crate::context_analyzer::context_safety_tokens(
+         context_window,
+     ));
+diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+index 4847a39f25..2d6d709f09 100644
+--- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
++++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+@@ -79,18 +79,16 @@ fn fit_request_output_budget(
+     true
+ }
+ 
+-/// A reply shorter than this cannot carry a tool call or an answer.
+-const MIN_REPLY_TOKENS: u64 = 1_024;
+-
+-/// Tokens the input must give up so that the smallest useful reply fits: an
+-/// eighth of the window, at most `MIN_REPLY_TOKENS`.
++/// Tokens the input must give up so that the smallest useful reply fits.
+ fn missing_reply_tokens(input_tokens: u64, context_window: u64) -> u64 {
+     if context_window == 0 {
+         return 0;
+     }
+     input_tokens
+         .saturating_add(context_safety_tokens(context_window))
+-        .saturating_add((context_window / 8).min(MIN_REPLY_TOKENS))
++        .saturating_add(crate::history_compression::smallest_reply_tokens(
++            context_window,
++        ))
+         .saturating_sub(context_window)
+ }
+ 

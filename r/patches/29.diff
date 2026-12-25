@@ -1,0 +1,46 @@
+diff --git a/mimir/crates/mimir-tools/src/file_read.rs b/mimir/crates/mimir-tools/src/file_read.rs
+index 997a260219..25c01cf2ab 100644
+--- a/mimir/crates/mimir-tools/src/file_read.rs
++++ b/mimir/crates/mimir-tools/src/file_read.rs
+@@ -29,8 +29,8 @@ pub struct ReadFileTool;
+ /// Files of a few hundred lines come back whole: partial reads of such files were
+ /// followed by ranged re-reads, and the number of turns, not observation size,
+ /// drives session cost. The character cap is about a quarter of the window
+-/// (about 8k tokens at 32k, 16k at 64k and above), so a page still leaves room
+-/// for the work at small windows.
++/// (about 8k tokens at 32k, 16k at 64k and above). Below 32k it is what fits
++/// beside the fixed prompt: files that fit in one read come back in one.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct ReadPage {
+     lines: usize,
+@@ -53,8 +53,10 @@ impl ReadPage {
+         let tokens = usize::try_from(tokens).unwrap_or(usize::MAX);
+         Self {
+             lines: if tokens >= 64_000 { 800 } else { 400 },
+-            // About four characters per token: a quarter of the window.
+-            chars: tokens.clamp(Self::MIN_CHARS, Self::MAX_CHARS),
++            // About four characters per token, 2.5 where numbers fill the page.
++            chars: tokens
++                .max((tokens.saturating_sub(4 * 1024) * 5 / 2).min(32 * 1024))
++                .clamp(Self::MIN_CHARS, Self::MAX_CHARS),
+         }
+     }
+ }
+@@ -379,13 +381,14 @@ mod page_tests {
+     use super::ReadPage;
+ 
+     #[test]
+-    fn a_page_is_a_quarter_of_a_small_window_too() {
++    fn a_page_fits_a_small_window() {
+         for (window, chars) in [
+             (0, 32_768),
+             (4_096, 4_096),
+-            (8_192, 8_192),
+-            (16_384, 16_384),
++            (8_192, 10_240),
++            (16_384, 30_720),
+             (32_768, 32_768),
++            (48_000, 48_000),
+             (262_144, 65_536),
+         ] {
+             assert_eq!(ReadPage::for_context_window(window).chars, chars);

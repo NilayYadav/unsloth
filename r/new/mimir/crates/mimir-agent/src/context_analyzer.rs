@@ -271,14 +271,14 @@ mod tests {
         for window in [65_536, 131_072, 1_048_576] {
             assert_eq!(context_safety_tokens(window), CONTEXT_SAFETY_TOKENS);
         }
-        // Input fills three quarters of a small window before a checkpoint.
-        for window in [4_096, 8_192, 16_384, 32_768] {
-            assert!(!checkpoint_input_pressure(window * 3 / 4 - 1, window));
-            assert!(checkpoint_input_pressure(window * 3 / 4, window));
+        // A small window fills up until a reply of 1,024 tokens just fits.
+        for (window, input) in [(8_192, 6_656), (16_384, 14_336), (32_768, 29_696)] {
+            assert!(!checkpoint_input_pressure(input - 1, window));
+            assert!(checkpoint_input_pressure(input, window));
         }
         // Pressure starts with the whole output room, and from half of it on
         // any saving counts.
-        for (window, input) in [(8_192, 6_700), (32_768, 27_000), (131_072, 118_000)] {
+        for (window, input) in [(8_192, 7_000), (32_768, 30_000), (131_072, 118_000)] {
             assert!(checkpoint_input_pressure(input, window));
             assert!(keeps_half_output_room(input, window));
             assert!(!keeps_half_output_room(input + window / 32, window));

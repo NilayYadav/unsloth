@@ -79,18 +79,16 @@ fn fit_request_output_budget(
     true
 }
 
-/// A reply shorter than this cannot carry a tool call or an answer.
-const MIN_REPLY_TOKENS: u64 = 1_024;
-
-/// Tokens the input must give up so that the smallest useful reply fits: an
-/// eighth of the window, at most `MIN_REPLY_TOKENS`.
+/// Tokens the input must give up so that the smallest useful reply fits.
 fn missing_reply_tokens(input_tokens: u64, context_window: u64) -> u64 {
     if context_window == 0 {
         return 0;
     }
     input_tokens
         .saturating_add(context_safety_tokens(context_window))
-        .saturating_add((context_window / 8).min(MIN_REPLY_TOKENS))
+        .saturating_add(crate::history_compression::smallest_reply_tokens(
+            context_window,
+        ))
         .saturating_sub(context_window)
 }
 
