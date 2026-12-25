@@ -1,0 +1,8 @@
+tests/test_lora_gguf_fused_base.py
+tests/test_lora_gguf_hf_fused.py
+tests/test_merge_keeps_lora.py
+tests/test_nemochonk_gguf_requires_transformers.py
+tests/test_nf4_cached_addmm_dtype.py
+tests/test_nf4_hybrid_experts_only.py
+tests/test_offload_auto_decoded_gguf_head.py
+tests/test_offload_auto_trainer_batch.py

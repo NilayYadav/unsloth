@@ -1,0 +1,11 @@
+tests/saving/test_gguf_disk_preflight.py
+tests/saving/test_save_method_lora_routing.py
+tests/test_block_swap_auto_multi_gpu.py
+tests/test_cp_low_precision_gloo.py
+tests/test_cpu_gguf_repo_without_gguf_file.py
+tests/test_cpu_gguf_tokenizer_overrides.py
+tests/test_cpu_load_keeps_cpu_trainers.py
+tests/test_cpu_load_without_triton.py
+tests/test_decode_graphs_packed_classifier.py
+tests/test_deepseek_v41_lora_coverage.py
+tests/test_deepseek_v41_lora_gguf.py

@@ -1,0 +1,11 @@
+tests/test_offload_tail_bound_methods.py
+tests/test_optimized_precision_conflicts.py
+tests/test_packed_base_weight_dtype.py
+tests/test_packed_modules_to_save.py
+tests/test_packed_peft_weight_metadata.py
+tests/test_pp_gguf_stage_load_gloo.py
+tests/test_save_gguf_offloaded_blocks.py
+tests/test_transformers_min_version_message.py
+tests/test_trl_async_distillation_patch.py
+tests/test_vllm_sync_gguf_packed_base.py
+tests/test_vllm_sync_gguf_packed_experts.py
