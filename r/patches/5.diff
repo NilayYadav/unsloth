@@ -17,6 +17,22 @@ index b87dab2cc1..50507bb98d 100644
      request.presentation = tool.presentation(&executed_input);
      finish_tool_execution(request, executed_input, result, start)
  }
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_output/artifacts.rs b/mimir/crates/mimir-agent/src/runner/tool_output/artifacts.rs
+index 37d4049de9..e7a2406dc0 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_output/artifacts.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_output/artifacts.rs
+@@ -444,10 +444,7 @@ pub(super) fn runtime_artifact_hint_at_root(
+ ) -> Option<String> {
+     let verified = verified_artifact(root, artifact)?;
+     Some(format!(
+-        "Full raw tool output artifact: `{}` (sha256 `{}`, {} bytes). Recovery: use `read_file` with the absolute path `{}` and a bounded line range, or `search_contents_by_grep` with that path for targeted details.",
+-        artifact.path,
+-        artifact.sha256,
+-        artifact.bytes,
++        "The whole output is in `{}`. To find the lines you need, use `search_contents_by_grep` with this file as `path`, or `read_file` with a line range.",
+         verified.path.display()
+     ))
+ }
 diff --git a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
 index 2d616485e4..6f20babe35 100644
 --- a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
@@ -71,10 +87,10 @@ index 2d616485e4..6f20babe35 100644
      raw: &str,
      artifact: RawOutputArtifact,
 diff --git a/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs b/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
-index 5fce312193..e8c008e2cd 100644
+index 5fce312193..9d6be222ca 100644
 --- a/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
 +++ b/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
-@@ -3696,6 +3696,70 @@ mod tests {
+@@ -3696,6 +3696,97 @@ mod tests {
              .expect("released nested publication must not block cleanup");
      }
  
@@ -139,6 +155,33 @@ index 5fce312193..e8c008e2cd 100644
 +            );
 +            assert_eq!(finished.result.contains("token=abc"), !rewrites);
 +            assert!(finished.model_result.contains("lines omitted"));
++
++            let mut sent = [mimir_types::Message::tool_result_with_details(
++                "call",
++                "Shortening",
++                mimir_types::ToolResultContent::Text(finished.model_result.clone()),
++                false,
++                finished.details.clone(),
++            )];
++            crate::runner::tool_output::hydrate_artifact_recovery_paths_from_filesystem(
++                &mut sent,
++                Some(
++                    &crate::runner::tool_output::open_artifact_filesystem(&root, "shortened")
++                        .unwrap(),
++                ),
++            );
++            let sent = sent[0].as_tool_result().unwrap().display_content_text();
++            assert_eq!(
++                sent.contains("search_contents_by_grep"),
++                !rewrites,
++                "{sent}"
++            );
++            assert_eq!(
++                sent.matches("tool-output").count(),
++                usize::from(!rewrites),
++                "{sent}"
++            );
++            assert!(!sent.contains("sha256"), "{sent}");
 +        }
 +    }
 +

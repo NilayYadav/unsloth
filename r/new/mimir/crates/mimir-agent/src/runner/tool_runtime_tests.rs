@@ -3757,6 +3757,33 @@ mod tests {
             );
             assert_eq!(finished.result.contains("token=abc"), !rewrites);
             assert!(finished.model_result.contains("lines omitted"));
+
+            let mut sent = [mimir_types::Message::tool_result_with_details(
+                "call",
+                "Shortening",
+                mimir_types::ToolResultContent::Text(finished.model_result.clone()),
+                false,
+                finished.details.clone(),
+            )];
+            crate::runner::tool_output::hydrate_artifact_recovery_paths_from_filesystem(
+                &mut sent,
+                Some(
+                    &crate::runner::tool_output::open_artifact_filesystem(&root, "shortened")
+                        .unwrap(),
+                ),
+            );
+            let sent = sent[0].as_tool_result().unwrap().display_content_text();
+            assert_eq!(
+                sent.contains("search_contents_by_grep"),
+                !rewrites,
+                "{sent}"
+            );
+            assert_eq!(
+                sent.matches("tool-output").count(),
+                usize::from(!rewrites),
+                "{sent}"
+            );
+            assert!(!sent.contains("sha256"), "{sent}");
         }
     }
 

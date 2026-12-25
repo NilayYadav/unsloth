@@ -444,10 +444,7 @@ pub(super) fn runtime_artifact_hint_at_root(
 ) -> Option<String> {
     let verified = verified_artifact(root, artifact)?;
     Some(format!(
-        "Full raw tool output artifact: `{}` (sha256 `{}`, {} bytes). Recovery: use `read_file` with the absolute path `{}` and a bounded line range, or `search_contents_by_grep` with that path for targeted details.",
-        artifact.path,
-        artifact.sha256,
-        artifact.bytes,
+        "The whole output is in `{}`. To find the lines you need, use `search_contents_by_grep` with this file as `path`, or `read_file` with a line range.",
         verified.path.display()
     ))
 }
