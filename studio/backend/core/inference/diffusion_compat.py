@@ -329,17 +329,23 @@ def klein_base_for_pick(
     repo_id: str,
     gguf_filename: Optional[str],
     hf_token: Optional[str] = None,
+    *,
+    allow_network: bool = True,
 ) -> str:
     """``base``, or the klein base of the file's own width: fine-tunes of the 9B rarely say 9B in their name."""
     if getattr(fam, "name", None) != "flux.2-klein" or not gguf_filename:
         return base
-    want = flux2_base_inner_dim(base)
-    got = flux2_inner_dim_for_pick(repo_id, gguf_filename, hf_token) if want else None
+    want = flux2_base_inner_dim(base or fam.base_repo)
+    if want is None:
+        return base
+    got = flux2_inner_dim_for_pick(repo_id, gguf_filename, hf_token, allow_network = allow_network)
+    if got not in (None, want) and allow_network:
+        got = _revalidated_inner_dim(repo_id, gguf_filename, hf_token, got)
     if got in (None, want):
         return base
     fits = [b for b in (fam.base_repo, *fam.named_variant_bases) if flux2_base_inner_dim(b) == got]
     leaf = Path(str(gguf_filename)).name.lower()
-    undistilled = "klein-base" in base.lower() or "base" in re.split(r"[^a-z0-9]+", leaf)
+    undistilled = "klein-base" in (base or "").lower() or "base" in re.split(r"[^a-z0-9]+", leaf)
     return next((b for b in fits if ("klein-base" in b.lower()) == undistilled), base)
 
 
