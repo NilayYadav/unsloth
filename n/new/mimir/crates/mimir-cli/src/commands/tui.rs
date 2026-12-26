@@ -412,6 +412,13 @@ impl CommandPalette {
         filtered_commands(&self.snapshot, &self.filter.text(), self.busy)
     }
 
+    /// Whether what was typed names only commands that need the turn to be over.
+    pub fn waits_for_idle(&self) -> bool {
+        self.busy
+            && self.filtered_commands().is_empty()
+            && !filtered_commands(&self.snapshot, &self.filter.text(), false).is_empty()
+    }
+
     pub fn selected_command(&self) -> Option<CommandItem> {
         if self.withdrawn.is_some() {
             return None;
@@ -550,6 +557,19 @@ fn command_match_rank(command: &CommandItem, needle: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_that_needs_an_idle_session_is_not_called_unknown() {
+        let registry = HumanCommandRegistry::new();
+        register_test_tui_commands(&registry);
+        let mut menu = CommandPalette::inline(registry.snapshot());
+        menu.filter.insert_str("model");
+        assert!(!menu.waits_for_idle());
+        menu.set_busy(true);
+        assert!(menu.waits_for_idle());
+        menu.filter.insert_str("nonsense");
+        assert!(!menu.waits_for_idle());
+    }
 
     #[test]
     fn ps_stays_available_while_a_turn_runs() {

@@ -133,6 +133,7 @@ pub(super) fn render_command_menu(
     let list_area = menu_area;
     let command_lines = command_lines(
         &filtered_commands,
+        commands.waits_for_idle(),
         selectable_row_width(list_area.width, COMMAND_HIGHLIGHT_SYMBOL),
         app_bg(),
     );
@@ -155,13 +156,19 @@ fn command_menu_rows(command_count: usize, available_rows: u16) -> u16 {
     row_count.min(COMMAND_MENU_MAX_ROWS).min(available_rows)
 }
 
-fn command_lines(commands: &[CommandItem], row_width: u16, bg: Color) -> Vec<Line<'static>> {
+fn command_lines(
+    commands: &[CommandItem],
+    waits_for_idle: bool,
+    row_width: u16,
+    bg: Color,
+) -> Vec<Line<'static>> {
     if commands.is_empty() {
-        return vec![empty_command_line(
-            "No commands found; / alone lists them",
-            row_width,
-            bg,
-        )];
+        let message = if waits_for_idle {
+            "Not while a turn is running; Esc interrupts it"
+        } else {
+            "No commands found; / alone lists them"
+        };
+        return vec![empty_command_line(message, row_width, bg)];
     }
 
     let name_width = inline_name_width(commands);

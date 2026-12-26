@@ -597,7 +597,6 @@ impl SessionController {
         answered
     }
 
-    #[cfg(test)]
     pub(crate) fn context_window(&self) -> u64 {
         self.context_window
             .load(std::sync::atomic::Ordering::Acquire)
