@@ -438,13 +438,16 @@ pub(super) fn checkpoint_artifacts_from_details(
         .unwrap_or_default()
 }
 
+/// Starts the line that names the file with the whole output.
+pub(super) const SAVED_OUTPUT_HINT: &str = "The whole output is in `";
+
 pub(super) fn runtime_artifact_hint_at_root(
     root: &ContainedDir,
     artifact: &RawOutputArtifact,
 ) -> Option<String> {
     let verified = verified_artifact(root, artifact)?;
     Some(format!(
-        "The whole output is in `{}`. To find the lines you need, use `search_contents_by_grep` with this file as `path`, or `read_file` with a line range.",
+        "{SAVED_OUTPUT_HINT}{}`. To find the lines you need, use `search_contents_by_grep` with this file as `path`, or `read_file` with a line range.",
         verified.path.display()
     ))
 }

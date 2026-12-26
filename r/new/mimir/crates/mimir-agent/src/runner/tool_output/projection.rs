@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use super::{TOOL_OUTPUT_PROJECTION_DETAILS_KEY, usize_to_u64};
 
 use super::artifacts::{
-    RawOutputArtifact, VerifiedArtifact, artifact_hint, checkpoint_artifacts_from_details,
-    runtime_artifact_hint_at_root, verified_artifact, write_raw_output_artifact_with_runtime,
+    RawOutputArtifact, SAVED_OUTPUT_HINT, VerifiedArtifact, artifact_hint,
+    checkpoint_artifacts_from_details, runtime_artifact_hint_at_root, verified_artifact,
+    write_raw_output_artifact_with_runtime,
 };
 use super::retention::{ToolRetentionFacts, retention_facts};
 use crate::{ArtifactFilesystem, ToolExecutionRuntime};
@@ -529,9 +530,33 @@ fn read_on_note(shown: &str, cut: &str) -> Option<String> {
     Some(note)
 }
 
+/// An output saved to a file, and the line that names the file.
+fn split_saved_output_hint(text: &str) -> Option<(&str, &str)> {
+    let at = text.rfind(SAVED_OUTPUT_HINT)?;
+    let (output, hint) = text.split_at(at);
+    (!hint.contains('\n') && (output.is_empty() || output.ends_with("\n\n")))
+        .then(|| (output.trim_end(), hint))
+}
+
+/// The first and the last lines of an output, as an error is often at its end.
+fn both_ends(output: &str, savings: usize) -> Option<String> {
+    const GAP: &str = "[... lines not shown ...]";
+    const SMALLEST: usize = 400;
+    let keep = output.len().saturating_sub(savings + GAP.len() + 2);
+    if keep < SMALLEST {
+        return None;
+    }
+    let head = &output[..output.floor_char_boundary(keep / 2)];
+    let head = head.rfind('\n').map_or(head, |end| &head[..end]);
+    let tail = &output[output.ceil_char_boundary(output.len() - keep / 2)..];
+    let tail = tail.find('\n').map_or(tail, |end| &tail[end + 1..]);
+    Some(format!("{head}\n{GAP}\n{tail}"))
+}
+
 /// Last resort when a request still exceeds the window after checkpointing:
-/// shortens the oldest text tool output to its first lines plus a note. Only
-/// this request changes; history keeps the full output.
+/// shortens the oldest text tool output to its first lines plus a note, or to
+/// both ends when a file holds the whole output. Only this request changes;
+/// history keeps the full output.
 pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
     messages: &mut [mimir_types::Message],
     required_tokens: u64,
@@ -549,6 +574,32 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
         let required_savings_bytes = required_tokens
             .saturating_mul(text.len())
             .div_ceil(tokens.unwrap_or(usize::MAX).max(1));
+        let shortened = |text: &mut String, shorter: String| {
+            let reduction = OutputReduction::new(
+                OutputReductionKind::GenericExcerpt,
+                "request-pressure-clear",
+                "assembled request still exceeded context after checkpoint recovery",
+                text.len(),
+                shorter.len(),
+                true,
+            );
+            *text = shorter;
+            crate::events::ToolResultCompaction::from_reduction(
+                &result.tool_call_id,
+                &result.tool_name,
+                "tool_output",
+                &reduction,
+                None,
+            )
+        };
+        if let Some((output, hint)) = split_saved_output_hint(text) {
+            if output.is_empty() {
+                continue;
+            }
+            let shorter = both_ends(output, required_savings_bytes)
+                .map_or_else(|| hint.to_string(), |ends| format!("{ends}\n\n{hint}"));
+            return Some(shortened(text, shorter));
+        }
         if text.ends_with(CLEARED_OUTPUT_NOTE) || text.len() <= CLEARED_OUTPUT_NOTE.len() * 2 {
             continue;
         }
@@ -579,22 +630,7 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
         } else {
             format!("{head}\n{note}")
         };
-        let reduction = OutputReduction::new(
-            OutputReductionKind::GenericExcerpt,
-            "request-pressure-clear",
-            "assembled request still exceeded context after checkpoint recovery",
-            text.len(),
-            replacement.len(),
-            true,
-        );
-        *text = replacement;
-        return Some(crate::events::ToolResultCompaction::from_reduction(
-            &result.tool_call_id,
-            &result.tool_name,
-            "tool_output",
-            &reduction,
-            None,
-        ));
+        return Some(shortened(text, replacement));
     }
     None
 }
@@ -794,7 +830,9 @@ fn byte_index_after_chars(content: &str, chars: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_on_note, shorten_oldest_reply_for_pressure};
+    use super::{
+        clear_oldest_tool_output_for_pressure, read_on_note, shorten_oldest_reply_for_pressure,
+    };
     use mimir_types::{ContentBlock, Message, ProviderMetadata, ThinkingKind};
 
     #[test]
@@ -828,6 +866,27 @@ mod tests {
         let last = messages[3].model_text();
         assert!(last.starts_with("[...] ") && last.ends_with("the end"));
         assert!(last.len() < 1_100, "{}", last.len());
+    }
+
+    #[test]
+    fn a_saved_output_keeps_both_ends_and_its_file() {
+        let log = (0..500)
+            .map(|step| format!("step {step} ok\n"))
+            .collect::<String>();
+        let hint = "The whole output is in `/tmp/out.txt`. To find the lines you need, search.";
+        let output = format!("{log}build finished with 1 failed step\n\n{hint}");
+        let mut messages = vec![Message::tool_result("call", "shell", output, false)];
+        let text = |messages: &[Message]| messages[0].model_text();
+
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 1_000).is_some());
+        let shown = text(&messages);
+        assert!(shown.starts_with("step 0 ok\n"), "{shown}");
+        assert!(shown.contains("\n[... lines not shown ...]\nstep "));
+        assert!(shown.ends_with(&format!("build finished with 1 failed step\n\n{hint}")));
+
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000).is_some());
+        assert_eq!(text(&messages), hint);
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000).is_none());
     }
 
     #[test]
