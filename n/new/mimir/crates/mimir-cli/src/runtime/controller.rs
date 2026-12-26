@@ -230,8 +230,6 @@ pub(crate) struct SessionController {
     tool_output_artifact_dir: Option<std::path::PathBuf>,
     supports_images: std::sync::atomic::AtomicBool,
     context_window: std::sync::atomic::AtomicU64,
-    /// The provider whose server answered in this session.
-    answered_provider: StdMutex<Option<String>>,
     presentation: StdMutex<Arc<SessionPresentation>>,
     stream_control: StdMutex<Option<mimir_agent::AgentStreamControl>>,
     user_requests: StdMutex<mimir_tools::ask_user::UserRequests>,
@@ -445,7 +443,6 @@ impl SessionController {
             tool_output_artifact_dir,
             supports_images,
             context_window,
-            answered_provider: StdMutex::new(None),
             presentation,
             stream_control: StdMutex::new(None),
             user_requests: StdMutex::new(user_requests),

@@ -33,19 +33,14 @@ impl SessionController {
         token: &CancellationToken,
         remaining: Option<Duration>,
     ) {
+        if self.context_window() != 0 {
+            return;
+        }
         let configuration = self.configuration();
         let selected = &configuration.selected;
         let Some((provider, model)) = selected.provider.clone().zip(selected.model.clone()) else {
             return;
         };
-        let answered = self
-            .answered_provider
-            .lock()
-            .expect("answered provider mutex poisoned")
-            .clone();
-        if answered.as_deref() == Some(provider.as_str()) {
-            return;
-        }
         let (credentials, _) = self.runtime.config_store().load_auth();
         let deadline =
             tokio::time::Instant::now() + remaining.unwrap_or(LOADING_LIMIT).min(LOADING_LIMIT);
@@ -64,15 +59,8 @@ impl SessionController {
                     }
                 }
                 LocalServer::Ready { window } => {
-                    let known = self.context_window() != 0;
-                    if window.is_some() && !known {
+                    if window.is_some() {
                         self.refresh_capabilities();
-                    }
-                    if window.is_some() || known {
-                        *self
-                            .answered_provider
-                            .lock()
-                            .expect("answered provider mutex poisoned") = Some(provider);
                     }
                     return;
                 }

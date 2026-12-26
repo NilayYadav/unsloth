@@ -196,6 +196,10 @@ impl PartialEq for SessionModelCatalog {
 
 /// Session storage settings for a Mimir launch.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag records an independent setting"
+)]
 pub struct SessionConfig {
     pub id: String,
     pub dir: PathBuf,

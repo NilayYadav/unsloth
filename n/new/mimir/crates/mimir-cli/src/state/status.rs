@@ -58,11 +58,12 @@ impl StatusState {
         now: Instant,
     ) {
         self.items = items;
-        self.left_open = false;
         if self.parent_execution_active {
             self.refresh_active_task(input_tokens, output_tokens, now);
         } else {
             self.active_task = None;
+            // The session's state is applied once more after the turn.
+            self.leave_open();
         }
     }
 

@@ -808,7 +808,9 @@ async fn read_local_context_window(
         {
             session_config.thinking_switch = Some((provider_id.into(), model_id.into()));
             // Without a choice of the person the server's default holds.
-            model.thinking_toggle = session_config.thinking_chosen;
+            if session_config.thinking_chosen {
+                enable_thinking_toggle(model);
+            }
         }
         if window.is_some() || model.thinking_toggle {
             if window.is_some() {
@@ -855,11 +857,19 @@ pub(crate) fn use_thinking_switch(session_config: &mut crate::session::SessionCo
         return;
     };
     for model in Arc::make_mut(&mut provider.models) {
-        model.thinking_toggle |= model.id == model_id;
+        if model.id == model_id {
+            enable_thinking_toggle(model);
+        }
     }
     session_config
         .custom_providers
         .insert(provider_id, provider);
+}
+
+fn enable_thinking_toggle(model: &mut mimir_provider::registry::ModelSpec) {
+    model.thinking_toggle = true;
+    // Requests carry a thinking option only for a model that can think.
+    model.capabilities.thinking = true;
 }
 
 fn listed_model<'a>(listed: &'a [DiscoveredModel], wire_id: &str) -> Option<&'a DiscoveredModel> {
