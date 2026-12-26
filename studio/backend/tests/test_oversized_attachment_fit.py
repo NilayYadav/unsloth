@@ -257,8 +257,14 @@ REQUEST_EDITS_NOTE = (
 
 def test_an_earlier_oversized_project_file_still_names_the_file_to_edit():
     for reader, edit in (
-        ("", '; only when the user asks to change this file, edit "docs/notes.txt" in the project; a new version gets its own file'),
-        ("; fitz.open(path)", '; only when the user asks to change this file, save your change to "a.pptx"; a new version gets its own file'),
+        (
+            "",
+            '; only when the user asks to change this file, edit "docs/notes.txt" in the project; a new version gets its own file',
+        ),
+        (
+            "; fitz.open(path)",
+            '; only when the user asks to change this file, save your change to "a.pptx"; a new version gets its own file',
+        ),
         ("", REQUEST_EDITS_NOTE),
     ):
         marker = note().replace("]\n", f"{reader}{edit}]\n")
