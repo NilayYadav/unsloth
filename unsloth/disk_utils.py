@@ -16,7 +16,35 @@ __all__ = [
     "estimate_gguf_export_bytes",
     "kaggle_tmp_redirect",
     "HAS_ZOO_DISK_UTILS",
+    "gguf_folder_name",
 ]
+
+# Names Windows keeps for devices, with or without an extension.
+_WINDOWS_DEVICES = ("CON", "PRN", "AUX", "NUL") + tuple(
+    f"{port}{number}" for port in ("COM", "LPT") for number in range(1, 10)
+)
+
+
+def gguf_folder_name(name):
+    """The repo or model name as one safe folder name: llama.cpp's converters read general.name from the folder."""
+    import re
+
+    base = re.sub(
+        r'[\x00-\x1f<>:"|?*]', "-", str(name).replace("\\", "/").rstrip("/").split("/")[-1]
+    )
+    # Windows paths end at 260 characters, other systems' names (plus "_gguf") at 255 bytes.
+    base = (
+        base[:50]
+        if os.name == "nt"
+        else base.encode("utf-8", "ignore")[:200].decode("utf-8", "ignore")
+    )
+    base = base.strip().rstrip(". ")
+    if not base:  # also "." and ".."
+        base = "model"
+    if base.split(".")[0].rstrip().upper() in _WINDOWS_DEVICES:
+        base = f"{base.split('.')[0].rstrip()}-model"
+    return base
+
 
 try:
     from unsloth_zoo.disk_utils import (
