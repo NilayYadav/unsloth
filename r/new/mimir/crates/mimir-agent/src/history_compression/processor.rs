@@ -389,9 +389,16 @@ async fn prepare_active_checkpoint(
                 .last()
                 .map(|(start, end)| &carried[*start..=*end])
         });
-    let unseen = cut != ActiveCut::Refused && !raw_rounds.is_empty();
-    let keep_newest =
-        unseen || newest_round.is_some_and(|round| recent_round_fits(round, context_window));
+    // A reply cut at the end of the window already answered the round before it.
+    let replied = raw_rounds.last().is_some_and(|(_, end)| {
+        raw_entries[*end + 1..]
+            .iter()
+            .any(|entry| matches!(entry.message(), Message::Assistant(_)))
+    });
+    let unseen = cut != ActiveCut::Refused && !raw_rounds.is_empty() && !replied;
+    let keep_newest = unseen
+        || ((cut == ActiveCut::Proactive || !replied)
+            && newest_round.is_some_and(|round| recent_round_fits(round, context_window)));
     let kept_carried_round = carried_rounds
         .last()
         .copied()
@@ -4958,6 +4965,42 @@ mod tests {
         .await
         .expect("floor-gated active checkpoint preparation should succeed");
         assert!(proactive.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_round_the_model_replied_to_folds_when_there_is_no_room() {
+        // One round since the last checkpoint, then a reply cut at the end of
+        // the window: with the round kept nothing was left to fold, and the
+        // run ended.
+        let mut entries = vec![projected_message("task", Message::user("active task"))];
+        append_large_tool_rounds(&mut entries, 0..1, "seen output");
+        for replied in [false, true] {
+            if replied {
+                entries.push(projected_message(
+                    "cut",
+                    Message::assistant("Now I see that"),
+                ));
+            }
+            let (summary, _) = summary_capture(Duration::ZERO, "");
+            let prepared = prepare_active_checkpoint(
+                active_snapshot("replied-round", entries.clone()),
+                &summary,
+                &test_cancellation(),
+                None,
+                ActiveCut::Pressed,
+                8_192,
+            )
+            .await
+            .expect("active checkpoint preparation should succeed");
+            assert_eq!(prepared.is_some(), replied);
+            if let Some(prepared) = prepared {
+                let kept = prepared.observation_messages;
+                assert!(
+                    matches!(kept.as_slice(), [Message::Assistant(_)]),
+                    "{kept:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
