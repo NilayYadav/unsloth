@@ -1,4 +1,4 @@
-commit 50f8ca281b81f215a2602eb9f7b995ffc4d3a3ab
+commit be211ba271c97d73a06c107084b6f6ca54f7b6d5
 Author: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
 Date:   Sat Dec 26 00:09:23 2026 -0800
 
@@ -31,7 +31,7 @@ index e7a2406dc0..124844a02e 100644
      ))
  }
 diff --git a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
-index 87e854198f..7a7930390a 100644
+index 87e854198f..ce949fa5c6 100644
 --- a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
 +++ b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
 @@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
@@ -46,7 +46,7 @@ index 87e854198f..7a7930390a 100644
  };
  use super::retention::{ToolRetentionFacts, retention_facts};
  use crate::{ArtifactFilesystem, ToolExecutionRuntime};
-@@ -529,9 +530,33 @@ fn read_on_note(shown: &str, cut: &str) -> Option<String> {
+@@ -529,9 +530,36 @@ fn read_on_note(shown: &str, cut: &str) -> Option<String> {
      Some(note)
  }
  
@@ -62,7 +62,10 @@ index 87e854198f..7a7930390a 100644
 +fn both_ends(output: &str, savings: usize) -> Option<String> {
 +    const GAP: &str = "[... lines not shown ...]";
 +    const SMALLEST: usize = 400;
-+    let keep = output.len().saturating_sub(savings + GAP.len() + 2);
++    let keep = output
++        .len()
++        .saturating_sub(savings)
++        .saturating_sub(GAP.len() + 2);
 +    if keep < SMALLEST {
 +        return None;
 +    }
@@ -82,7 +85,7 @@ index 87e854198f..7a7930390a 100644
  pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
      messages: &mut [mimir_types::Message],
      required_tokens: u64,
-@@ -549,6 +574,32 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
+@@ -549,6 +577,32 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
          let required_savings_bytes = required_tokens
              .saturating_mul(text.len())
              .div_ceil(tokens.unwrap_or(usize::MAX).max(1));
@@ -115,7 +118,7 @@ index 87e854198f..7a7930390a 100644
          if text.ends_with(CLEARED_OUTPUT_NOTE) || text.len() <= CLEARED_OUTPUT_NOTE.len() * 2 {
              continue;
          }
-@@ -579,22 +630,7 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
+@@ -579,22 +633,7 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
          } else {
              format!("{head}\n{note}")
          };
@@ -139,7 +142,7 @@ index 87e854198f..7a7930390a 100644
      }
      None
  }
-@@ -794,7 +830,9 @@ fn byte_index_after_chars(content: &str, chars: usize) -> usize {
+@@ -794,7 +833,9 @@ fn byte_index_after_chars(content: &str, chars: usize) -> usize {
  
  #[cfg(test)]
  mod tests {
@@ -150,7 +153,7 @@ index 87e854198f..7a7930390a 100644
      use mimir_types::{ContentBlock, Message, ProviderMetadata, ThinkingKind};
  
      #[test]
-@@ -830,6 +868,27 @@ mod tests {
+@@ -830,6 +871,27 @@ mod tests {
          assert!(last.len() < 1_100, "{}", last.len());
      }
  

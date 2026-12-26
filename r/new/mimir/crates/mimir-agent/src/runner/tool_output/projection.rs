@@ -542,7 +542,10 @@ fn split_saved_output_hint(text: &str) -> Option<(&str, &str)> {
 fn both_ends(output: &str, savings: usize) -> Option<String> {
     const GAP: &str = "[... lines not shown ...]";
     const SMALLEST: usize = 400;
-    let keep = output.len().saturating_sub(savings + GAP.len() + 2);
+    let keep = output
+        .len()
+        .saturating_sub(savings)
+        .saturating_sub(GAP.len() + 2);
     if keep < SMALLEST {
         return None;
     }
