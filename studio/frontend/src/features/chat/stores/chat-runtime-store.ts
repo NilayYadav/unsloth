@@ -1342,6 +1342,13 @@ function keepsStoredValueUnderConstraint(
   );
 }
 
+function thinkingUnderConstraint(): boolean | undefined {
+  if (!constraintSuppressedThreadFields.has("reasoningEnabled") || explicitlyEditedThreadFields.has("reasoningEnabled")) {
+    return undefined;
+  }
+  return activeThreadScopedSettings?.reasoningEnabled ?? globalThreadScopedDefaults?.reasoningEnabled;
+}
+
 /** A per-model effort pin shows in the store but belongs to the model, not the chat. */
 function pinOwnsLiveReasoningEffort(state: ChatRuntimeStore): boolean {
   return (
@@ -1796,6 +1803,8 @@ function restoreChatOwnedValues(
   }
   if (keepsStoredValueUnderConstraint("reasoningEnabled", threadId, settings)) {
     settings.reasoningEnabled = activeThreadScopedSettings?.reasoningEnabled;
+  } else if (threadId === threadScopedSettingsThreadId) {
+    settings.reasoningEnabled = thinkingUnderConstraint() ?? settings.reasoningEnabled;
   }
   if (keepsStoredValueUnderConstraint("toolsEnabled", threadId, settings)) {
     settings.toolsEnabled = activeThreadScopedSettings?.toolsEnabled;
@@ -6448,8 +6457,15 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>(withPillsPausedForRe
       const restoredParams = checkpointChanged
         ? restoreThreadScopedParams(nextParams)
         : nextParams;
+      // Kimi's limit ends with Kimi; an untracked change is a background load that puts the model back.
+      const ownThinking =
+        checkpointChanged && options?.trackQueuedSettings !== false && !isKimiCheckpoint(modelId)
+          ? thinkingUnderConstraint()
+          : undefined;
+      if (ownThinking !== undefined) constraintSuppressedThreadFields.delete("reasoningEnabled");
       return {
         params: restoredParams,
+        ...(ownThinking === undefined ? {} : { reasoningEnabled: ownThinking }),
         ...deferred?.policy,
         failedModelLoad: null,
         loadingModelPick:
@@ -6788,6 +6804,7 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>(withPillsPausedForRe
           target.toolsEnabled = false;
         } else {
           applied.reasoningEnabled = false;
+          if (threadId !== null) constraintSuppressedThreadFields.add("reasoningEnabled");
           if (state.reasoningEnabled || target.reasoningEnabled) target.reasoningEnabled = false;
         }
       }
