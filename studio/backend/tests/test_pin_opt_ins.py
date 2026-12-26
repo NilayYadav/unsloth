@@ -68,7 +68,7 @@ ALL = (
     "LLAMA_MOE_PROMPT_CHAIN",
     "LLAMA_MOE_EXPERTS_AT",
     "LLAMA_MOE_EXPERTS_AT",
-    "LLAMA_MOE_PROMPT_CHAIN",  # Windows, RTX 50
+    "LLAMA_MOE_PROMPT_CHAIN",
     "LLAMA_MOE_EXPERTS_AT",
     # 16 GB Gemma 4 on ROCm, beside a user's LLAMA_KV_LEND
     "LLAMA_KV_LEND_CARRY",
@@ -2832,8 +2832,8 @@ def test_launches_get_the_room_for_the_prompt_switches_on_rtx_40(
 def test_prompt_switches_on_windows_only_for_the_timed_16_gb_launch(tmp_path, linux, monkeypatch):
     both = {CHAIN: "1", EXPERTS_AT: "1"}
     iq3 = [*_from_ram("1024", IQ3_GGUF), *DFLASH]
-    timed = {"sm": 120, "free": (15754,), "link_gbps": 15.752}  # PCIe 4 x8
-    assert _prompt_switches(tmp_path, iq3, **timed) == {}  # Linux
+    timed = {"sm": 120, "free": (15754,), "link_gbps": 15.752}
+    assert _prompt_switches(tmp_path, iq3, **timed) == {}
     monkeypatch.setattr(sys, "platform", "win32")
     assert _prompt_switches(tmp_path, iq3, **timed) == both
     for args in (
@@ -2852,7 +2852,7 @@ def test_prompt_switches_on_windows_only_for_the_timed_16_gb_launch(tmp_path, li
         {"arch": "gemma4"},
         {"backend": "rocm"},
         {"n_gpus": 2},
-        {"link_gbps": 7.88},  # PCIe 3 x8
+        {"link_gbps": 7.88},
         {"link_gbps": None},
         {"env": {"LLAMA_KV_LEND": "8192"}},
         {"env": {CHAIN: "0"}},
@@ -2871,7 +2871,7 @@ def test_prompt_switches_on_windows_only_for_the_timed_16_gb_launch(tmp_path, li
         ((0,), True, {0: 120}, {0: 15.752}, True),
         ((0,), True, {0: 120}, {0: 7.88}, False),
         ((0,), True, {0: 120}, {}, False),
-        ((0,), True, {0: 120, 1: 120}, {1: 31.5}, False),  # this card's link is unreadable
+        ((0,), True, {0: 120, 1: 120}, {1: 31.5}, False),
         ((1,), True, {0: 120, 1: 120}, {0: 7.88, 1: 31.5}, True),
         ((0,), False, {0: 120}, {0: 31.5}, True),
         ((0,), False, {0: 120, 1: 120}, {1: 31.5}, False),

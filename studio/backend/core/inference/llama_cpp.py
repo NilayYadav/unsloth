@@ -15438,7 +15438,6 @@ class _PinOptIn:
     markers: tuple = ()
     hip_archs: frozenset = frozenset()
     cuda_sms: frozenset = frozenset()
-    # GB/s of the card's PCIe link; an unknown link counts as slow, =on lifts it
     min_link_gbps: Optional[float] = None
     # byte strings none of the globs libraries may contain; =on never lifts it
     absent: tuple = ()
@@ -16626,7 +16625,7 @@ def _prompts_from_ram_with_room(cmd: Sequence[str], env: Mapping[str, str]) -> b
         return False
 
 
-_PCIE_4_X8_GBPS = 15.7  # also PCIe 3 x16
+_PCIE_4_X8_GBPS = 15.7
 
 
 def _x86_64_windows() -> bool:
@@ -16634,7 +16633,7 @@ def _x86_64_windows() -> bool:
 
 
 def _qwen4_iq3_16gb_prompts(cmd: Sequence[str], env: Mapping[str, str]) -> bool:
-    """The one Windows launch these were timed on. UD-Q4_K_XL there missed a limit of the test."""
+    """The one launch these were timed on; UD-Q4_K_XL there missed a limit of the test."""
     model = os.path.basename(_last_flag_value(cmd, frozenset({"-m", "--model"})) or "").lower()
     return (
         model.startswith(_QWEN4_LONG_CTX_QUANTS[1])
