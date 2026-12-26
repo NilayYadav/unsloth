@@ -1,0 +1,3 @@
+tests/test_gguf_refused_cached_load.py
+tests/test_pin_opt_ins.py
+tests/test_cache_fit_target.py
