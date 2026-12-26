@@ -4,9 +4,12 @@
 """llama.cpp's converters take general.name from the folder they read, so no export may hand them a temporary name."""
 
 import contextlib
+import importlib.util
 import json
 import os
+import sys
 import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import huggingface_hub
@@ -287,3 +290,28 @@ def test_decision_push_and_save_use_the_repo_and_the_folder_name(monkeypatch, te
     gguf.push_to_hub_gguf(model, REPO)
     assert [(os.path.basename(folder), there) for folder, there in converted] == [(NAME, True)]
     assert os.listdir(temp) == []
+
+
+def test_mac_decision_save_merges_into_a_folder_with_the_save_folders_name(monkeypatch, tmp_path):
+    # By path, as unsloth/__init__.py loads it on Apple Silicon.
+    monkeypatch.delitem(sys.modules, "unsloth._decision_common", raising = False)
+    path = Path(__file__).resolve().parents[2] / "unsloth" / "models" / "decision_mlx.py"
+    spec = importlib.util.spec_from_file_location("_decision_mlx_under_test", path)
+    mlx = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mlx)
+    gguf = mlx._decision_gguf()
+    monkeypatch.setattr(mlx, "_decision_gguf", lambda: gguf)
+    monkeypatch.setattr(gguf, "_converter_dir", lambda *args: None)
+    seen = []
+    monkeypatch.setattr(
+        gguf, "export_decision_gguf", lambda folder, *args, **kwargs: seen.append(Path(folder))
+    )
+
+    def merge(folder, tokenizer):
+        (Path(folder) / "config.json").write_text("{}")
+
+    target = tmp_path / NAME
+    mlx._decision_save_gguf(SimpleNamespace(save_pretrained_merged = merge), target)
+    assert seen[0].name == NAME and seen[0].parent.parent == target
+    assert seen[0].parent.name.startswith(".unsloth-merged-")
+    assert os.listdir(target) == []
