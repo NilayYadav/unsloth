@@ -12,7 +12,8 @@ REDACTED = "<redacted>"
 # Keep masking malformed passwords with raw ? or #, but spare host:port and IPv6 queries.
 _RAW_PASSWORD = r"(?!\[)[^/\s:@?#]*:(?!\d*[?#])[^/\s@]+"
 _URL_LOGIN = re.compile(
-    rf"""((?:(?<!\\)\\*['"][\w+.-]+)?://)((?:[^/\s?#]+|{_RAW_PASSWORD})@)([^/\s?#@,;|&'"\\}}\]]*)"""
+    r"""((?:(?:(?<!\\)\\*['"]|[?&][\w.-]+=)[\w+.-]+)?://)"""
+    rf"""((?:[^/\s?#]+|{_RAW_PASSWORD})@)([^/\s?#@,;|&'"\\}}\]]*)"""
 )
 _URL_END_QUOTE = re.compile(r"""[^\s'",@)]*'""")
 _JSON_VALUE_OPEN = re.compile(r'(?:^|[:,\[])\s*(\\*")')
@@ -42,8 +43,14 @@ def _mask_login(
         and _URL_END_QUOTE.match(match.string, match.end())
     ):
         field = None
-    # A field separator can belong to either half of user:password.
-    if field and not field.start() and ":" in value and not value.startswith("["):
+    # A field separator can belong to a username even without a password.
+    if field and not field.start() and not value.startswith("["):
+        if (
+            prefix.startswith(("?", "&"))
+            and value.startswith("&", field.end())
+            and ":" not in value
+        ):
+            return match[0]
         if not field[1] or (
             field[1] == "'" and not match.string.endswith((":", "=", "("), 0, match.start())
         ):
