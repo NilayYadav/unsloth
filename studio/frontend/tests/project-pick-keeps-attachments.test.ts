@@ -30,6 +30,7 @@ function chat(search: Search, detached = false) {
   let activeProject: string | null = null;
   let incognito = false;
   let sent = false;
+  let reopened = false;
   let chatActive = true;
   let draftEpoch = 0;
   let saved: readonly unknown[] = ["kept"];
@@ -49,7 +50,12 @@ function chat(search: Search, detached = false) {
   const threads = { isLoading: false, mainThreadId: "local" };
   const aui = {
     composer: () => ({ clearAttachments: async () => void (files = 0) }),
-    threads: () => ({ getState: () => threads, switchToNewThread: async () => undefined }),
+    threads: () => ({
+      getState: () => threads,
+      switchToNewThread: async () => undefined,
+      switchToThread: async () => undefined,
+      __internal_getAssistantRuntime: () => ({ threads: { getItemById: () => ({ getState: () => ({ remoteId: reopened ? "local" : undefined }) }) } }),
+    }),
     threadListItem: () => ({ getState: () => ({ remoteId: sent ? "local" : undefined }) }),
   };
   const Switch = new Function(
@@ -69,6 +75,7 @@ function chat(search: Search, detached = false) {
     "composerDraftKey",
     "keepDraftFiles",
     "openTemporaryCharacterChat",
+    "MAX_PENDING_SAVED_THREAD_SWITCHES",
     `${ts.transpileModule(switchSource, { compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText}; return ThreadNewChatSwitch;`,
   )(
     () => aui,
@@ -90,6 +97,7 @@ function chat(search: Search, detached = false) {
       saved = files;
     },
     async () => {},
+    16,
   );
   const state = {
     current: {
@@ -182,6 +190,12 @@ function chat(search: Search, detached = false) {
       await chooseFolder({ token: "lease", displayName: "docs" });
     },
     open,
+    // Back to the address a sent chat had before its own.
+    reopen: async (next: Search) => {
+      reopened = true;
+      await open(next);
+      reopened = false;
+    },
     files: () => files,
     filesMoved: () => filesMoved,
     search: () => search,
@@ -367,6 +381,30 @@ test("saving a temporary chat to history leaves the draft behind it alone", asyn
       await c.open(next);
       assert.equal(c.saved(), kept, `${JSON.stringify(from)} to ${JSON.stringify(next)}`);
     }
+  }
+});
+
+test("a sent chat opened again with Back keeps its next message's file and leaves the draft that waits alone", async () => {
+  for (const [from, next, kept] of [
+    [{ project: "p1" }, { project: "p1" }, 1],
+    [{ project: "p1" }, { new: "other" }, 0],
+    [{ new: "first" }, { new: "other" }, 1],
+    [{ new: "first" }, { project: "p1" }, 0],
+  ] satisfies [Search, Search, number][]) {
+    const c = chat({ new: "draft" });
+    await c.open(from);
+    c.save();
+    c.temporary(true);
+    await c.open({ new: "secret" });
+    c.leave();
+    c.temporary(false);
+    c.attach();
+    await c.reopen({ new: "secret" });
+    assert.deepEqual([c.files(), c.saved()], [2, 1], JSON.stringify(from));
+    const opening = c.open(next);
+    assert.equal(c.files(), 2, "its message box is still on screen");
+    await opening;
+    assert.equal(c.saved(), kept, `${JSON.stringify(from)} to ${JSON.stringify(next)}`);
   }
 });
 

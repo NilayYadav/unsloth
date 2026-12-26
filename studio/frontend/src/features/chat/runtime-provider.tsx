@@ -3697,10 +3697,11 @@ function ThreadNewChatSwitch({
     const sameDraft =
       switchState.hasSwitched &&
       (takeCarriedDraft(projectId, nonce) || (lastDraft && !afterSaved && (!projectId || stillShown)));
-    const shouldClearAttachments = switchState.hasSwitched && !sameDraft;
+    // A sent chat that is opened again is like a saved one: the draft that waits is not its own.
+    const shouldClearAttachments = switchState.hasSwitched && !sameDraft && !returningToOwnChat;
     // After a saved chat the saved copy comes back, and so do files still being read.
     if (shouldClearAttachments && !(lastDraft && afterSaved)) useChatRuntimeStore.getState().giveUpDraft();
-    if (savesFiles) {
+    if (savesFiles && !returningToOwnChat) {
       // A temporary or saved chat in between leaves the saved copy, which would come back here.
       if (shouldClearAttachments && !sameProject) {
         void keepDraftFiles(composerDraftKey(NEW_CHAT_DRAFT_ID), []);
@@ -3764,7 +3765,7 @@ function ThreadNewChatSwitch({
           const switchStateNow = newThreadSwitchStateRef.current;
           if (switchStateNow.attempt === attempt) {
             switchStateNow.landedAttempt = attempt;
-            switchStateNow.savedShown = false;
+            switchStateNow.savedShown = returningToOwnChat;
             // An unsent chat keeps its thread under a new address, so record it here.
             const { mainThreadId: landed } = aui.threads().getState();
             const isLate = switchStateNow.pendingSavedThreadIds.some(({ id }) => id === landed);
