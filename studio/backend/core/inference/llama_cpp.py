@@ -42525,12 +42525,10 @@ class LlamaCppBackend:
 
         def _pin_link_gbps() -> Optional[float]:
             links = self._nvidia_host_links()
-            if len(links) == 1:
-                return next(iter(links.values()))
             ids = child_gpu_physical_ids
-            if ids is None or len(ids) != 1 or self._GPU_IDS_ARE_PCI_INDICES is not True:
-                return None
-            return links.get(ids[0])
+            if ids is None or self._GPU_IDS_ARE_PCI_INDICES is not True:
+                ids = tuple(self._cuda_compute_caps()) or tuple(links)
+            return links.get(ids[0]) if len(ids) == 1 else None
 
         _env = dict(env)
         margin = fit_target_margin_in(user_args or (), os.environ)

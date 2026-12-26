@@ -2865,6 +2865,40 @@ def test_prompt_switches_on_windows_only_for_the_timed_16_gb_launch(tmp_path, li
     assert _prompt_switches(tmp_path, iq3, **timed) == {}
 
 
+@pytest.mark.parametrize(
+    "ids, pci, caps, links, want",
+    [
+        ((0,), True, {0: 120}, {0: 15.752}, True),
+        ((0,), True, {0: 120}, {0: 7.88}, False),
+        ((0,), True, {0: 120}, {}, False),
+        ((0,), True, {0: 120, 1: 120}, {1: 31.5}, False),  # this card's link is unreadable
+        ((1,), True, {0: 120, 1: 120}, {0: 7.88, 1: 31.5}, True),
+        ((0,), False, {0: 120}, {0: 31.5}, True),
+        ((0,), False, {0: 120, 1: 120}, {1: 31.5}, False),
+        (None, None, {0: 120}, {0: 31.5}, True),
+        ((0,), None, {}, {0: 31.5}, True),
+    ],
+)
+def test_the_link_is_the_one_of_the_launch_card(
+    tmp_path, linux, monkeypatch, ids, pci, caps, links, want
+):
+    monkeypatch.setattr(sys, "platform", "win32")
+    cls = lc.LlamaCppBackend
+    monkeypatch.setattr(cls, "_GPU_IDS_ARE_PCI_INDICES", pci)
+    monkeypatch.setattr(cls, "_nvidia_host_links", staticmethod(lambda: links))
+    monkeypatch.setattr(cls, "_cuda_compute_caps", staticmethod(lambda: caps))
+    monkeypatch.setattr(cls, "_single_cuda_gpu_sm", classmethod(lambda c, i: 120))
+    monkeypatch.setattr(cls, "_mtp_draft_gpu_backend", lambda self, b: "cuda")
+    backend = cls.__new__(cls)
+    backend._architecture = "qwen4exp"
+    backend._detected_gpu_free_mib = (15754,)
+    reads = (CHAIN, EXPERTS_AT)
+    binary = _build(tmp_path, {"libllama.so.1.1.1": reads, "llama.dll": reads})
+    cmd = [str(binary), *_from_ram("1024", IQ3_GGUF), *DFLASH]
+    out = backend._pin_opt_in_spawn_env(cmd, {}, ids) or {}
+    assert (out.get(CHAIN) == "1" == out.get(EXPERTS_AT)) is want
+
+
 LEND = "LLAMA_KV_LEND"
 LENT_24 = {
     LEND: "8192",
