@@ -2832,7 +2832,7 @@ def test_launches_get_the_room_for_the_prompt_switches_on_rtx_40(
 def test_prompt_switches_on_windows_only_for_the_timed_16_gb_launch(tmp_path, linux, monkeypatch):
     both = {CHAIN: "1", EXPERTS_AT: "1"}
     iq3 = [*_from_ram("1024", IQ3_GGUF), *DFLASH]
-    timed = {"sm": 120, "free": (15754,)}
+    timed = {"sm": 120, "free": (15754,), "link_gbps": 15.752}  # PCIe 4 x8
     assert _prompt_switches(tmp_path, iq3, **timed) == {}  # Linux
     monkeypatch.setattr(sys, "platform", "win32")
     assert _prompt_switches(tmp_path, iq3, **timed) == both
@@ -2852,10 +2852,15 @@ def test_prompt_switches_on_windows_only_for_the_timed_16_gb_launch(tmp_path, li
         {"arch": "gemma4"},
         {"backend": "rocm"},
         {"n_gpus": 2},
+        {"link_gbps": 7.88},  # PCIe 3 x8
+        {"link_gbps": None},
         {"env": {"LLAMA_KV_LEND": "8192"}},
         {"env": {CHAIN: "0"}},
     ):
         assert _prompt_switches(tmp_path, iq3, **{**timed, **other}) == {}, other
+    asked = []
+    timed["link_gbps"] = lambda: asked.append(1) or 31.5
+    assert _prompt_switches(tmp_path, iq3, **timed) == both and asked
     monkeypatch.setenv("UNSLOTH_MOE_PROMPT_CHAIN", "off")
     assert _prompt_switches(tmp_path, iq3, **timed) == {}
 

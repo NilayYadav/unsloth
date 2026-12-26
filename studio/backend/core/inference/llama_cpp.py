@@ -15438,6 +15438,8 @@ class _PinOptIn:
     markers: tuple = ()
     hip_archs: frozenset = frozenset()
     cuda_sms: frozenset = frozenset()
+    # GB/s of the card's PCIe link; an unknown link counts as slow, =on lifts it
+    min_link_gbps: Optional[float] = None
     # byte strings none of the globs libraries may contain; =on never lifts it
     absent: tuple = ()
 
@@ -16624,6 +16626,9 @@ def _prompts_from_ram_with_room(cmd: Sequence[str], env: Mapping[str, str]) -> b
         return False
 
 
+_PCIE_4_X8_GBPS = 15.7  # also PCIe 3 x16
+
+
 def _x86_64_windows() -> bool:
     return sys.platform == "win32" and _x86_64_linux_or_windows()
 
@@ -17547,6 +17552,8 @@ _PIN_OPT_INS = (
             host = _x86_64_windows,
             free_mib = _KV_LEND_FREE_MIB_16,
             cuda_sms = frozenset({120}),
+            # On an RTX 5060 Ti behind PCIe 3 x8, UD-Q4_K_XL wrote 7% slower.
+            min_link_gbps = _PCIE_4_X8_GBPS,
         )
         for name, requires in (
             ("LLAMA_MOE_PROMPT_CHAIN", ()),
@@ -18199,6 +18206,7 @@ def _pin_opt_in_env(
     gpu_free_mib: Optional[Sequence[int]] = None,
     hip_arch: Union[Optional[str], Callable[[], Optional[str]]] = None,
     cuda_sm: Union[Optional[int], Callable[[], Optional[int]]] = None,
+    link_gbps: Union[Optional[float], Callable[[], Optional[float]]] = None,
 ) -> list:
     binary = binary or (cmd[0] if cmd else None)
     if not architecture or not binary:
@@ -18265,6 +18273,10 @@ def _pin_opt_in_env(
             if switch != "on" and row.cuda_sms:
                 sm = cuda_sm() if callable(cuda_sm) else cuda_sm
                 if sm not in row.cuda_sms:
+                    continue
+            if switch != "on" and row.min_link_gbps is not None:
+                link = link_gbps() if callable(link_gbps) else link_gbps
+                if link is None or link < row.min_link_gbps:
                     continue
             if row.cpu_only and not (_args_keep_target_on_cpu(cmd, env) or _weights_on_cpu()):
                 continue
@@ -42511,6 +42523,15 @@ class LlamaCppBackend:
                 ids = tuple(self._cuda_compute_caps())
             return self._single_cuda_gpu_sm(ids[0]) if len(ids) == 1 else None
 
+        def _pin_link_gbps() -> Optional[float]:
+            links = self._nvidia_host_links()
+            if len(links) == 1:
+                return next(iter(links.values()))
+            ids = child_gpu_physical_ids
+            if ids is None or len(ids) != 1 or self._GPU_IDS_ARE_PCI_INDICES is not True:
+                return None
+            return links.get(ids[0])
+
         _env = dict(env)
         margin = fit_target_margin_in(user_args or (), os.environ)
         if (
@@ -42538,6 +42559,7 @@ class LlamaCppBackend:
             gpu_free_mib = getattr(self, "_detected_gpu_free_mib", None),
             hip_arch = _pin_hip_arch,
             cuda_sm = _pin_cuda_sm,
+            link_gbps = _pin_link_gbps,
         )
         row = _measured_reserve(cmd, _env, _arch, getattr(self, "_detected_gpu_total_mib", None))
         floor = row.grow_floor if row is not None else None
