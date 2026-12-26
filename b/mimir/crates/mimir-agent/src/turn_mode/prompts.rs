@@ -28,9 +28,6 @@ const SUBAGENT_GUIDANCE: &str = "\nSubagents: work directly by default and honor
 /// Returns response-format guidance for Build mode.
 #[must_use]
 pub fn build_response_format() -> &'static str {
-    if crate::context_analyzer::x("PROMPT").is_some() {
-        return "When the work is done, answer for a reader who has not seen the tool calls: the result first, then what changed and how you checked it, in a few sentences. Name anything left undone. Match the user's language.";
-    }
     "When the work is done, answer for a reader who has not seen the tool calls: lead with the result, then the important changes and why, the verification you ran or that none ran, and anything left undone. A small change needs one to three sentences without headers or bullets; larger work may use a few one-line bullets. Cite paths and decisive command results instead of pasting code or full output. Do not narrate your steps. Match the user's language."
 }
 
@@ -40,13 +37,6 @@ fn build_workflow(context: BuildPromptContext) -> String {
     } else {
         ""
     };
-    if crate::context_analyzer::x("PROMPT").is_some() {
-        return "1. A question needs an answer backed by what you read, not edits. A change request needs a focused change and a check that it works.
-2. Read the code before changing it. Make the smallest change that solves the request, in the style of the code around it.
-3. Verify with the tests, build or command that fits. Never claim a check passed unless you saw it pass. Never weaken tests to make them pass.
-4. If a check fails, fix the cause. If the same approach fails twice, change it. If something outside your control blocks you, stop and say what.
-The user's instructions override this workflow.".to_string();
-    }
     format!(
         "1. Scope follows the request. A question needs an answer backed by what you read, not edits; stop exploring once you can answer. A change request needs a focused change and a check that it works.
 2. Read the relevant code before changing it, and confirm a suspected cause before fixing it.

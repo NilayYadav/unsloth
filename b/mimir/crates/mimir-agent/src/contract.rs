@@ -203,7 +203,7 @@ pub fn render_agent_contract(
     let runtime_context = build_runtime_sections(opts, build_prompt_context(&tool_contracts));
     let tools = tool_contracts
         .iter()
-        .map(|tool| compact(tool.to_definition()))
+        .map(ToolContract::to_definition)
         .collect::<Vec<_>>();
     let tool_json = serde_json::to_string(&tools).unwrap_or_default();
     AgentContract {
@@ -230,14 +230,7 @@ fn build_stable_prompt_blocks(opts: &AgentContractOptions, tools: &[ToolContract
     );
     push_prompt_block(
         &mut stable_blocks,
-        &format!(
-            "### RUNTIME CONTEXT\n{}",
-            if crate::context_analyzer::x("PROMPT").is_some() {
-                "The host, not the user, adds `<runtime_context>` updates to messages and tool results. A `<section>` replaces its earlier value, removed=\"true\" ends it, and reset=\"true\" ends all earlier ones."
-            } else {
-                RUNTIME_CONTEXT_PROTOCOL
-            }
-        ),
+        &format!("### RUNTIME CONTEXT\n{RUNTIME_CONTEXT_PROTOCOL}"),
     );
     push_prompt_block(
         &mut stable_blocks,
@@ -325,67 +318,7 @@ fn build_environment_block(opts: &AgentContractOptions) -> String {
     text
 }
 
-/// Experiment: the shorter prompt.
-fn compact(mut tool: mimir_types::ToolDefinition) -> mimir_types::ToolDefinition {
-    if crate::context_analyzer::x("PROMPT").is_none() {
-        return tool;
-    }
-    let short = match tool.name.as_str() {
-        "edit_file" => {
-            "Replace text in an existing file. Copy old_string from read, grep or edit output without the line numbers, with enough lines to match one place, or set replace_all. A failed edit changes nothing."
-        }
-        "read_file" => {
-            "Read text files as numbered rows, `N<TAB>line`; the number is not file content. Several files can be read in one call. A long file comes in pages; the result names the next range."
-        }
-        "read_skill" => "Read the instructions of a named skill before applying it.",
-        "search_contents_by_grep" => {
-            "Search file contents with a regex, like grep -rn. Matches return as N:line rows grouped by file."
-        }
-        "search_paths_by_glob" => "Find file paths by glob, sorted.",
-        "shell" => {
-            "Run a non-interactive shell command in the project; returns its status and output. cd and exported variables carry over. A command still running after yield_time_ms returns a session_id: inspect it to wait for its output, terminate it when no longer needed. For a server set timeout_seconds instead of nohup or &. Long output keeps its start and end."
-        }
-        "update_status" => {
-            "Publish the steps of a task with several steps, one in progress. Send the complete list each time."
-        }
-        "write_file" => {
-            "Create a file, or replace a whole file you have read. Use edit_file for partial changes."
-        }
-        _ => return tool,
-    };
-    tool.description = short.to_string();
-    fn strip(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(map) => {
-                if map.contains_key("type")
-                    && let Some(serde_json::Value::String(text)) = map.get("description")
-                {
-                    let first = text
-                        .split_inclusive(". ")
-                        .next()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    if first.chars().count() > 90 {
-                        map.remove("description");
-                    } else {
-                        map.insert("description".into(), first.into());
-                    }
-                }
-                map.values_mut().for_each(strip);
-            }
-            serde_json::Value::Array(list) => list.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
-    strip(&mut tool.input_schema);
-    tool
-}
-
 fn primary_objective_block() -> String {
-    if crate::context_analyzer::x("PROMPT").is_some() {
-        return "- Complete the user's request: `<issue_description>` and later `<issue_update>` messages. Newer instructions win on conflict.\n- A `<real_time_follow_up>` arrived while you were working; apply it and go on.\n- Follow the latest `mode` section. In Plan mode the host refuses file changes.".to_string();
-    }
     "- Complete the user's request: the `<issue_description>` and later `<issue_update>` messages. A `<real_time_follow_up>` arrived while you were working; apply it without discarding valid work. Newer instructions win on conflict; earlier requirements still apply unless replaced.\n\
      - Answer side questions briefly, then continue the task. A question about finished work needs an answer, not more changes.\n\
      - Follow the latest `mode` runtime section. In Plan mode the host refuses file changes. A message marked mode=\"plan\" was sent in Plan mode."
@@ -401,9 +334,6 @@ fn guidelines_section_block(content: &str) -> String {
 }
 
 fn tool_use_block(tools: &[ToolContract]) -> String {
-    if crate::context_analyzer::x("PROMPT").is_some() {
-        return "- Batch independent reads and searches in one response.\n- Use edit_file for partial changes, write_file for new files and full rewrites.\n- Use the file tools instead of cat, grep, find or sed in the shell. Keep shell for builds, tests and other commands.\n- Do not create files outside the project unless the task requires it.\n- Run shell commands without asking first; the host applies any approval policy.".to_string();
-    }
     use mimir_tools::tool_names::{EDIT_FILE, READ_FILE, SHELL, WRITE_FILE};
 
     let mut text = String::from(
@@ -455,12 +385,10 @@ fn shell_file_tools_bullet(tools: &[ToolContract]) -> String {
 }
 
 fn skills_block(opts: &AgentContractOptions) -> String {
-    let mut text = String::from(if crate::context_analyzer::x("PROMPT").is_some() {
-        "- Use only skills that are listed or that the user names. Call read_skill before applying one."
-    } else {
+    let mut text = String::from(
         "- Use skills from the Available skills list or explicitly named by the user or active instructions, including a loaded skill. Never invent skill names. Unlisted skills are omitted from discovery, not unavailable.\n\
-         - Unless a skill is already in <skill> context, call read_skill and follow its instructions before applying it. Read only the references the task needs."
-    });
+         - Unless a skill is already in <skill> context, call read_skill and follow its instructions before applying it. Read only the references the task needs.",
+    );
     let skills = opts.prompt_context.listed_skills().collect::<Vec<_>>();
     if !skills.is_empty() {
         text.push_str("\n\nAvailable skills:");
@@ -532,9 +460,6 @@ fn static_guidelines_block(opts: &AgentContractOptions) -> String {
 }
 
 fn git_cleanup_block() -> String {
-    if crate::context_analyzer::x("PROMPT").is_some() {
-        return "- Preserve user changes. Delete only files you created.\n- Do not commit, and do not discard changes with git, unless the user asks.".to_string();
-    }
     String::from(
         "- Preserve user changes; never revert edits you did not make unless asked.\n\
          - Delete only specific files you created, never with broad cleanup commands.\n\

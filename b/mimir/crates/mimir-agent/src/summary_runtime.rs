@@ -67,6 +67,7 @@ impl SummaryRuntime {
             id: model.to_string(),
             name: None,
             context_window: Some(provider.context_window(model)),
+            context_window_measured: false,
             max_output_tokens,
             capabilities: provider.capabilities(model),
             thinking_level_map: None,
@@ -310,12 +311,6 @@ impl SummaryRuntime {
                 error: MimirError::Config(
                     "summary skipped: an earlier one held only a thought".into(),
                 ),
-                usage: None,
-            });
-        }
-        if crate::context_analyzer::x("NOSUM").is_some() {
-            return TimedSummaryCompletion::Failed(crate::CompletionFailure {
-                error: MimirError::Config("off".into()),
                 usage: None,
             });
         }

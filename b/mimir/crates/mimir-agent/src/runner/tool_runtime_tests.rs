@@ -3755,7 +3755,8 @@ mod tests {
                 "{}",
                 finished.model_result
             );
-            assert_eq!(finished.result.contains("token=abc"), !rewrites);
+            // The session holds what is shown; the rest is only in the file.
+            assert!(!finished.result.contains("token=abc"));
             assert!(finished.model_result.contains("lines omitted"));
 
             let mut sent = [mimir_types::Message::tool_result_with_details(
@@ -3784,6 +3785,10 @@ mod tests {
                 "{sent}"
             );
             assert!(!sent.contains("sha256"), "{sent}");
+            if !rewrites {
+                let path = sent.split('`').nth(1).expect("the path of the file");
+                assert!(std::fs::read_to_string(path).unwrap().contains("token=abc"));
+            }
         }
     }
 

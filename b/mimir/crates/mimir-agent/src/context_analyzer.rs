@@ -17,14 +17,46 @@ const CONSERVATIVE_IMAGE_TOKENS: u64 = 8_192;
 
 const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
 
+/// A context window and whether the running server reported it itself. Such a
+/// window is filled to the end, as it was while it was unknown: the server
+/// counts every request, and one it refuses is compacted and sent again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ContextWindow {
+    pub(crate) tokens: u64,
+    pub(crate) measured: bool,
+}
+
+impl ContextWindow {
+    pub(crate) fn of(model: &mimir_provider::catalog::ModelDescriptor) -> Self {
+        Self {
+            tokens: model.context_window.unwrap_or_default(),
+            measured: model.context_window_measured,
+        }
+    }
+
+    pub(crate) const fn is_small(self) -> bool {
+        is_small_window(self.tokens)
+    }
+}
+
+impl From<u64> for ContextWindow {
+    fn from(tokens: u64) -> Self {
+        Self {
+            tokens,
+            measured: false,
+        }
+    }
+}
+
 /// Reserve shared by request admission and proactive history checkpoints: a
 /// sixteenth of the window, capped so windows from 64k up keep the full reserve.
 /// New text held at most 6% of the window more than its estimate in real runs.
-pub(crate) fn context_safety_tokens(context_window: u64) -> u64 {
-    if is_small_window(context_window) && x("LEAN").is_some() {
-        return 64;
+pub(crate) fn context_safety_tokens(window: impl Into<ContextWindow>) -> u64 {
+    let window = window.into();
+    if window.measured && !window.is_small() {
+        return 0;
     }
-    let share = context_window / 16;
+    let share = window.tokens / 16;
     if share < CONTEXT_SAFETY_TOKENS {
         share
     } else {
@@ -48,10 +80,6 @@ pub const fn local_token_accounting(context_window: u64) -> &'static str {
     } else {
         "mimir_chars4_images8192_v1"
     }
-}
-
-pub(crate) fn x(name: &str) -> Option<u64> {
-    std::env::var(format!("MIMIR_X_{name}")).ok()?.parse().ok()
 }
 
 // ─── Context analysis ────────────────────────────────────────────────────────
@@ -132,11 +160,7 @@ fn reconcile_prompt_tokens_from_anchor(
     });
     let Some(anchor) = anchor.filter(|anchor| accepts_anchor(anchor)) else {
         return PromptTokenUsage {
-            used_prompt_tokens: if is_small_window(context_window) && x("LEAN").is_some() {
-                local_tokens + local_tokens / 12
-            } else {
-                local_tokens
-            },
+            used_prompt_tokens: local_tokens,
             confirmed_prompt_tokens: 0,
             estimated_tail_tokens: i64::try_from(local_tokens).unwrap_or(i64::MAX),
             provider_confirmed: false,
@@ -153,10 +177,7 @@ fn reconcile_prompt_tokens_from_anchor(
         delta = delta.saturating_mul(counted) / estimated;
         floor = i128::from(local_tokens);
     }
-    let mut used = (counted + delta).clamp(floor, i128::from(u64::MAX));
-    if is_small_window(context_window) && x("LEAN").is_some() {
-        used += delta.max(0) / 5;
-    }
+    let used = (counted + delta).clamp(floor, i128::from(u64::MAX));
     PromptTokenUsage {
         used_prompt_tokens: u64::try_from(used).unwrap_or(u64::MAX),
         confirmed_prompt_tokens: anchor.confirmed_prompt_tokens,
@@ -314,6 +335,57 @@ mod tests {
         assert!(checkpoint_input_pressure(used(16_000), 32_768));
         // A large window has room for the difference and compacts no earlier.
         assert_eq!(used_in(65_536, 16_000), 24_000);
+    }
+
+    /// What a large window counts and when it compacts must not change with what
+    /// small windows need: these are the numbers from before they were tuned.
+    #[test]
+    fn a_large_window_compacts_where_it_always_did() {
+        let call = ContentBlock::ToolCall {
+            raw_arguments: None,
+            invocation: None,
+            id: "c".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"content": "1234567 ".repeat(500)}),
+            provider_data: serde_json::Value::Null,
+            provider_metadata: mimir_types::ProviderMetadata::default(),
+        };
+        let mut reply = Message::assistant_blocks(vec![call]);
+        if let Message::Assistant(message) = &mut reply {
+            message.request_token_anchor = Some(Box::new(RequestTokenAnchor {
+                provider_id: Some("p".into()),
+                model_id: Some("m".into()),
+                local_accounting: Some("mimir_chars4_images8192_v1".into()),
+                confirmed_prompt_tokens: 40_000,
+                local_prompt_tokens: 20_000,
+                local_messages_tokens: 15_000,
+            }));
+        }
+        // Dense numbers, a written file, and a provider that counted twice the
+        // estimate: each of them once moved the start.
+        let page = "2025-04-01,12.50\n".repeat(1_000);
+        let history = [reply, Message::tool_result("c", "read_file", page, false)];
+        for (window, start) in [
+            (65_536, 49_152),
+            (131_072, 110_592),
+            (204_800, 180_634),
+            (1_048_576, 940_032),
+        ] {
+            let local = analyze_context(None, None, &history, window).total_tokens;
+            assert_eq!(local, 4_013_u64.div_ceil(4) + 17_000 / 4);
+            let used = reconcile_prompt_tokens(&history, 20_000 + local, "p", "m", window);
+            assert_eq!(used.used_prompt_tokens, 40_000 + local);
+            assert!(!checkpoint_input_pressure(start - 1, window));
+            assert!(checkpoint_input_pressure(start, window));
+            // A window the server reported was unknown before and filled up
+            // until the server refused.
+            let measured = ContextWindow {
+                tokens: window,
+                measured: true,
+            };
+            assert!(!checkpoint_input_pressure(window - 1_025, measured));
+            assert!(checkpoint_input_pressure(window - 1_024, measured));
+        }
     }
 
     #[test]

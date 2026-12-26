@@ -930,7 +930,7 @@ impl HistoryProcessor {
             agent.model_context_window(agent.model.model.as_deref().unwrap_or_default());
         if !crate::history_compression::checkpoint_input_pressure(
             projected_prompt_tokens(&snapshot, context_window),
-            context_window,
+            agent.window(),
         ) {
             return Ok(());
         }
@@ -998,7 +998,7 @@ impl HistoryProcessor {
         .total_tokens;
         if !crate::history_compression::checkpoint_input_pressure(
             projected_prompt_tokens(&snapshot, context_window).saturating_add(prospective_tokens),
-            context_window,
+            agent.window(),
         ) {
             return Ok(());
         }

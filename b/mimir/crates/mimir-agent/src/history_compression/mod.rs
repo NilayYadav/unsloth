@@ -7,6 +7,7 @@
 mod evidence;
 mod processor;
 
+use crate::context_analyzer::ContextWindow;
 pub(crate) use processor::{
     ActiveCheckpointContext, ActiveCut, CHECKPOINT_ISSUE_UPDATES_KEY, HistoryProcessor,
 };
@@ -73,67 +74,57 @@ const CHECKPOINT_OUTPUT_ROOM_CAP: u64 = 16_384;
 /// A reply shorter than this cannot carry a tool call or an answer: an eighth
 /// of the window, at most 1,024 tokens. A large window starts its checkpoint
 /// long before, so there any reply goes out.
-pub(crate) fn smallest_reply_tokens(context_window: u64) -> u64 {
-    if !crate::context_analyzer::is_small_window(context_window) {
+pub(crate) fn smallest_reply_tokens(window: impl Into<ContextWindow>) -> u64 {
+    let window = window.into();
+    if !window.is_small() && !window.measured {
         return 1;
     }
-    if let Some(reply) = crate::context_analyzer::x("REPLY") {
-        return reply;
-    }
-    let share = context_window / 8;
-    if share < 1_024 { share } else { 1_024 }
+    (window.tokens / 8).min(1_024)
 }
 
-pub(crate) fn checkpoint_input_pressure(input_tokens: u64, context_window: u64) -> bool {
+pub(crate) fn checkpoint_input_pressure(
+    input_tokens: u64,
+    window: impl Into<ContextWindow>,
+) -> bool {
     // Reserve admission's safety budget before applying the proactive margin.
     // Otherwise small windows can fail admission before checkpoint pressure.
-    let usable = context_window.saturating_sub(crate::context_analyzer::context_safety_tokens(
-        context_window,
-    ));
-    context_window > 0
-        && input_tokens >= usable.saturating_sub(checkpoint_output_room(context_window))
+    let window = window.into();
+    let usable = window
+        .tokens
+        .saturating_sub(crate::context_analyzer::context_safety_tokens(window));
+    window.tokens > 0 && input_tokens >= usable.saturating_sub(checkpoint_output_room(window))
 }
 
 /// Whether a request that is under pressure still leaves half of the output
 /// room. Below that a checkpoint is worth any saving. A large window waits for
 /// that until nothing fits.
-pub(crate) fn keeps_half_output_room(input_tokens: u64, context_window: u64) -> bool {
-    if !crate::context_analyzer::is_small_window(context_window) {
+pub(crate) fn keeps_half_output_room(input_tokens: u64, window: impl Into<ContextWindow>) -> bool {
+    let window = window.into();
+    if !window.is_small() {
         return true;
     }
     input_tokens
-        .saturating_add(crate::context_analyzer::context_safety_tokens(
-            context_window,
-        ))
-        .saturating_add(checkpoint_output_room(context_window) / 2)
-        < context_window
+        .saturating_add(crate::context_analyzer::context_safety_tokens(window))
+        .saturating_add(checkpoint_output_room(window) / 2)
+        < window.tokens
 }
 
-fn checkpoint_output_room(context_window: u64) -> u64 {
-    // A small window keeps history whole while the smallest useful reply fits.
-    // Work that just fills the window needs what a checkpoint would take out,
-    // and a longer reply goes on after the checkpoint that follows it.
-    if crate::context_analyzer::is_small_window(context_window) {
-        return smallest_reply_tokens(context_window);
+fn checkpoint_output_room(window: ContextWindow) -> u64 {
+    // A small or measured window keeps history whole while the smallest useful
+    // reply fits. Work that just fills the window needs what a checkpoint would
+    // take out, and a longer reply goes on after the checkpoint that follows it.
+    if window.is_small() || window.measured {
+        return smallest_reply_tokens(window);
     }
-    let usable = context_window.saturating_sub(crate::context_analyzer::context_safety_tokens(
-        context_window,
-    ));
+    let usable = window
+        .tokens
+        .saturating_sub(crate::context_analyzer::context_safety_tokens(window));
     // A fixed tenth left about 2.9k of output in a 32k window and turns ended
     // at the output limit; a quarter left a checkpoint only a quarter of the
     // window of working room. DeepSeek's completions at 32k were 1.5k at the
     // 95th and 2.8k at the 99th percentile, so 6k at 32k covers them.
-    let share = context_window / 16 * 3;
-    let room = if share < CHECKPOINT_OUTPUT_ROOM_CAP {
-        share
-    } else {
-        CHECKPOINT_OUTPUT_ROOM_CAP
-    };
-    if room > usable / 10 {
-        room
-    } else {
-        usable / 10
-    }
+    let share = window.tokens / 16 * 3;
+    share.min(CHECKPOINT_OUTPUT_ROOM_CAP).max(usable / 10)
 }
 
 /// Result of an idle manual history-compression request.

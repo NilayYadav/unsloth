@@ -298,14 +298,14 @@ pub(in crate::runner) async fn project_tool_output_with_runtime(
 }
 /// The tool kept the parts of its output it shows; the whole goes to a file.
 fn shortened_by_tool_projection(
-    shown: &str,
+    raw: &str,
     full: &str,
     artifact: RawOutputArtifact,
     retention: ToolRetentionFacts,
 ) -> ToolOutputProjection {
     let hint = artifact_hint(&artifact);
     let target = MAX_MODEL_TEXT_CHARS.saturating_sub(hint.chars().count().saturating_add(2));
-    let shown = generic_excerpt(shown, target);
+    let shown = generic_excerpt(raw, target);
     let reduction = OutputReduction::new(
         OutputReductionKind::GenericExcerpt,
         "tool-excerpt",
@@ -316,7 +316,9 @@ fn shortened_by_tool_projection(
     );
     ToolOutputProjection {
         display: ToolDisplayProjection {
-            text: full.to_string(),
+            // The file holds the rest; a copy of every long output would stay in
+            // memory for the whole session.
+            text: raw.to_string(),
             availability: ToolDisplayAvailability::RawArtifactPreferred,
         },
         model_text: format!("{}\n\n{hint}", shown.trim_end()),
