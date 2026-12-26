@@ -743,7 +743,29 @@ fn byte_index_after_chars(content: &str, chars: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::read_on_note;
+    use super::{clear_oldest_tool_output_for_pressure, read_on_note};
+    use mimir_types::Message;
+
+    #[test]
+    fn a_saved_output_keeps_both_ends_and_its_file() {
+        let log = (0..500)
+            .map(|step| format!("step {step} ok\n"))
+            .collect::<String>();
+        let hint = "The whole output is in `/tmp/out.txt`. To find the lines you need, search.";
+        let output = format!("{log}build finished with 1 failed step\n\n{hint}");
+        let mut messages = vec![Message::tool_result("call", "shell", output, false)];
+        let text = |messages: &[Message]| messages[0].model_text();
+
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 1_000).is_some());
+        let shown = text(&messages);
+        assert!(shown.starts_with("step 0 ok\n"), "{shown}");
+        assert!(shown.contains("\n[... lines not shown ...]\nstep "));
+        assert!(shown.ends_with(&format!("build finished with 1 failed step\n\n{hint}")));
+
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000).is_some());
+        assert_eq!(text(&messages), hint);
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000).is_none());
+    }
 
     #[test]
     fn a_shortened_read_says_where_to_read_on() {
