@@ -17,24 +17,19 @@ defaults:
   run:
     shell: bash
 jobs:
-  flake:
-    strategy:
-      fail-fast: false
-      matrix:
-        tree: [head, t10, start, window, keep, new]
+  both:
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       - env: {GH_TOKEN: "${{ github.token }}"}
         run: |
           mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH
-      - run: cargo guests 2>&1 | tail -1
-        working-directory: fl/trees/${{ matrix.tree }}/mimir
       - run: |
           set +e
-          cargo test --locked -p mimir-cli --bin mimir --no-run 2>&1 | tail -2
-          export RUSTC_BOOTSTRAP=1; B=$(ls -t target/debug/deps/mimir-* | grep -v '\.d$' | head -1); cd crates/mimir-cli
-          for i in $(seq 15); do ../../$B -Zunstable-options --report-time > one.txt 2>&1; grep -E 'FAILED|test result|panicked|<[1-9][0-9]*\.' one.txt; done > all.txt; echo "15 RUNS"; grep -E 'FAILED|test result' all.txt | sed -E 's/finished in.*//; s/<[0-9.]+s>//' | sort | uniq -c; grep -oE 'finished in [0-9.]+s' all.txt | tr '\n' ' '; echo; echo SLOW; grep -oE '^test \S+ .*<[0-9.]+s>' all.txt | sed -E 's/^test (\S+) .*<([0-9.]+)s>/\2 \1/' | awk '{s[$2]+=$1;n[$2]++; if($1>m[$2])m[$2]=$1}END{for(k in s) if(s[k]/n[k]>5) printf "%.1f max %.1f n %d %s\n",s[k]/n[k],m[k],n[k],k}' | sort -rn | head -25
-        working-directory: fl/trees/${{ matrix.tree }}/mimir
+          for t in head new; do ( cd fl/trees/$t/mimir; cargo guests 2>&1 | tail -1; cargo test --locked -p mimir-cli --bin mimir --no-run 2>&1 | tail -1 ); done
+          export RUSTC_BOOTSTRAP=1; bin() { ls -t $PWD/fl/trees/$1/mimir/target/debug/deps/mimir-* | grep -v '\.d$' | head -1; }; H=$(bin head); N=$(bin new); W=$PWD
+          echo "ALONE"; for i in $(seq 10); do for t in head new; do B=$([ $t = head ] && echo $H || echo $N); cd $W/fl/trees/$t/mimir/crates/mimir-cli; echo "$t $($B callback_replace_models_preserves 2>&1 | grep -oE 'finished in [0-9.]+')"; done; done | sort | awk '{s[$1]=s[$1]" "$4}END{for(k in s)print k,s[k]}'
+          echo "WHOLE"; for i in $(seq 8); do for t in head new; do B=$([ $t = head ] && echo $H || echo $N); cd $W/fl/trees/$t/mimir/crates/mimir-cli; $B -Zunstable-options --report-time > one.txt 2>&1; echo "$t $(grep -oE 'finished in [0-9.]+' one.txt) callback $(grep -E '^test .*callback_replace_models_preserves' one.txt | grep -oE '[a-zA-Z]+ <[0-9.]+s>') saved $(grep -E '^test .*saved_branch_conf' one.txt | grep -oE '[a-zA-Z]+ <[0-9.]+s>') failed $(grep -cE '^test .*FAILED' one.txt)"; done; done
+          echo "END"
