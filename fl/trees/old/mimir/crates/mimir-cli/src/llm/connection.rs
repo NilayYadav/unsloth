@@ -19,6 +19,9 @@ use tokio_util::sync::CancellationToken;
 const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// A server on this machine or network answers at once or is not there.
 const LOCAL_CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
+/// This machine accepts a connection at once. Windows retries a refused one
+/// for seconds, which a stopped server must not cost every start.
+const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConnectionDraft {
@@ -790,9 +793,17 @@ async fn read_local_context_window(
     if !is_local_server(&provider.base_url) || !supports_live_model_listing(provider.api_format) {
         return None;
     }
-    let draft = ConnectionDraft::new(provider.clone(), AuthStore::with_credentials(credentials));
-    let listed = tokio::time::timeout(LOCAL_CONTEXT_TIMEOUT, list_provider_models(&draft)).await;
-    if let Ok(Ok(listed)) = listed {
+    let listed = if loopback_refuses(&provider.base_url).await {
+        None
+    } else {
+        let draft =
+            ConnectionDraft::new(provider.clone(), AuthStore::with_credentials(credentials));
+        tokio::time::timeout(LOCAL_CONTEXT_TIMEOUT, list_provider_models(&draft))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    };
+    if let Some(listed) = listed {
         let model = Arc::make_mut(&mut provider.models)
             .iter_mut()
             .find(|model| model.id == model_id)?;
@@ -830,6 +841,35 @@ fn is_local_server(base_url: &str) -> bool {
         Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         None => false,
     })
+}
+
+/// Whether `base_url` names this machine and nothing there accepts connections.
+async fn loopback_refuses(base_url: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let Ok(url) = url::Url::parse(base_url) else {
+        return false;
+    };
+    let addresses: Vec<IpAddr> = match url.host() {
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => vec![ip.into()],
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => vec![ip.into()],
+        Some(url::Host::Domain(name)) if name.eq_ignore_ascii_case("localhost") => {
+            vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+        }
+        _ => return false,
+    };
+    let port = url.port_or_known_default().unwrap_or(80);
+    let connects = addresses
+        .into_iter()
+        .map(|ip| Box::pin(tokio::net::TcpStream::connect((ip, port))));
+    !matches!(
+        tokio::time::timeout(
+            LOOPBACK_CONNECT_TIMEOUT,
+            futures::future::select_ok(connects)
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 fn environment_default_model(entry: &ProviderSpec) -> Option<String> {
@@ -969,6 +1009,39 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(is_local_server(url), local, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_local_server_does_not_hold_up_the_start() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for host in ["127.0.0.1", "localhost"] {
+            assert!(!loopback_refuses(&format!("http://{host}:{port}/v1")).await);
+        }
+        assert!(!loopback_refuses("http://192.168.1.20:8000/v1").await);
+        drop(listener);
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::from_agent_dir(tempdir.path());
+        for host in ["127.0.0.1", "localhost"] {
+            std::fs::write(
+                store.models_path(),
+                serde_json::json!({"providers": {"local": {
+                    "baseUrl": format!("http://{host}:{port}/v1"),
+                    "api": "openai-chat-completions", "auth": "none", "models": {"m": {}}
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+            let mut session = SessionConfig::with_id(tempdir.path(), "stopped-server");
+            session.apply_settings(store.load_global_settings().0);
+            let started = std::time::Instant::now();
+            let told =
+                read_local_context_window(&store, &mut session, &HashMap::new(), "local", "m")
+                    .await;
+            assert!(told.is_some());
+            assert!(started.elapsed() < Duration::from_secs(1), "{host}");
         }
     }
 

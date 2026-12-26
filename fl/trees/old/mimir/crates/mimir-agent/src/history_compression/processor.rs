@@ -389,9 +389,16 @@ async fn prepare_active_checkpoint(
                 .last()
                 .map(|(start, end)| &carried[*start..=*end])
         });
-    let unseen = cut != ActiveCut::Refused && !raw_rounds.is_empty();
-    let keep_newest =
-        unseen || newest_round.is_some_and(|round| recent_round_fits(round, context_window));
+    // A reply cut at the end of the window already answered the round before it.
+    let replied = raw_rounds.last().is_some_and(|(_, end)| {
+        raw_entries[*end + 1..]
+            .iter()
+            .any(|entry| matches!(entry.message(), Message::Assistant(_)))
+    });
+    let unseen = cut != ActiveCut::Refused && !raw_rounds.is_empty() && !replied;
+    let keep_newest = unseen
+        || ((cut == ActiveCut::Proactive || !replied)
+            && newest_round.is_some_and(|round| recent_round_fits(round, context_window)));
     let kept_carried_round = carried_rounds
         .last()
         .copied()
@@ -4119,6 +4126,35 @@ mod tests {
                 .all(|request| request.messages[0].model_text().chars().count()
                     <= runtime.input_char_budget(TOOL_SUMMARY_MAX_TOKENS) + 10)
         );
+    }
+
+    #[tokio::test]
+    async fn summaries_of_text_full_of_numbers_fit_the_window() {
+        let (runtime, provider) = summary_capture(Duration::ZERO, "captured facts");
+        // About 25 tokens per line, so an 8,192 window holds 300 of them.
+        let line = "[00012] step pack-12 ok in 34 ms, 345 files\n";
+        let log = line.repeat(3_000);
+        summarize_tool_response(
+            Some(&runtime),
+            &log,
+            Duration::from_secs(1),
+            &test_cancellation(),
+        )
+        .await
+        .unwrap();
+        let abandoned = [Message::user(log)];
+        crate::branch_summary::summarize_branch(&runtime, &abandoned, 80_000, 512, None)
+            .await
+            .unwrap();
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            let lines = request.messages[0]
+                .model_text()
+                .matches("step pack")
+                .count();
+            assert!((200..300).contains(&lines), "{lines}");
+        }
     }
 
     #[tokio::test]
