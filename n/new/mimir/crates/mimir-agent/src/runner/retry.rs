@@ -23,12 +23,23 @@ pub(super) struct RetryPlan {
     pub(super) request: RetryRequest,
     pub(super) attempt: u32,
     pub(super) max_retries: u32,
+    /// The server loads its model, which uses up none of the retries.
+    pub(super) loading: bool,
 }
+
+/// How long a request waits for a server that says it is loading its model.
+pub(super) const LOADING_LIMIT: Duration = Duration::from_mins(10);
+const LOADING_POLL: Duration = Duration::from_secs(2);
 
 impl RetryPlan {
     /// Delay before this plan's next attempt, honoring provider hints.
     /// Stream retries resume from one second; assistant rebuilds wait from two.
     pub(super) fn wait_delay(&self, error: &MimirError) -> Duration {
+        if self.loading {
+            return error
+                .retry_after()
+                .map_or(LOADING_POLL, |delay| delay.min(Duration::from_secs(30)));
+        }
         match self.request {
             RetryRequest::Unchanged => request::stream_retry_wait_duration(error, self.attempt),
             RetryRequest::Rebuild => request::assistant_retry_wait_duration(error, self.attempt),
@@ -41,9 +52,18 @@ pub(super) fn retry_plan(
     semantic_output: bool,
     retry_count: u32,
     stream_retry_count: u32,
+    loading: bool,
 ) -> Option<RetryPlan> {
     if !error.is_retryable() {
         return None;
+    }
+    if loading {
+        return Some(RetryPlan {
+            request: RetryRequest::Unchanged,
+            attempt: stream_retry_count,
+            max_retries: request::STREAM_ATTEMPT_MAX_RETRIES,
+            loading,
+        });
     }
     if matches!(error, MimirError::ProviderStream { .. }) {
         // The failed attempt streamed nothing committed, so replaying the
@@ -53,6 +73,7 @@ pub(super) fn retry_plan(
             request: RetryRequest::Unchanged,
             attempt: stream_retry_count.saturating_add(1),
             max_retries: request::STREAM_ATTEMPT_MAX_RETRIES,
+            loading,
         });
     }
     if semantic_output {
@@ -62,6 +83,7 @@ pub(super) fn retry_plan(
         request: RetryRequest::Rebuild,
         attempt: retry_count.saturating_add(1),
         max_retries: request::ASSISTANT_RETRY_MAX_RETRIES,
+        loading,
     })
 }
 
@@ -153,4 +175,26 @@ pub(super) fn retry_refusal_reason(
             delay.as_millis(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loading_server_uses_up_no_retries() {
+        let error = |body: &str| MimirError::ProviderStatus {
+            status: 503,
+            message: body.into(),
+        };
+        let failure = mimir_types::classify_provider_http_failure(503, "Loading model", None);
+        let loading = MimirError::ProviderStream { failure };
+        let spent = request::STREAM_ATTEMPT_MAX_RETRIES;
+        let plan = retry_plan(&loading, false, 0, spent, loading.is_model_loading()).unwrap();
+        assert_eq!(plan.attempt, spent);
+        assert_eq!(plan.wait_delay(&loading), LOADING_POLL);
+        // Past the limit, and for every other refusal, the budget holds.
+        assert!(retry_plan(&loading, false, 0, spent, false).is_none());
+        assert!(!error("Service Unavailable").is_model_loading());
+    }
 }

@@ -85,27 +85,33 @@ impl OpenAiChatCompletions {
         let mut models = crate::discovery::parse_discovered_models(body.data);
         if llama_server
             && let [model] = models.as_mut_slice()
-            && model.metadata.context_length.is_none()
+            && let Some(props) = self.llama_server_props().await
         {
-            model.metadata.context_length = self.llama_server_context().await;
+            let metadata = &mut model.metadata;
+            // Older versions report the context of one slot only here.
+            metadata.context_length = metadata.context_length.or_else(|| {
+                props
+                    .pointer("/default_generation_settings/n_ctx")?
+                    .as_u64()
+                    .filter(|tokens| *tokens > 0)
+            });
+            metadata.thinking_switch = props
+                .get("chat_template")
+                .and_then(serde_json::Value::as_str)
+                .map(|template| template.contains("enable_thinking"));
         }
         Ok(models)
     }
 
-    /// The context of one slot, which older llama-server versions report only
-    /// in `/props`, beside `/v1`.
-    async fn llama_server_context(&self) -> Option<u64> {
+    /// What a llama-server says about its model in `/props`, beside `/v1`.
+    async fn llama_server_props(&self) -> Option<serde_json::Value> {
         let base = self.base_url.trim_end_matches('/');
         let origin = base.strip_suffix("/v1").unwrap_or(base);
         let mut request = self.client.get(format!("{origin}/props"));
         if let Some(auth_header) = request::auth_header(&self.auth) {
             request = request.header("Authorization", auth_header);
         }
-        let props: serde_json::Value = request.send().await.ok()?.json().await.ok()?;
-        props
-            .pointer("/default_generation_settings/n_ctx")?
-            .as_u64()
-            .filter(|tokens| *tokens > 0)
+        request.send().await.ok()?.json().await.ok()
     }
 }
 

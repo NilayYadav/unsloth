@@ -400,8 +400,14 @@ impl App {
                 .unwrap_or_else(|| format!("Thinking effort switched to {}", effort.as_str())),
             Err(error) => format!("Settings · save error: {error}"),
         };
+        let settings = self.server_offers_thinking_switch().then(|| {
+            let mut config = self.controller().configuration().settings;
+            crate::llm::connection::use_thinking_switch(&mut config);
+            config
+        });
         self.configure_in_background(
             SessionConfigChange {
+                settings,
                 reasoning: Some(effort),
                 ..Default::default()
             },

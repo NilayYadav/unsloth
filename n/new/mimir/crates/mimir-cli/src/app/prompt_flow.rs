@@ -739,6 +739,20 @@ impl App {
         self.set_thinking_effort(effort, Some(message));
     }
 
+    /// The chat template of the selected local server has a thinking switch that
+    /// nobody has used yet.
+    pub(super) fn server_offers_thinking_switch(&self) -> bool {
+        self.session
+            .connection
+            .as_ref()
+            .zip(self.session.config.thinking_switch.as_ref())
+            .is_some_and(|(connection, (provider, model))| {
+                connection.provider_id() == provider
+                    && connection.model() == model
+                    && !connection.thinking_toggle()
+            })
+    }
+
     fn say_no_reasoning_controls(&mut self) {
         let local = self.session.connection.as_ref().is_some_and(|connection| {
             crate::llm::connection::registry_for_session(&self.session.config)
@@ -762,7 +776,7 @@ impl App {
             return Some(current.next());
         };
         current.next_for_model(
-            connection.thinking_toggle(),
+            connection.thinking_toggle() || self.server_offers_thinking_switch(),
             connection.thinking_level_map(),
         )
     }
@@ -775,7 +789,7 @@ impl App {
             return Some(effort);
         };
         effort.clamp_to(&ThinkingEffort::supported_for_model(
-            connection.thinking_toggle(),
+            connection.thinking_toggle() || self.server_offers_thinking_switch(),
             connection.thinking_level_map(),
         ))
     }

@@ -800,17 +800,25 @@ async fn read_local_context_window(
             .iter_mut()
             .find(|model| model.id == model_id)?;
         let wire_id = model.api_model_id.as_deref().unwrap_or(&model.id);
-        let window = listed
-            .iter()
-            .find(|entry| entry.id == wire_id)
-            // A llama-server lists its one model by file name and serves any name.
-            .or_else(|| listed.first().filter(|_| listed.len() == 1))
-            .and_then(|entry| entry.metadata.context_length);
-        if window.is_some() {
-            model.context_window = window;
+        let entry = listed_model(&listed, wire_id);
+        let window = entry.and_then(|entry| entry.metadata.context_length);
+        if entry.and_then(|entry| entry.metadata.thinking_switch) == Some(true)
+            && !model.thinking_toggle
+            && model.thinking_level_map.is_none()
+        {
+            session_config.thinking_switch = Some((provider_id.into(), model_id.into()));
+            // Without a choice of the person the server's default holds.
+            model.thinking_toggle = session_config.thinking_chosen;
+        }
+        if window.is_some() || model.thinking_toggle {
+            if window.is_some() {
+                model.context_window = window;
+            }
             session_config
                 .custom_providers
-                .insert(provider_id.to_string(), provider);
+                .insert(provider_id.to_string(), provider.clone());
+        }
+        if window.is_some() {
             return None;
         }
     }
@@ -831,6 +839,35 @@ async fn read_local_context_window(
             store.models_path().display()
         )
     })
+}
+
+/// Turns the thinking switch of a local server into the model's control, once
+/// the person uses it.
+pub(crate) fn use_thinking_switch(session_config: &mut crate::session::SessionConfig) {
+    session_config.thinking_chosen = true;
+    let Some((provider_id, model_id)) = session_config.thinking_switch.clone() else {
+        return;
+    };
+    let Some(mut provider) = registry_for_session(session_config)
+        .provider(&provider_id)
+        .cloned()
+    else {
+        return;
+    };
+    for model in Arc::make_mut(&mut provider.models) {
+        model.thinking_toggle |= model.id == model_id;
+    }
+    session_config
+        .custom_providers
+        .insert(provider_id, provider);
+}
+
+fn listed_model<'a>(listed: &'a [DiscoveredModel], wire_id: &str) -> Option<&'a DiscoveredModel> {
+    listed
+        .iter()
+        .find(|entry| entry.id == wire_id)
+        // A llama-server lists its one model by file name and serves any name.
+        .or_else(|| listed.first().filter(|_| listed.len() == 1))
 }
 
 async fn list_local_models(
@@ -855,7 +892,7 @@ pub(crate) enum LocalServer {
     Silent,
     /// Answered, or not a local server.
     Ready {
-        lists_window: bool,
+        window: Option<u64>,
     },
 }
 
@@ -864,6 +901,7 @@ pub(crate) async fn ask_local_server(
     session_config: &crate::session::SessionConfig,
     credentials: &HashMap<String, ProviderCredential>,
     provider_id: &str,
+    model_id: &str,
 ) -> LocalServer {
     let registry = registry_for_session(session_config);
     let Some(provider) = registry.provider(provider_id).filter(|provider| {
@@ -871,15 +909,15 @@ pub(crate) async fn ask_local_server(
             && is_local_server(&provider.base_url)
             && supports_live_model_listing(provider.api_format)
     }) else {
-        return LocalServer::Ready {
-            lists_window: false,
-        };
+        return LocalServer::Ready { window: None };
     };
+    let wire_id = provider
+        .model(model_id)
+        .and_then(|model| model.api_model_id.as_deref())
+        .unwrap_or(model_id);
     match list_local_models(provider, credentials).await {
         Ok(models) => LocalServer::Ready {
-            lists_window: models
-                .iter()
-                .any(|model| model.metadata.context_length.is_some()),
+            window: listed_model(&models, wire_id).and_then(|entry| entry.metadata.context_length),
         },
         Err(error) if super::advice::is_loading(&error) => LocalServer::Loading,
         Err(_) => LocalServer::Silent,

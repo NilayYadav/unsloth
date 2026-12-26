@@ -187,6 +187,15 @@ impl ProviderFailure {
         matches!(self.disposition, ProviderFailureDisposition::Retryable)
     }
 
+    /// Returns whether a server refused only because its model is not loaded yet.
+    #[must_use]
+    pub fn is_model_loading(&self) -> bool {
+        matches!(
+            self.diagnostic,
+            FailureDiagnostic::ProviderHttp { status: 503 }
+        ) && says_model_is_loading(&self.message)
+    }
+
     /// Returns whether this failure is a provider-reported context overflow.
     #[must_use]
     pub const fn is_context_overflow(&self) -> bool {
@@ -218,6 +227,17 @@ pub const RETRYABLE_PROVIDER_STATUSES: [u16; 8] = [429, 500, 502, 503, 504, 520,
 #[must_use]
 pub fn is_retryable_provider_status(status: u16) -> bool {
     RETRYABLE_PROVIDER_STATUSES.contains(&status)
+}
+
+/// Whether a refusal says that the model is being loaded, in whatever words
+/// the server has for it. An overloaded server does not say so.
+#[must_use]
+pub fn says_model_is_loading(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("model")
+        && text
+            .split(|character: char| !character.is_alphabetic())
+            .any(|word| word == "loading")
 }
 
 /// Parses retry delay hints from provider HTTP response headers.
@@ -564,6 +584,13 @@ impl MimirError {
                 .is_some_and(|failure| failure.is_retryable())
     }
 
+    /// Returns whether a server refused only because its model is not loaded yet.
+    #[must_use]
+    pub fn is_model_loading(&self) -> bool {
+        self.provider_failure()
+            .is_some_and(|failure| failure.is_model_loading())
+    }
+
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -588,6 +615,23 @@ pub type Result<T> = std::result::Result<T, MimirError>;
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn only_a_server_that_loads_its_model_counts_as_loading() {
+        for (status, body, loading) in [
+            (503, r#"{"error":{"message":"Loading model"}}"#, true),
+            (503, "Model org/name is currently loading", true),
+            (503, "The model is overloaded, try again later", false),
+            (503, "Service Unavailable", false),
+            (500, "Loading model", false),
+        ] {
+            let failure = classify_provider_http_failure(status, body, None);
+            assert!(failure.is_retryable());
+            assert_eq!(failure.is_model_loading(), loading, "{status} {body}");
+            let error = MimirError::ProviderStream { failure };
+            assert_eq!(error.is_model_loading(), loading, "{status} {body}");
+        }
+    }
 
     #[test]
     fn typed_diagnostics_survive_provider_stream_adaptation() {

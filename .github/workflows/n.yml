@@ -50,7 +50,7 @@ jobs:
       - run: |
           set +e
           cargo fmt --all --check | head -60
-          cargo clippy --locked -p mimir-cli -p mimir-provider --all-targets --message-format short 2>&1 | grep -E 'warning|error' | sort | uniq -c | head -80
-          cargo test --locked -p mimir-cli -p mimir-provider --no-fail-fast --lib --bins 2>&1 | tail -150
+          cargo clippy --locked -p mimir-cli -p mimir-provider -p mimir-types -p mimir-agent --all-targets --message-format short 2>&1 | grep -E 'warning|error' | sort | uniq -c | head -80
+          cargo test --locked -p mimir-cli -p mimir-provider -p mimir-types -p mimir-agent --no-fail-fast --lib --bins 2>&1 | tail -150
           cargo test --locked -p mimir-cli --no-fail-fast --test tui_cli 2>&1 | tail -150
         working-directory: n/new/mimir

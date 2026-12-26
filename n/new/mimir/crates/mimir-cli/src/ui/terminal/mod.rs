@@ -26,6 +26,10 @@ use crate::{
     },
 };
 
+mod colors;
+
+use colors::ColorSupport;
+
 const FRAME_METRICS_WINDOW: usize = 120;
 const FRAME_METRICS_REPORT_EVERY: u64 = 120;
 
@@ -41,6 +45,7 @@ pub struct TerminalHost {
     prompt_cache: PromptRenderCache,
     restored: bool,
     mouse_capture: bool,
+    colors: ColorSupport,
 
     frame_metrics: FrameMetrics,
 }
@@ -71,6 +76,7 @@ impl TerminalHost {
             prompt_cache: PromptRenderCache::default(),
             restored: false,
             mouse_capture,
+            colors: ColorSupport::from_env(),
 
             frame_metrics: FrameMetrics::from_env(),
         })
@@ -90,6 +96,7 @@ impl TerminalHost {
             app,
             &mut self.transcript_cache,
             &mut self.prompt_cache,
+            self.colors,
             &mut self.frame_metrics,
         )?;
         Ok(())
@@ -125,12 +132,13 @@ fn draw_terminal<B: Backend<Error = io::Error>>(
     transcript_cache: &mut TranscriptRenderCache,
 
     prompt_cache: &mut PromptRenderCache,
+    colors: ColorSupport,
     frame_metrics: &mut FrameMetrics,
 ) -> io::Result<()> {
     let total_start = Instant::now();
     let mut timing = FrameTiming::default();
     terminal.draw(|frame| {
-        timing = render_frame(frame, app, transcript_cache, prompt_cache);
+        timing = render_frame(frame, app, transcript_cache, prompt_cache, colors);
     })?;
     timing.total = total_start.elapsed();
     frame_metrics.record(timing);
@@ -143,6 +151,7 @@ fn render_frame(
     transcript_cache: &mut TranscriptRenderCache,
 
     prompt_cache: &mut PromptRenderCache,
+    colors: ColorSupport,
 ) -> FrameTiming {
     let mut timing = FrameTiming::default();
     let area = frame.area();
@@ -157,6 +166,7 @@ fn render_frame(
 
     let selection_start = Instant::now();
     update_selection_snapshot(app, &prepared, frame.buffer_mut());
+    colors.apply(frame.buffer_mut());
     timing.selection = selection_start.elapsed();
     timing
 }

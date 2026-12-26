@@ -135,6 +135,7 @@ struct LoadingServer {
     address: String,
     stop: Arc<AtomicBool>,
     prompts: Arc<Mutex<Vec<String>>>,
+    left: Arc<AtomicUsize>,
     task: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -145,12 +146,12 @@ impl LoadingServer {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let prompts = Arc::new(Mutex::new(Vec::new()));
-        let (stopped, seen) = (Arc::clone(&stop), Arc::clone(&prompts));
+        let left = Arc::new(AtomicUsize::new(refusals));
+        let (stopped, seen, refuse) = (Arc::clone(&stop), Arc::clone(&prompts), Arc::clone(&left));
         let task = std::thread::spawn(move || {
-            let left = AtomicUsize::new(refusals);
             while !stopped.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((stream, _)) => answer(stream, &left, &seen),
+                    Ok((stream, _)) => answer(stream, &refuse, &seen),
                     Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
@@ -159,6 +160,7 @@ impl LoadingServer {
             address,
             stop,
             prompts,
+            left,
             task: Some(task),
         }
     }
@@ -212,6 +214,12 @@ fn answer(mut stream: TcpStream, left: &AtomicUsize, prompts: &Mutex<Vec<String>
             r#"{"error":{"message":"Loading model","type":"unavailable_error","code":503}}"#
                 .to_string(),
         )
+    } else if request.starts_with("GET /props ") {
+        (
+            "200 OK",
+            "application/json",
+            json!({"chat_template": "{% if enable_thinking %}<think>{% endif %}"}).to_string(),
+        )
     } else if request.starts_with("GET") {
         (
             "200 OK",
@@ -234,18 +242,59 @@ fn answer(mut stream: TcpStream, left: &AtomicUsize, prompts: &Mutex<Vec<String>
     );
 }
 
-/// The window comes from the server alone.
+/// The window and the thinking switch come from the server alone.
 fn local_model(base_url: &str) -> ProcessSandbox {
     let sandbox = ProcessSandbox::offline(base_url);
-    let path = sandbox.agent_dir().join("models.json");
-    let mut models: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    models["providers"]["process-test"]["models"]["offline"]
-        .as_object_mut()
-        .unwrap()
-        .remove("limit");
-    std::fs::write(&path, models.to_string()).unwrap();
+    let edit = |name: &str, change: &dyn Fn(&mut serde_json::Value)| {
+        let path = sandbox.agent_dir().join(name);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        change(&mut value);
+        std::fs::write(&path, value.to_string()).unwrap();
+    };
+    edit("models.json", &|models| {
+        models["providers"]["process-test"]["models"]["offline"] = json!({"name": "offline"});
+    });
+    edit("settings.json", &|settings| {
+        settings.as_object_mut().unwrap().remove("model");
+    });
     sandbox
+}
+
+fn body(request: &str) -> serde_json::Value {
+    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn effort_switches_the_thinking_of_a_local_server_once_it_is_used() {
+    let server = LoadingServer::start(0);
+    let sandbox = local_model(&server.address);
+    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
+    tui.wait_for_screen("offline");
+    let ask = |tui: &mut PtyProcess, count: usize| {
+        tui.type_text("Hello");
+        tui.send(ENTER);
+        tui.wait_until(
+            |screen| {
+                screen.matches("LOADED_AT_LAST").count() == count
+                    && !screen.contains("Esc: interrupt")
+            },
+            "the answer",
+        );
+    };
+    ask(&mut tui, 1);
+    tui.type_text("/effort off");
+    tui.send(ENTER);
+    tui.wait_for_screen("switched to off");
+    tui.wait_for_screen("\u{2022} off");
+    ask(&mut tui, 2);
+    let prompts = server.prompts.lock().unwrap();
+    // Until then the server's own default holds.
+    assert!(body(&prompts[0]).get("enable_thinking").is_none());
+    assert_eq!(
+        body(&prompts[1])["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
 }
 
 #[test]
@@ -265,8 +314,7 @@ fn a_prompt_waits_for_a_server_that_loads_its_model() {
     );
     // The window was unknown at the start; the output limit follows it now.
     let prompts = server.prompts.lock().unwrap();
-    let body: serde_json::Value =
-        serde_json::from_str(prompts[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let body = body(&prompts[0]);
     assert!(
         body["max_tokens"]
             .as_u64()
@@ -275,6 +323,38 @@ fn a_prompt_waits_for_a_server_that_loads_its_model() {
         body["max_tokens"]
     );
     assert_eq!(prompts.len(), 1);
+}
+
+#[test]
+fn a_server_that_loads_again_is_waited_for_and_the_wait_can_be_stopped() {
+    let server = LoadingServer::start(0);
+    let sandbox = local_model(&server.address);
+    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
+    tui.wait_for_screen("offline");
+    let hello = |tui: &mut PtyProcess| {
+        tui.type_text("Hello");
+        tui.send(ENTER);
+    };
+    hello(&mut tui);
+    tui.wait_for_screen("LOADED_AT_LAST");
+    // More refusals than a request may be repeated.
+    server.left.store(6, Ordering::Release);
+    hello(&mut tui);
+    tui.wait_for_screen("loading its model");
+    tui.wait_until_for(
+        Duration::from_secs(60),
+        |screen| screen.matches("LOADED_AT_LAST").count() == 2,
+        "the answer after loading again",
+    );
+    server.left.store(usize::MAX, Ordering::Release);
+    hello(&mut tui);
+    tui.wait_for_screen("loading its model");
+    tui.send(ESC);
+    tui.wait_until_for(
+        Duration::from_secs(5),
+        |screen| screen.contains("Interrupted.") && !screen.contains("Esc: interrupt"),
+        "the end of the wait",
+    );
 }
 
 #[test]

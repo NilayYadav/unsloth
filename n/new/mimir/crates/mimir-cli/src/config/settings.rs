@@ -32,6 +32,7 @@ fn apply_settings_json(settings: &mut MimirSettings, value: &Value, warnings: &m
         .and_then(ThinkingEffort::parse)
     {
         settings.thinking_effort = effort;
+        settings.thinking_chosen = true;
     }
     if let Some(default_provider) = value.get("defaultProvider") {
         settings.default_provider = non_empty_string(default_provider);

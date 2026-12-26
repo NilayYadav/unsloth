@@ -185,6 +185,17 @@ fn working_spans(app: &App) -> Vec<Span<'static>> {
                 format!("Working {}", crate::duration::format_live_duration(elapsed))
             }
         }
+    } else if app
+        .state
+        .view
+        .model_retry
+        .as_ref()
+        .is_some_and(|retry| retry.loading)
+    {
+        format!(
+            "The server is loading its model {}",
+            crate::duration::format_live_duration(elapsed)
+        )
     } else if let Some(retry) = &app.state.view.model_retry {
         let remaining = retry.remaining_delay(std::time::Instant::now());
         format!(

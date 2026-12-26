@@ -52,7 +52,7 @@ pub use delegation::{
 pub use error::{
     FailureDiagnostic, MimirError, ProviderFailure, RETRYABLE_PROVIDER_STATUSES, Result,
     classify_provider_http_failure, classify_provider_stream_failure, is_retryable_provider_status,
-    retry_after_from_headers,
+    retry_after_from_headers, says_model_is_loading,
 };
 
 #[doc(inline)]

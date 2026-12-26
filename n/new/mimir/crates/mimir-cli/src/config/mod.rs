@@ -91,6 +91,8 @@ impl Default for SubagentSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MimirSettings {
     pub thinking_effort: ThinkingEffort,
+    /// Whether a settings file names the effort.
+    pub thinking_chosen: bool,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub summary_model: Option<SummaryModelSettings>,
@@ -112,6 +114,7 @@ impl Default for MimirSettings {
     fn default() -> Self {
         Self {
             thinking_effort: ThinkingEffort::default(),
+            thinking_chosen: false,
             default_provider: None,
             default_model: None,
             summary_model: None,

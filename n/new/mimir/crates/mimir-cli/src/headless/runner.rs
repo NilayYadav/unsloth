@@ -509,6 +509,7 @@ pub(super) struct RunOutput<'a> {
     displayed: bool,
     /// A person watches: stderr is a terminal and stdout holds only the answer.
     shows_progress: bool,
+    told_loading: bool,
 }
 
 impl<'a> RunOutput<'a> {
@@ -528,6 +529,7 @@ impl<'a> RunOutput<'a> {
             started: false,
             displayed: false,
             shows_progress: format == OutputFormat::Text && io::stderr().is_terminal(),
+            told_loading: false,
         }
     }
 
@@ -557,7 +559,7 @@ impl<'a> RunOutput<'a> {
                 }
 
                 if self.shows_progress {
-                    write_progress(&event);
+                    self.write_progress(&event);
                 }
                 state.observe_event(&event, self.mode, plan);
                 self.write_event(&event, state)?;
@@ -630,6 +632,43 @@ impl<'a> RunOutput<'a> {
         }
     }
 
+    /// One line per step of a run, so a slow model does not look stuck.
+    fn write_progress(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::Tool(mimir_agent::events::ToolEvent::Started { name, input, .. }) => {
+                let detail = ["command", "path", "pattern", "query", "url"]
+                    .iter()
+                    .find_map(|key| input.get(key)?.as_str())
+                    .and_then(|text| text.lines().next())
+                    .unwrap_or_default();
+                let detail: String = detail.chars().take(100).collect();
+                eprintln!("  {name} {detail}");
+            }
+            SessionEvent::Run(mimir_agent::RunEvent::ModelRetryScheduled(retry))
+                if crate::llm::advice::is_loading(&retry.reason) =>
+            {
+                if !std::mem::replace(&mut self.told_loading, true) {
+                    eprintln!("  The server is loading its model");
+                }
+            }
+            SessionEvent::Run(mimir_agent::RunEvent::ModelRetryScheduled(retry)) => {
+                eprintln!(
+                    "  No answer ({}/{}), asking again in {} s: {}",
+                    retry.attempt,
+                    retry.max_attempts,
+                    retry.delay.as_secs().max(1),
+                    retry.reason
+                );
+            }
+            SessionEvent::Context(mimir_agent::events::ContextEvent::Checkpoint(checkpoint))
+                if checkpoint.phase == mimir_agent::HistoryCheckpointPhase::Running =>
+            {
+                eprintln!("  Compressing older messages to make room");
+            }
+            _ => {}
+        }
+    }
+
     fn write_finish(&mut self, summary: &Value, state: &RunState) -> Result<()> {
         match self.format {
             OutputFormat::Text => self.write_text_finish(state, &mut io::stdout().lock()),
@@ -696,36 +735,6 @@ impl<'a> RunOutput<'a> {
         writeln!(stdout)?;
         stdout.flush()?;
         Ok(())
-    }
-}
-
-/// One line per step of a run, so a slow model does not look stuck.
-fn write_progress(event: &SessionEvent) {
-    match event {
-        SessionEvent::Tool(mimir_agent::events::ToolEvent::Started { name, input, .. }) => {
-            let detail = ["command", "path", "pattern", "query", "url"]
-                .iter()
-                .find_map(|key| input.get(key)?.as_str())
-                .and_then(|text| text.lines().next())
-                .unwrap_or_default();
-            let detail: String = detail.chars().take(100).collect();
-            eprintln!("  {name} {detail}");
-        }
-        SessionEvent::Run(mimir_agent::RunEvent::ModelRetryScheduled(retry)) => {
-            eprintln!(
-                "  No answer ({}/{}), asking again in {} s: {}",
-                retry.attempt,
-                retry.max_attempts,
-                retry.delay.as_secs().max(1),
-                retry.reason
-            );
-        }
-        SessionEvent::Context(mimir_agent::events::ContextEvent::Checkpoint(checkpoint))
-            if checkpoint.phase == mimir_agent::HistoryCheckpointPhase::Running =>
-        {
-            eprintln!("  Compressing older messages to make room");
-        }
-        _ => {}
     }
 }
 

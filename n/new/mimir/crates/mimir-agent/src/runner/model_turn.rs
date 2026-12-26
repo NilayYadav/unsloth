@@ -422,6 +422,7 @@ struct ModelTurnState {
     context_window: u64,
     retry_count: u32,
     stream_retry_count: u32,
+    loading_since: Option<tokio::time::Instant>,
     overflow_checkpoint_attempted: bool,
     empty_replies: u32,
 }
@@ -662,6 +663,7 @@ async fn prepare_model_turn(
         context_window,
         retry_count: 0,
         stream_retry_count: 0,
+        loading_since: None,
         overflow_checkpoint_attempted: false,
         empty_replies: 0,
     };
@@ -1074,11 +1076,19 @@ async fn recover_failed_attempt(
         .await?;
     }
 
+    let loading = error.is_model_loading()
+        && !semantic_output
+        && state
+            .loading_since
+            .get_or_insert_with(tokio::time::Instant::now)
+            .elapsed()
+            < retry::LOADING_LIMIT;
     let retry_plan = retry::retry_plan(
         &error,
         semantic_output,
         state.retry_count,
         state.stream_retry_count,
+        loading,
     );
     if let Some(reason) =
         retry_plan.and_then(|plan| retry::retry_refusal_reason(execution, &error, plan))

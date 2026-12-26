@@ -170,9 +170,12 @@ impl App {
             }
 
             EventOutcome::ModelRetryScheduled(retry) => {
-                self.state
-                    .view
-                    .set_model_retry(retry.attempt, retry.max_attempts, retry.delay);
+                self.state.view.set_model_retry(
+                    retry.attempt,
+                    retry.max_attempts,
+                    retry.delay,
+                    crate::llm::advice::is_loading(&retry.reason),
+                );
             }
             EventOutcome::ExecutionFinished(_) => self.handle_execution_finished(stream_kind),
             EventOutcome::ExecutionStarted(snapshot) => self.handle_execution_started(snapshot),

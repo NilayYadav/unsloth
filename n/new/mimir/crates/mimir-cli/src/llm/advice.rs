@@ -49,7 +49,7 @@ fn cause(error: &str) -> Option<Cause> {
 
 /// Whether a server refused only because it is still loading its model.
 pub(crate) fn is_loading(error: &str) -> bool {
-    error.to_lowercase().contains("loading model")
+    error.contains("503") && mimir_types::says_model_is_loading(error)
 }
 
 /// The next step after a failed turn, in one or two sentences.
@@ -69,7 +69,7 @@ pub(crate) fn next_step(error: &str, base_url: Option<&str>) -> Option<String> {
             "{server} answers, but has no chat endpoint there. The address usually ends in /v1; /model changes it."
         ),
         Cause::UnknownModel => {
-            "The server does not offer this model. Choose one it lists with /model.".into()
+            "Load this model on the server, or choose another one with /model.".into()
         }
         Cause::Window(Some(window)) if window < FIXED_REQUEST_TOKENS * 2 => format!(
             "Mimir's instructions and tools alone take about {FIXED_REQUEST_TOKENS} tokens. Start the server with a larger context, 16384 or more (llama-server: -c 16384, Unsloth Studio: Context Length), then open a /new session."
@@ -121,7 +121,7 @@ mod tests {
             ),
             (
                 "Provider stream error: HTTP 404: model `x` not found",
-                "does not offer this model",
+                "Load this model",
             ),
             (
                 "Provider error: Assembled request needs an estimated 4997 input tokens plus 256 safety tokens, exceeding the 4096-token context window; recovery stopped",

@@ -26,15 +26,16 @@ const LOADING_POLL: Duration = Duration::from_secs(1);
 
 impl SessionController {
     /// Waits while a local server loads its model, and reads the context window
-    /// of a server that was not ready when the session opened. A server that
-    /// answered once is not asked again.
+    /// of a server that was not ready when the session opened. A server is not
+    /// asked again once the window is known.
     pub(super) async fn wait_for_local_server(
         &self,
         token: &CancellationToken,
         remaining: Option<Duration>,
     ) {
         let configuration = self.configuration();
-        let Some(provider) = configuration.selected.provider.clone() else {
+        let selected = &configuration.selected;
+        let Some((provider, model)) = selected.provider.clone().zip(selected.model.clone()) else {
             return;
         };
         let answered = self
@@ -53,7 +54,7 @@ impl SessionController {
             let asked = tokio::select! {
                 biased;
                 () = token.cancelled() => return,
-                asked = ask_local_server(&configuration.settings, &credentials, &provider) => asked,
+                asked = ask_local_server(&configuration.settings, &credentials, &provider, &model) => asked,
             };
             match asked {
                 LocalServer::Loading if tokio::time::Instant::now() < deadline => {
@@ -62,13 +63,16 @@ impl SessionController {
                         self.tell_loading();
                     }
                 }
-                LocalServer::Ready { lists_window } => {
-                    *self
-                        .answered_provider
-                        .lock()
-                        .expect("answered provider mutex poisoned") = Some(provider);
-                    if lists_window && self.context_window() == 0 {
+                LocalServer::Ready { window } => {
+                    let known = self.context_window() != 0;
+                    if window.is_some() && !known {
                         self.refresh_capabilities();
+                    }
+                    if window.is_some() || known {
+                        *self
+                            .answered_provider
+                            .lock()
+                            .expect("answered provider mutex poisoned") = Some(provider);
                     }
                     return;
                 }

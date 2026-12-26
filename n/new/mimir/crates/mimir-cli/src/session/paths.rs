@@ -204,6 +204,10 @@ pub struct SessionConfig {
     pub thinking_effort: ThinkingEffort,
     /// Settings default, distinct from the active/saved request override.
     pub(crate) default_thinking_effort: ThinkingEffort,
+    /// Whether the person set the effort, so a server's own default is not overridden.
+    pub(crate) thinking_chosen: bool,
+    /// The provider and model whose local server offers a thinking switch.
+    pub(crate) thinking_switch: Option<(String, String)>,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub summary_model: Option<SummaryModelSettings>,
@@ -315,6 +319,8 @@ impl SessionConfig {
             agent_dir: ConfigStore::from_env().agent_dir().to_path_buf(),
             thinking_effort: ThinkingEffort::default(),
             default_thinking_effort: ThinkingEffort::default(),
+            thinking_chosen: false,
+            thinking_switch: None,
             default_provider: None,
             default_model: None,
             summary_model: None,
@@ -387,6 +393,7 @@ impl SessionConfig {
     pub(crate) fn apply_settings(&mut self, settings: crate::config::MimirSettings) {
         self.thinking_effort = settings.thinking_effort;
         self.default_thinking_effort = settings.thinking_effort;
+        self.thinking_chosen = settings.thinking_chosen;
         self.default_provider = settings.default_provider;
         self.default_model = settings.default_model;
         self.summary_model = settings.summary_model;

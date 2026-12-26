@@ -38,6 +38,7 @@ pub(crate) struct ModelRetryView {
     pub(crate) max_attempts: u32,
     pub(crate) delay: Duration,
     pub(crate) scheduled_at: Instant,
+    pub(crate) loading: bool,
 }
 
 impl ModelRetryView {
@@ -141,8 +142,15 @@ impl ViewState {
         self.dirty = true;
     }
 
-    pub(crate) fn set_model_retry(&mut self, attempt: u32, max_attempts: u32, delay: Duration) {
+    pub(crate) fn set_model_retry(
+        &mut self,
+        attempt: u32,
+        max_attempts: u32,
+        delay: Duration,
+        loading: bool,
+    ) {
         self.model_retry = Some(ModelRetryView {
+            loading,
             attempt,
             max_attempts,
             delay,

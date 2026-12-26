@@ -34,6 +34,8 @@ pub struct DiscoveredModelMetadata {
     pub output_modalities: Option<Vec<String>>,
     pub reasoning: Option<bool>,
     pub tool_call: Option<bool>,
+    /// Whether the chat template turns thinking on and off by `enable_thinking`.
+    pub thinking_switch: Option<bool>,
 }
 
 impl DiscoveredModelMetadata {
@@ -91,7 +93,10 @@ pub(crate) fn parse_discovered_models(data: Vec<WireModelEntry>) -> Vec<Discover
                 id: entry.id,
                 metadata: DiscoveredModelMetadata {
                     name: None,
-                    rank: None,
+                    rank: fields
+                        .get("loaded")
+                        .and_then(serde_json::Value::as_bool)
+                        .map(|loaded| u32::from(!loaded)),
                     reasoning_efforts: None,
                     // llama-server reports the context of one slot as `meta.n_ctx`,
                     // vLLM and SGLang as `max_model_len`.
@@ -122,18 +127,42 @@ pub(crate) fn parse_discovered_models(data: Vec<WireModelEntry>) -> Vec<Discover
                         .get("tool_call")
                         .or_else(|| fields.get("toolCall"))
                         .and_then(serde_json::Value::as_bool),
+                    // Unsloth Studio names the switch of the loaded model.
+                    thinking_switch: fields
+                        .pointer("/capabilities/reasoning_style")
+                        .map(|style| {
+                            style == "enable_thinking"
+                                && fields.pointer("/capabilities/reasoning_always_on")
+                                    != Some(&serde_json::Value::Bool(true))
+                        }),
                 },
             })
         })
         .collect::<Vec<_>>();
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
+    // A server that lists every downloaded model says which one is loaded.
+    models.sort_by_key(|model| model.metadata.rank);
     models
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_loaded_model_comes_first() {
+        let models = parse_discovered_models(
+            [("a", false), ("c", true), ("b", false)]
+                .into_iter()
+                .map(|(id, loaded)| {
+                    serde_json::from_value(serde_json::json!({"id": id, "loaded": loaded})).unwrap()
+                })
+                .collect(),
+        );
+        let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["c", "a", "b"]);
+    }
 
     #[test]
     fn local_servers_report_the_context_they_run_with() {
