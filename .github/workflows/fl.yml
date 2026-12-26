@@ -1,0 +1,40 @@
+name: fl
+on:
+  push:
+    branches: [mimir-w49]
+    paths: ["fl/**", ".github/workflows/fl.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mimir-w49-fl
+  cancel-in-progress: true
+env:
+  CARGO_TERM_PROGRESS_WHEN: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+defaults:
+  run:
+    shell: bash
+jobs:
+  flake:
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [new, head]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH
+      - run: cargo guests 2>&1 | tail -1
+        working-directory: r/${{ matrix.tree }}/mimir
+      - run: |
+          set +e
+          cargo test --locked -p mimir-cli --bin mimir --no-run 2>&1 | tail -2
+          for i in $(seq 15); do cargo test --locked -p mimir-cli --bin mimir 2>&1 | grep -E 'FAILED|test result|panicked'; done > all.txt; echo "15 RUNS"; grep -E 'FAILED$|test result' all.txt | sed -E 's/finished in.*//' | sort | uniq -c; grep -oE 'finished in [0-9.]+s' all.txt | tr '\n' ' '
+          for i in 1 2 3; do cargo test --locked -p mimir-cli --bin mimir callback_replace_models_preserves 2>&1 | grep -oE 'finished in [0-9.]+s'; done
+        working-directory: r/${{ matrix.tree }}/mimir
