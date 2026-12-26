@@ -696,6 +696,7 @@ fn native_model_from_wit(
         catalog_model_id: None,
         api_format: None,
         context_window: descriptor.context_window,
+        context_window_measured: false,
         max_output_tokens: descriptor.max_output_tokens,
         input_modalities: None,
         capabilities: mimir_provider::ProviderCapabilities {
