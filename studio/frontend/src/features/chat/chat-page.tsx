@@ -523,7 +523,7 @@ function useBrowserChatHost(active: boolean, overlay = false): void {
         useChatArtifactsStore.getState().stageFixPrompt(prompt);
         if (overlay) useBrowserStore.getState().closePanel();
       },
-      // No mark sending in the overlay, which would hide the reply; a prompt is staged instead, as in compare.
+      // No mark sending in the overlay: it would hide the reply.
       sendAnnotations: overlay ? null : (annotations, files, place) => sendDocumentAnnotations(aui, annotations, files, place),
       attachToChat: (file) =>
         aui
@@ -1321,7 +1321,6 @@ function useCompareVariant(pairId: string): {
     };
     listStoredChatThreads({ pairId })
       .then(async (threads) => {
-        // The listing leaves the settings out.
         const saved = await Promise.all(threads.map(({ id }) => getStoredChatThreadReadResult(id, { bounded: true })));
         if (saved.some(({ unread }) => unread)) throw new Error("A comparison's settings were not read");
         adoptCompareSettings(
@@ -3115,7 +3114,6 @@ const ContextPanel = lazy(() =>
   })),
 );
 
-// `search` comes from RootLayout so ChatPage stays mounted off-route; `active` is false there.
 function connectionPreserveThinking(
   provider: ExternalProviderConfig | null | undefined,
   modelId: string | null | undefined,
@@ -3453,7 +3451,7 @@ export function ChatPage({
   } else if (newChatIdentityBlankedRef.current !== search.new) {
     newChatIdentityBlankedRef.current = null;
   }
-  // Re-latch after every blank: a nonce whose chat was deleted while hidden comes back on a fresh thread.
+  // Re-latch after every blank: a nonce whose chat was deleted while hidden returns on a fresh thread.
   const newChatRef = useRef<{ nonce: string; threadId: string } | null>(null);
   if (search.new && activeThreadId && newChatIdentityBlankedRef.current === search.new) {
     newChatRef.current = { nonce: search.new, threadId: activeThreadId };
