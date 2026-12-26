@@ -16624,6 +16624,23 @@ def _prompts_from_ram_with_room(cmd: Sequence[str], env: Mapping[str, str]) -> b
         return False
 
 
+def _x86_64_windows() -> bool:
+    return sys.platform == "win32" and _x86_64_linux_or_windows()
+
+
+def _qwen4_iq3_16gb_prompts(cmd: Sequence[str], env: Mapping[str, str]) -> bool:
+    """The one Windows launch these were timed on. UD-Q4_K_XL there missed a limit of the test."""
+    model = os.path.basename(_last_flag_value(cmd, frozenset({"-m", "--model"})) or "").lower()
+    return (
+        model.startswith(_QWEN4_LONG_CTX_QUANTS[1])
+        and _last_flag_value(cmd, frozenset(_UBATCH_FLAGS)) == "1024"
+        and _argv_moe_cache_auto(cmd)
+        and _argv_loads_pinned(cmd, env)
+        and _extra_args_requests_dflash(cmd, env)
+        and "LLAMA_KV_LEND" not in env
+    )
+
+
 def _moe_cache_near_compute(cmd: Sequence[str], env: Mapping[str, str]) -> bool:
     return env.get(_KV_LEND_KEEP_ENV, "0").strip() in ("", "0")
 
@@ -17518,6 +17535,23 @@ _PIN_OPT_INS = (
         host = _x86_64_linux,
         cuda_sms = frozenset({89}),
         markers = (_MOE_CACHE_PLACED_MARKER,),
+    ),
+    *(
+        _PinOptIn(
+            name,
+            name.replace("LLAMA_", "UNSLOTH_", 1),
+            _LLAMA_LIB_GLOBS,
+            _QWEN4_ARCHS,
+            requires = requires,
+            when = _qwen4_iq3_16gb_prompts,
+            host = _x86_64_windows,
+            free_mib = _KV_LEND_FREE_MIB_16,
+            cuda_sms = frozenset({120}),
+        )
+        for name, requires in (
+            ("LLAMA_MOE_PROMPT_CHAIN", ()),
+            ("LLAMA_MOE_EXPERTS_AT", ("LLAMA_MOE_PROMPT_CHAIN",)),
+        )
     ),
     # Measured a win on ROCm Gemma 4 only: Qwen4 was slower, CUDA is unmeasured (#24831).
     _PinOptIn(

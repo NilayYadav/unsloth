@@ -68,6 +68,8 @@ ALL = (
     "LLAMA_MOE_PROMPT_CHAIN",
     "LLAMA_MOE_EXPERTS_AT",
     "LLAMA_MOE_EXPERTS_AT",
+    "LLAMA_MOE_PROMPT_CHAIN",  # Windows, RTX 50
+    "LLAMA_MOE_EXPERTS_AT",
     # 16 GB Gemma 4 on ROCm, beside a user's LLAMA_KV_LEND
     "LLAMA_KV_LEND_CARRY",
     "LLAMA_SERVER_LM_TAIL_MERGE",
@@ -2825,6 +2827,37 @@ def test_launches_get_the_room_for_the_prompt_switches_on_rtx_40(
     monkeypatch.setenv("UNSLOTH_MOE_PROMPT_CHAIN", "off")
     off = env_of(launch)
     assert limits(off) == limits(env_of(launch, old)) and not {CHAIN, EXPERTS_AT} & set(off)
+
+
+def test_prompt_switches_on_windows_only_for_the_timed_16_gb_launch(tmp_path, linux, monkeypatch):
+    both = {CHAIN: "1", EXPERTS_AT: "1"}
+    iq3 = [*_from_ram("1024", IQ3_GGUF), *DFLASH]
+    timed = {"sm": 120, "free": (15754,)}
+    assert _prompt_switches(tmp_path, iq3, **timed) == {}  # Linux
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert _prompt_switches(tmp_path, iq3, **timed) == both
+    for args in (
+        [*_from_ram("1024"), *DFLASH],
+        [*_from_ram("2048", IQ3_GGUF), *DFLASH],
+        [*_from_ram("1024", IQ3_GGUF), *MTP],
+        [*iq3, "--moe-cache-mib", "0"],
+        ["-m", IQ3_GGUF, *CACHE, "--ubatch-size", "1024", *DFLASH],
+    ):
+        assert _prompt_switches(tmp_path, args, **timed) == {}, args
+    for other in (
+        {"sm": 89},
+        {"sm": 121},
+        {"free": (11500,)},
+        {"free": (24100,)},
+        {"arch": "gemma4"},
+        {"backend": "rocm"},
+        {"n_gpus": 2},
+        {"env": {"LLAMA_KV_LEND": "8192"}},
+        {"env": {CHAIN: "0"}},
+    ):
+        assert _prompt_switches(tmp_path, iq3, **{**timed, **other}) == {}, other
+    monkeypatch.setenv("UNSLOTH_MOE_PROMPT_CHAIN", "off")
+    assert _prompt_switches(tmp_path, iq3, **timed) == {}
 
 
 LEND = "LLAMA_KV_LEND"
