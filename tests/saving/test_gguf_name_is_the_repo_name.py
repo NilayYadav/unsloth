@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""llama.cpp's converters take general.name from the folder they read, so no export may hand them a temporary name."""
-
 import contextlib
 import importlib.util
 import json
@@ -200,7 +198,6 @@ def lora(monkeypatch, temp, tmp_path):
     monkeypatch.setattr(save_mod, "raise_if_merging_mistral_format_view", lambda *args: None)
 
     def rewrite():
-        # What rsLoRA, alpha_pattern, per-expert and split adapters do.
         def rewritten(
             model,
             tokenizer,
@@ -293,7 +290,6 @@ def test_decision_push_and_save_use_the_repo_and_the_folder_name(monkeypatch, te
 
 
 def test_mac_decision_save_merges_into_a_folder_with_the_save_folders_name(monkeypatch, tmp_path):
-    # By path, as unsloth/__init__.py loads it on Apple Silicon.
     monkeypatch.delitem(sys.modules, "unsloth._decision_common", raising = False)
     path = Path(__file__).resolve().parents[2] / "unsloth" / "models" / "decision_mlx.py"
     spec = importlib.util.spec_from_file_location("_decision_mlx_under_test", path)

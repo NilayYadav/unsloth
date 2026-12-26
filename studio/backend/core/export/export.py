@@ -29,7 +29,7 @@ except Exception as _unsloth_exc:
 
 try:
     from unsloth.disk_utils import gguf_folder_name
-except ImportError:  # an older unsloth, or a runtime without it
+except ImportError:
 
     def gguf_folder_name(name):
         return "model"

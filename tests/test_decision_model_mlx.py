@@ -368,7 +368,6 @@ def test_clef_trains_calibrates_saves_and_reloads(
     monkeypatch.setattr(gguf, "_pid_alive", lambda pid: False)
     (tmp_path / "gguf" / ".unsloth-merged-1-left").mkdir(parents = True)
     model.save_pretrained_gguf(tmp_path / "gguf", tokenizer)
-    # llama.cpp's converter names the GGUF after the merged folder.
     assert seen[0][3].name == "gguf"
     assert seen[0][3].parent.name.startswith(f".unsloth-merged-{os.getpid()}-")
     assert "model.safetensors" in seen[0][0] and "adapter_config.json" not in seen[0][0]

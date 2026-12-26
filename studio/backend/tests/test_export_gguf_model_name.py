@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""llama.cpp's converters take general.name from the folder they read: never Studio's temporary one."""
-
 from __future__ import annotations
 
 import importlib.util
@@ -45,7 +43,6 @@ def test_gguf_export_converts_from_a_folder_with_the_users_name(
 
     export_mod, backend, save_dir, _cwd = _backend(monkeypatch, tmp_path, _Model())
     _use_the_real_name_helper(export_mod, monkeypatch)
-    # Without a token a push ends after the local files are written.
     monkeypatch.setattr(export_mod, "_hub_push_token", lambda token: None)
     backend.export_gguf(str(save_dir), "q8_0", push_to_hub = push, repo_id = repo_id)
     assert seen[0].name == name
