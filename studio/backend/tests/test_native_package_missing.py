@@ -70,7 +70,6 @@ def host(monkeypatch):
         ("Windows", "ARM64", "vulkan", True),
         ("Linux", "x86_64", "cuda", True),
         ("Windows", "AMD64", "cuda", True),
-        # Not in our release: the upstream fallback has it.
         ("Linux", "x86_64", "rocm", True),
         ("Windows", "AMD64", "rocm", True),
         ("Darwin", "arm64", "auto", True),
@@ -176,7 +175,6 @@ def test_the_download_api_refuses_before_it_starts(host, monkeypatch):
     assert refused.status_code == 409 and "no package for Linux aarch64" in refused.detail
     scoped = dict(scope_id = "diffusion", files = [H3_IMAGE_GGUF])
     assert _download(H3_IMAGE, monkeypatch, **scoped).status_code == 409
-    # Diffusers reads this one, and a chat GGUF is nobody's image model.
     assert _download("unsloth/FLUX.2-klein-4B-GGUF", monkeypatch, gguf_variant = "Q4_K_M") is None
     assert _download("unsloth/Qwen3-4B-GGUF", monkeypatch, gguf_variant = "Q4_K_M") is None
     assert _download(H3_IMAGE, monkeypatch, detected = False, gguf_variant = "UD-Q4_K_XL") is None
@@ -204,7 +202,6 @@ def _plan(monkeypatch):
 def test_the_images_page_and_the_hub_get_the_reason_in_the_plan(host, monkeypatch):
     host(*SPARK)
     plan = _plan(monkeypatch)
-    # Reported: a failed plan makes the page start the load, and with it the download.
     assert plan.entries == [] and plan.total_bytes == 0
     assert plan.incompatible_code == r.NO_ENGINE_PACKAGE_CODE
     assert "Pick MiniMaxAI/MiniMax-H3-Image instead" in plan.incompatible_reason

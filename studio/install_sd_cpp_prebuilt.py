@@ -350,7 +350,6 @@ def pinned_release_ships(*, system: str, machine: str, accelerator: str) -> Opti
     return chosen is not None
 
 
-# What the upstream fallback builds; it has no ARM64 build but the Mac one.
 _UPSTREAM_PACKAGES = {
     ("linux", "x64"): ("auto", "cpu", "vulkan", "rocm"),
     ("windows", "x64"): ("auto", "cpu", "cuda", "vulkan", "rocm"),

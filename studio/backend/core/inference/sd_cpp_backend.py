@@ -754,7 +754,6 @@ def h3_gpu_build_expected(binary: Optional[str], accelerator: str) -> bool:
 
 
 def native_package_missing(accelerator: str) -> bool:
-    """No release has a build for this host and accelerator, so an install cannot succeed. Unknown is False."""
     import platform
     try:
         return (
@@ -763,7 +762,7 @@ def native_package_missing(accelerator: str) -> bool:
             )
             is False
         )
-    except Exception as exc:  # noqa: BLE001 -- cannot tell -> let the install answer
+    except Exception as exc:  # noqa: BLE001
         logger.debug("native package check failed: %s", exc)
         return False
 

@@ -317,7 +317,6 @@ async def _refuse_stale_scoped_download(
 
 
 def _reject_unrunnable_media_gguf(repo_id: str) -> None:
-    """An image GGUF that no engine here can load is refused before the download, not after it."""
     from utils.hardware import hardware as hw
 
     if not hw.DETECTION_COMPLETE.is_set():
@@ -328,7 +327,7 @@ def _reject_unrunnable_media_gguf(repo_id: str) -> None:
 
         fam = detect_family_for_pick(repo_id)
         reason = native_package_refusal(fam) if native_gguf_only(fam, "gguf") else None
-    except Exception as exc:  # noqa: BLE001 -- cannot tell -> the load answers
+    except Exception as exc:  # noqa: BLE001
         logger.debug("engine package check failed for %s: %s", repo_id, exc)
         return
     if reason:

@@ -1105,7 +1105,6 @@ def native_package_refusal(
     gpu_ordinal: Optional[int] = None,
     outgrows_torch: bool = False,
 ) -> Optional[str]:
-    """Why a native GGUF load cannot run here and what does, or None when a build is installed or can be."""
     if fam is None or model_kind != "gguf" or not family_sd_cpp_supported(fam):
         return None
     target = resolve_diffusion_device_target()
@@ -1402,7 +1401,6 @@ def predict_engine(
     # stage sd-cli's companions for a load the router sends to diffusers. With nothing resident (or
     # a moved pin) the install lands on the pinned prebuilt, which is current by definition.
     clear_native_start_failure()
-    # Nor is it available where no release has a build for this host.
     package_refusal = native_package_refusal(
         fam, model_kind = "gguf", gpu_ordinal = gpu_ordinal, outgrows_torch = outgrows_torch
     )

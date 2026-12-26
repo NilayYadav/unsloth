@@ -1854,7 +1854,6 @@ def h3_gguf_engine(
 
 
 def _h3_no_gpu_package_notice(fam: Any, gpu_ordinal: Optional[int] = None) -> Optional[str]:
-    """This GPU has no sd.cpp build, so the GGUF would render on the processor: say so before the download."""
     from .diffusion_engine_router import _install_accelerator_for
     from .sd_cpp_backend import (
         h3_install_accelerator,

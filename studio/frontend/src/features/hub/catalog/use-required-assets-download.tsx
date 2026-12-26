@@ -168,7 +168,6 @@ export function useRequiredAssetsDownload({
   return {
     checking,
     checkpointInstalled: installed?.plan === resolvePlan,
-    /** What to know before the download: the file cannot run on this PC, or only slowly. */
     hostNote: note?.plan === resolvePlan ? note.text : null,
     request,
     dialog: (
