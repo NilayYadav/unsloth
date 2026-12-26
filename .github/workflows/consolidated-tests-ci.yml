@@ -2144,7 +2144,7 @@ jobs:
     name: "Core zoo (${{ matrix.combo.label }}, ${{ matrix.shard }}/2)"
     runs-on: ubuntu-24.04
     # ubuntu-24.04 mixes fast and slow runner generations; a tighter cap cancelled healthy cells.
-    timeout-minutes: 65
+    timeout-minutes: 120
     env:
       UNSLOTH_ZOO_REF: ${{ needs.resolve-zoo-ref.outputs.sha }}
       MATRIX_COMBO_ID: ${{ matrix.combo.id }}
