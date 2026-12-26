@@ -68,7 +68,7 @@ pub(crate) async fn summarize_branch(
         .join("\n\n");
     history = truncate_middle_with_marker(
         &history,
-        input_char_budget,
+        input_char_budget.min(summary.window_chars(max_tokens, &history)),
         "\n[... abandoned branch middle omitted ...]\n",
     );
     let operations = file_operations.render();

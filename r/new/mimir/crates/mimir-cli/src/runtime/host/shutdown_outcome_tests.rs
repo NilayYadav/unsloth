@@ -346,7 +346,7 @@ fn test_provider(model: &str) -> mimir_provider::registry::ProviderSpec {
     mimir_provider::registry::ProviderSpec {
         id: "host-replacement-provider".to_string(),
         name: "Host replacement provider".to_string(),
-        base_url: "http://localhost/v1".to_string(),
+        base_url: "http://provider.invalid/v1".to_string(),
         api_format: mimir_provider::registry::ApiFormat::OpenAiChatCompletions,
         credential_kind: mimir_provider::registry::CredentialKind::ApiKey,
         auth: mimir_provider::registry::AuthRequirement::None,

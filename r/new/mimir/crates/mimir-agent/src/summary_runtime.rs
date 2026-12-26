@@ -16,7 +16,7 @@ use std::{
 // Provider tokenizers are not exposed, so cap the conservative token-to-character estimate.
 const SUMMARY_INPUT_HARD_CAP_CHARS: usize = 24_000;
 const SUMMARY_REQUEST_OVERHEAD_TOKENS: u64 = 256;
-const CONSERVATIVE_CHARS_PER_TOKEN: u64 = 2;
+const LETTERS_PER_TOKEN: u64 = 2;
 
 use mimir_provider::{
     CompletionRequest, CompletionResponse, Provider, ProviderOptions, StreamAccumulator,
@@ -140,18 +140,22 @@ impl SummaryRuntime {
     }
 
     /// Bounds summary input by known model limits and the summary size cap.
-    pub(crate) fn input_char_budget(&self, target_output_tokens: u32) -> usize {
+    pub(crate) fn input_char_budget(&self, target_output_tokens: u32, input: &str) -> usize {
+        self.window_chars(target_output_tokens, input)
+            .min(SUMMARY_INPUT_HARD_CAP_CHARS)
+    }
+
+    /// How much text like `input` the model's window holds beside the summary.
+    pub(crate) fn window_chars(&self, target_output_tokens: u32, input: &str) -> usize {
         let context_window = self.selection.model.context_window.unwrap_or_default();
         if context_window == 0 {
-            return SUMMARY_INPUT_HARD_CAP_CHARS;
+            return usize::MAX;
         }
         let output_tokens = u64::from(self.bounded_max_tokens(target_output_tokens));
         let input_tokens = context_window
             .saturating_sub(output_tokens)
             .saturating_sub(SUMMARY_REQUEST_OVERHEAD_TOKENS);
-        usize::try_from(input_tokens.saturating_mul(CONSERVATIVE_CHARS_PER_TOKEN))
-            .unwrap_or(usize::MAX)
-            .min(SUMMARY_INPUT_HARD_CAP_CHARS)
+        chars_within(input, input_tokens)
     }
 
     /// Bounds a summary request by the model's known nonzero output capability.
@@ -446,6 +450,24 @@ impl SummaryRuntime {
             cancellation: tokio_util::sync::CancellationToken::new(),
         }
     }
+}
+
+/// How many characters of text like `input` fit into `tokens`. A digit or a
+/// sign is a token of its own, so a log holds far more of them than prose.
+fn chars_within(input: &str, tokens: u64) -> usize {
+    let budget = tokens.saturating_mul(LETTERS_PER_TOKEN);
+    let mut used = 0_u64;
+    for (count, character) in input.chars().enumerate() {
+        used += if character.is_ascii_alphabetic() || character == ' ' {
+            1
+        } else {
+            LETTERS_PER_TOKEN
+        };
+        if used > budget {
+            return count;
+        }
+    }
+    usize::try_from(budget).unwrap_or(usize::MAX)
 }
 
 /// Retain usage observed before interruption and await the transport's cleanup.

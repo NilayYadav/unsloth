@@ -2080,11 +2080,11 @@ impl CheckpointFacts {
         );
         self.narrative_carried_forward = true;
         let started = Instant::now();
-        let input = conversation_summary_input(
-            Some(&prior),
-            &turns,
-            summary.input_char_budget(TOOL_SUMMARY_MAX_TOKENS),
+        let budget = summary.input_char_budget(
+            TOOL_SUMMARY_MAX_TOKENS,
+            &format!("{prior}\n{}", turns.join("\n")),
         );
+        let input = conversation_summary_input(Some(&prior), &turns, budget);
         let request = CompletionRequest {
             model: String::new(),
             messages: vec![Message::user(input)],
@@ -3154,7 +3154,8 @@ async fn summarize_tool_response(
     let Some(summary) = summary else {
         return Ok((fallback, Usage::default()));
     };
-    let response = clip_summary_input(response, summary.input_char_budget(TOOL_SUMMARY_MAX_TOKENS));
+    let budget = summary.input_char_budget(TOOL_SUMMARY_MAX_TOKENS, response);
+    let response = clip_summary_input(response, budget);
     let request = CompletionRequest {
         model: String::new(),
         messages: vec![Message::user(format!("Response:\n{response}"))],
@@ -4124,8 +4125,37 @@ mod tests {
             requests
                 .iter()
                 .all(|request| request.messages[0].model_text().chars().count()
-                    <= runtime.input_char_budget(TOOL_SUMMARY_MAX_TOKENS) + 10)
+                    <= runtime.input_char_budget(TOOL_SUMMARY_MAX_TOKENS, "") + 10)
         );
+    }
+
+    #[tokio::test]
+    async fn summaries_of_text_full_of_numbers_fit_the_window() {
+        let (runtime, provider) = summary_capture(Duration::ZERO, "captured facts");
+        // About 25 tokens per line, so an 8,192 window holds 300 of them.
+        let line = "[00012] step pack-12 ok in 34 ms, 345 files\n";
+        let log = line.repeat(3_000);
+        summarize_tool_response(
+            Some(&runtime),
+            &log,
+            Duration::from_secs(1),
+            &test_cancellation(),
+        )
+        .await
+        .unwrap();
+        let abandoned = [Message::user(log)];
+        crate::branch_summary::summarize_branch(&runtime, &abandoned, 80_000, 512, None)
+            .await
+            .unwrap();
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            let lines = request.messages[0]
+                .model_text()
+                .matches("step pack")
+                .count();
+            assert!((200..300).contains(&lines), "{lines}");
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,150 @@
+diff --git a/mimir/crates/mimir-agent/src/branch_summary.rs b/mimir/crates/mimir-agent/src/branch_summary.rs
+index 5043cd9642..6cf35a66ed 100644
+--- a/mimir/crates/mimir-agent/src/branch_summary.rs
++++ b/mimir/crates/mimir-agent/src/branch_summary.rs
+@@ -68,7 +68,7 @@ pub(crate) async fn summarize_branch(
+         .join("\n\n");
+     history = truncate_middle_with_marker(
+         &history,
+-        input_char_budget,
++        input_char_budget.min(summary.window_chars(max_tokens, &history)),
+         "\n[... abandoned branch middle omitted ...]\n",
+     );
+     let operations = file_operations.render();
+diff --git a/mimir/crates/mimir-agent/src/history_compression/processor.rs b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+index d7daa51a03..926e706ac0 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/processor.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+@@ -2080,11 +2080,11 @@ impl CheckpointFacts {
+         );
+         self.narrative_carried_forward = true;
+         let started = Instant::now();
+-        let input = conversation_summary_input(
+-            Some(&prior),
+-            &turns,
+-            summary.input_char_budget(TOOL_SUMMARY_MAX_TOKENS),
++        let budget = summary.input_char_budget(
++            TOOL_SUMMARY_MAX_TOKENS,
++            &format!("{prior}\n{}", turns.join("\n")),
+         );
++        let input = conversation_summary_input(Some(&prior), &turns, budget);
+         let request = CompletionRequest {
+             model: String::new(),
+             messages: vec![Message::user(input)],
+@@ -3154,7 +3154,8 @@ async fn summarize_tool_response(
+     let Some(summary) = summary else {
+         return Ok((fallback, Usage::default()));
+     };
+-    let response = clip_summary_input(response, summary.input_char_budget(TOOL_SUMMARY_MAX_TOKENS));
++    let budget = summary.input_char_budget(TOOL_SUMMARY_MAX_TOKENS, response);
++    let response = clip_summary_input(response, budget);
+     let request = CompletionRequest {
+         model: String::new(),
+         messages: vec![Message::user(format!("Response:\n{response}"))],
+@@ -4124,10 +4125,39 @@ mod tests {
+             requests
+                 .iter()
+                 .all(|request| request.messages[0].model_text().chars().count()
+-                    <= runtime.input_char_budget(TOOL_SUMMARY_MAX_TOKENS) + 10)
++                    <= runtime.input_char_budget(TOOL_SUMMARY_MAX_TOKENS, "") + 10)
+         );
+     }
+ 
++    #[tokio::test]
++    async fn summaries_of_text_full_of_numbers_fit_the_window() {
++        let (runtime, provider) = summary_capture(Duration::ZERO, "captured facts");
++        // About 25 tokens per line, so an 8,192 window holds 300 of them.
++        let line = "[00012] step pack-12 ok in 34 ms, 345 files\n";
++        let log = line.repeat(3_000);
++        summarize_tool_response(
++            Some(&runtime),
++            &log,
++            Duration::from_secs(1),
++            &test_cancellation(),
++        )
++        .await
++        .unwrap();
++        let abandoned = [Message::user(log)];
++        crate::branch_summary::summarize_branch(&runtime, &abandoned, 80_000, 512, None)
++            .await
++            .unwrap();
++        let requests = provider.requests.lock().unwrap();
++        assert_eq!(requests.len(), 2);
++        for request in requests.iter() {
++            let lines = request.messages[0]
++                .model_text()
++                .matches("step pack")
++                .count();
++            assert!((200..300).contains(&lines), "{lines}");
++        }
++    }
++
+     #[tokio::test]
+     async fn concurrent_summary_results_preserve_job_order() {
+         let (_, provider) = summary_capture(Duration::ZERO, "");
+diff --git a/mimir/crates/mimir-agent/src/summary_runtime.rs b/mimir/crates/mimir-agent/src/summary_runtime.rs
+index 655baf4df3..cf131dba9e 100644
+--- a/mimir/crates/mimir-agent/src/summary_runtime.rs
++++ b/mimir/crates/mimir-agent/src/summary_runtime.rs
+@@ -16,7 +16,7 @@ use std::{
+ // Provider tokenizers are not exposed, so cap the conservative token-to-character estimate.
+ const SUMMARY_INPUT_HARD_CAP_CHARS: usize = 24_000;
+ const SUMMARY_REQUEST_OVERHEAD_TOKENS: u64 = 256;
+-const CONSERVATIVE_CHARS_PER_TOKEN: u64 = 2;
++const LETTERS_PER_TOKEN: u64 = 2;
+ 
+ use mimir_provider::{
+     CompletionRequest, CompletionResponse, Provider, ProviderOptions, StreamAccumulator,
+@@ -140,18 +140,22 @@ impl SummaryRuntime {
+     }
+ 
+     /// Bounds summary input by known model limits and the summary size cap.
+-    pub(crate) fn input_char_budget(&self, target_output_tokens: u32) -> usize {
++    pub(crate) fn input_char_budget(&self, target_output_tokens: u32, input: &str) -> usize {
++        self.window_chars(target_output_tokens, input)
++            .min(SUMMARY_INPUT_HARD_CAP_CHARS)
++    }
++
++    /// How much text like `input` the model's window holds beside the summary.
++    pub(crate) fn window_chars(&self, target_output_tokens: u32, input: &str) -> usize {
+         let context_window = self.selection.model.context_window.unwrap_or_default();
+         if context_window == 0 {
+-            return SUMMARY_INPUT_HARD_CAP_CHARS;
++            return usize::MAX;
+         }
+         let output_tokens = u64::from(self.bounded_max_tokens(target_output_tokens));
+         let input_tokens = context_window
+             .saturating_sub(output_tokens)
+             .saturating_sub(SUMMARY_REQUEST_OVERHEAD_TOKENS);
+-        usize::try_from(input_tokens.saturating_mul(CONSERVATIVE_CHARS_PER_TOKEN))
+-            .unwrap_or(usize::MAX)
+-            .min(SUMMARY_INPUT_HARD_CAP_CHARS)
++        chars_within(input, input_tokens)
+     }
+ 
+     /// Bounds a summary request by the model's known nonzero output capability.
+@@ -448,6 +452,24 @@ impl SummaryRuntime {
+     }
+ }
+ 
++/// How many characters of text like `input` fit into `tokens`. A digit or a
++/// sign is a token of its own, so a log holds far more of them than prose.
++fn chars_within(input: &str, tokens: u64) -> usize {
++    let budget = tokens.saturating_mul(LETTERS_PER_TOKEN);
++    let mut used = 0_u64;
++    for (count, character) in input.chars().enumerate() {
++        used += if character.is_ascii_alphabetic() || character == ' ' {
++            1
++        } else {
++            LETTERS_PER_TOKEN
++        };
++        if used > budget {
++            return count;
++        }
++    }
++    usize::try_from(budget).unwrap_or(usize::MAX)
++}
++
+ /// Retain usage observed before interruption and await the transport's cleanup.
+ async fn settle_interrupted_summary(
+     stream: &mut mimir_provider::CompletionStream,
