@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""A FLUX.2 klein fine-tune takes its text encoder and VAE from the base of its own size, whatever its name says."""
-
 import json
 import struct
 from types import SimpleNamespace
@@ -52,7 +50,6 @@ def _fresh(monkeypatch):
         ("someMix_klein4_fp8.safetensors", 4096, NINE),
         ("someMix_Flux2Klein_v4_Base_fp8.safetensors", 4096, NINE_BASE),
         ("someMixF2K4b.safetensors", 3072, FOUR),
-        # the name was right before and stays right
         ("flux-2-klein-9b.safetensors", 4096, NINE),
         ("flux-2-klein-base-9b.safetensors", 4096, NINE_BASE),
     ],
