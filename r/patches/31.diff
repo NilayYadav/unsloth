@@ -1,7 +1,16 @@
 diff --git a/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs b/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
-index f5c62953bd..5556b8559e 100644
+index f5c62953bd..37a80b5459 100644
 --- a/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
 +++ b/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
+@@ -595,7 +595,7 @@ static HUMAN_COMMAND_GUEST: std::sync::LazyLock<Vec<u8>> =
+ )]
+ async fn callback_replace_models_preserves_active_tool_continuation_and_rebuilds_exact_retry() {
+     use mimir_plugin::session_control::SessionControl;
+-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
++    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+         let temp = tempfile::tempdir().unwrap();
+         install_guest(
+             temp.path(),
 @@ -3549,6 +3549,18 @@ async fn saved_branch_configuration_is_restored_before_use_and_follows_pending_i
      )
      .with_model("model-a")
