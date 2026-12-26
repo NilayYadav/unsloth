@@ -153,8 +153,9 @@ fn ctrl_c_quits_after_an_answered_question() {
     tui.type_text("1");
     tui.send(ENTER);
     main_turn(&provider).text("ANSWER_RECEIVED");
+    // The placeholder also shows while the turn still runs, where Ctrl+C cancels.
     tui.wait_until(
-        |screen| screen.contains("ANSWER_RECEIVED") && screen.contains("Ask anything"),
+        |screen| screen.contains("ANSWER_RECEIVED") && screen.contains("Enter: send"),
         "idle composer after the answered turn",
     );
 

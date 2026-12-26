@@ -1,0 +1,21 @@
+commit b7ee8b85dc8af84ec07ce9a780449fd5f688ac63
+Author: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date:   Sat Dec 26 01:19:31 2026 -0800
+
+    Wait for the end of the turn in the Ctrl+C test [skip ci]
+
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli.rs b/mimir/crates/mimir-cli/tests/tui_cli.rs
+index 1e0845c0aa..643fcd1431 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli.rs
+@@ -153,8 +153,9 @@ fn ctrl_c_quits_after_an_answered_question() {
+     tui.type_text("1");
+     tui.send(ENTER);
+     main_turn(&provider).text("ANSWER_RECEIVED");
++    // The placeholder also shows while the turn still runs, where Ctrl+C cancels.
+     tui.wait_until(
+-        |screen| screen.contains("ANSWER_RECEIVED") && screen.contains("Ask anything"),
++        |screen| screen.contains("ANSWER_RECEIVED") && screen.contains("Enter: send"),
+         "idle composer after the answered turn",
+     );
+ 
