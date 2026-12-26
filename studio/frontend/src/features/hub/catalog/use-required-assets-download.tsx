@@ -155,9 +155,9 @@ export function useRequiredAssetsDownload({
       toast.error(
         e instanceof NoEnginePackageError
           ? "This file cannot run on this PC"
-          : "Could not check required files", {
-        description: e instanceof Error ? e.message : "Please try again.",
-      });
+          : "Could not check required files",
+        { description: e instanceof Error ? e.message : "Please try again." },
+      );
     } finally {
       if (sequence.current === id) {
         starting.current = false;
