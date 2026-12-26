@@ -23,13 +23,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - env: {GH_TOKEN: "${{ github.token }}"}
-        run: |
-          mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH
-      - run: |
-          set +e
-          for t in head new; do ( cd fl/trees/$t/mimir; cargo guests 2>&1 | tail -1; cargo test --locked -p mimir-cli --bin mimir --no-run 2>&1 | tail -1 ); done
-          export RUSTC_BOOTSTRAP=1; bin() { ls -t $PWD/fl/trees/$1/mimir/target/debug/deps/mimir-* | grep -v '\.d$' | head -1; }; H=$(bin head); N=$(bin new); W=$PWD
-          echo "ALONE"; for i in $(seq 10); do for t in head new; do B=$([ $t = head ] && echo $H || echo $N); cd $W/fl/trees/$t/mimir/crates/mimir-cli; echo "$t $($B callback_replace_models_preserves 2>&1 | grep -oE 'finished in [0-9.]+')"; done; done | sort | awk '{s[$1]=s[$1]" "$4}END{for(k in s)print k,s[k]}'
-          echo "WHOLE"; for i in $(seq 8); do for t in head new; do B=$([ $t = head ] && echo $H || echo $N); cd $W/fl/trees/$t/mimir/crates/mimir-cli; $B -Zunstable-options --report-time > one.txt 2>&1; echo "$t $(grep -oE 'finished in [0-9.]+' one.txt) callback $(grep -E '^test .*callback_replace_models_preserves' one.txt | grep -oE '[a-zA-Z]+ <[0-9.]+s>') saved $(grep -E '^test .*saved_branch_conf' one.txt | grep -oE '[a-zA-Z]+ <[0-9.]+s>') failed $(grep -cE '^test .*FAILED' one.txt)"; done; done
-          echo "END"
+      - run: cargo test --locked -p mimir-agent --lib a_round_the_model 2>&1 | tail -30
+        working-directory: fl/trees/old/mimir
