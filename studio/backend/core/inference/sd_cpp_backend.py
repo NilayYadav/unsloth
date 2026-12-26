@@ -753,6 +753,27 @@ def h3_gpu_build_expected(binary: Optional[str], accelerator: str) -> bool:
         return sd_cpp_accelerator_device_verdict(binary) is True
 
 
+def native_package_missing(accelerator: str) -> bool:
+    """No release has a build for this host and accelerator, so an install cannot succeed. Unknown is False."""
+    import platform
+    try:
+        return (
+            _installer_module().host_has_package(
+                system = platform.system(), machine = platform.machine(), accelerator = accelerator
+            )
+            is False
+        )
+    except Exception as exc:  # noqa: BLE001 -- cannot tell -> let the install answer
+        logger.debug("native package check failed: %s", exc)
+        return False
+
+
+def native_host_label(accelerator: str) -> str:
+    import platform
+    names = {"cuda": "CUDA", "rocm": "ROCm", "vulkan": "Vulkan"}
+    return f"{platform.system()} {platform.machine()} with {names.get(accelerator, accelerator)}"
+
+
 def accelerator_verdict_keeps_gpu(verdict: Optional[bool]) -> bool:
     return True if verdict is None else verdict
 
