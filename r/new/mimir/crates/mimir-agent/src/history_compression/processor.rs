@@ -390,11 +390,10 @@ async fn prepare_active_checkpoint(
                 .map(|(start, end)| &carried[*start..=*end])
         });
     // A reply cut at the end of the window already answered the round before it.
-    let replied = raw_rounds.last().is_some_and(|(_, end)| {
-        raw_entries[*end + 1..]
+    let replied = newest_round.is_some()
+        && raw_entries[raw_rounds.last().map_or(0, |(_, end)| *end + 1)..]
             .iter()
-            .any(|entry| matches!(entry.message(), Message::Assistant(_)))
-    });
+            .any(|entry| matches!(entry.message(), Message::Assistant(_)));
     let unseen = cut != ActiveCut::Refused && !raw_rounds.is_empty() && !replied;
     let keep_newest = unseen
         || ((cut == ActiveCut::Proactive || !replied)
@@ -6386,6 +6385,57 @@ mod tests {
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[0], "active task");
         assert!(kept[2].starts_with("new output 2"));
+    }
+
+    #[tokio::test]
+    async fn a_carried_round_folds_once_a_reply_after_it_was_cut() {
+        let carried = [
+            Message::user(
+                CheckpointFacts::default()
+                    .render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active),
+            ),
+            Message::user("active task"),
+            tool_call_message("tool-1", "shell"),
+            Message::tool_result("tool-1", "shell", "seen output ".repeat(100), false),
+        ];
+        let mut entries = carried
+            .into_iter()
+            .map(|message| {
+                ProjectedSessionEntry::Compaction(mimir_memory::ProjectedMessage {
+                    entry_id: "checkpoint-1".to_string(),
+                    message,
+                })
+            })
+            .collect::<Vec<_>>();
+        for replied in [false, true] {
+            if replied {
+                entries.push(projected_message("cut", Message::assistant("Now I see")));
+            }
+            let mut snapshot = Arc::try_unwrap(active_snapshot("cut-reply", entries.clone()))
+                .expect("fresh snapshot");
+            snapshot.latest_compaction = Some(mimir_memory::ProjectedCompaction {
+                entry_id: "checkpoint-1".to_string(),
+                compaction: SessionCompaction {
+                    trigger: SessionCompactionTrigger::Automatic,
+                    source_revision: snapshot.revision(),
+                    source_boundary: "earlier-boundary".to_string(),
+                    usage: Usage::default(),
+                    messages: Vec::new(),
+                },
+            });
+            let (summary, _) = summary_capture(Duration::ZERO, "");
+            let prepared = prepare_active_checkpoint(
+                Arc::new(snapshot),
+                &summary,
+                &test_cancellation(),
+                None,
+                ActiveCut::Pressed,
+                8_192,
+            )
+            .await
+            .expect("active checkpoint preparation should succeed");
+            assert_eq!(prepared.is_some(), replied);
+        }
     }
 
     #[tokio::test]

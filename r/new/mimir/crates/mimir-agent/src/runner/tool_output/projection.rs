@@ -599,6 +599,57 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
     None
 }
 
+/// Stands where the start of a long reply was left out of a request.
+const REPLY_START_NOTE: &str = "[...] ";
+/// The end of a reply that always stays, so the model can go on from it.
+const REPLY_TAIL_BYTES: usize = 1_024;
+
+/// When no tool output is left to shorten: leaves out the start of the oldest
+/// long reply, as after replies cut at the end of a small window. Only this
+/// request changes; history keeps the full reply.
+pub(in crate::runner) fn shorten_oldest_reply_for_pressure(
+    messages: &mut [mimir_types::Message],
+    required_tokens: u64,
+) -> bool {
+    use mimir_types::{ContentBlock, Message, MessageContent};
+
+    let required_tokens = usize::try_from(required_tokens).unwrap_or(usize::MAX);
+    let shorten = |text: &mut String| {
+        if text.len() <= REPLY_TAIL_BYTES + REPLY_START_NOTE.len() * 2 {
+            return false;
+        }
+        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(text));
+        let cut = required_tokens
+            .saturating_mul(text.len())
+            .div_ceil(tokens.unwrap_or(usize::MAX).max(1))
+            .saturating_add(REPLY_START_NOTE.len() * 2)
+            .min(text.len() - REPLY_TAIL_BYTES);
+        *text = format!(
+            "{REPLY_START_NOTE}{}",
+            &text[text.ceil_char_boundary(cut)..]
+        );
+        true
+    };
+    messages.iter_mut().any(|message| {
+        let Message::Assistant(reply) = message else {
+            return false;
+        };
+        match &mut reply.content {
+            MessageContent::Text(text) => shorten(text),
+            MessageContent::Blocks(blocks) => blocks.iter_mut().any(|block| match block {
+                ContentBlock::Text { text, .. } => shorten(text),
+                // A signed thought must go back unchanged.
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                    ..
+                } if signature.is_empty() => shorten(thinking),
+                _ => false,
+            }),
+        }
+    })
+}
+
 pub(in crate::runner) fn hydrate_artifact_recovery_paths_from_filesystem(
     messages: &mut [mimir_types::Message],
     artifact_root: Option<&ArtifactFilesystem>,
@@ -743,7 +794,41 @@ fn byte_index_after_chars(content: &str, chars: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::read_on_note;
+    use super::{read_on_note, shorten_oldest_reply_for_pressure};
+    use mimir_types::{ContentBlock, Message, ProviderMetadata, ThinkingKind};
+
+    #[test]
+    fn the_oldest_long_reply_loses_its_start_and_a_signed_thought_stays() {
+        let thought = |signature: &str| {
+            Message::assistant_blocks(vec![ContentBlock::Thinking {
+                thinking: "thought ".repeat(1_000),
+                signature: signature.to_string(),
+                kind: ThinkingKind::default(),
+                duration_ms: 0,
+                provider_metadata: ProviderMetadata::default(),
+            }])
+        };
+        let mut messages = vec![
+            Message::user("task ".repeat(1_000)),
+            thought("signed"),
+            thought(""),
+            Message::assistant(format!("{}the end", "word ".repeat(1_000))),
+        ];
+        let before = messages.clone();
+        assert!(shorten_oldest_reply_for_pressure(&mut messages, 100));
+        assert_ne!(messages[2], before[2]);
+        assert_eq!(messages[3], before[3]);
+
+        let mut steps = 0;
+        while shorten_oldest_reply_for_pressure(&mut messages, 100_000) {
+            steps += 1;
+            assert!(steps < 10, "every step must make progress");
+        }
+        assert_eq!(messages[..2], before[..2]);
+        let last = messages[3].model_text();
+        assert!(last.starts_with("[...] ") && last.ends_with("the end"));
+        assert!(last.len() < 1_100, "{}", last.len());
+    }
 
     #[test]
     fn a_shortened_read_says_where_to_read_on() {

@@ -1,0 +1,231 @@
+commit c771a3470114d695148ab0ec565e48971eadd002
+Author: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date:   Sat Dec 26 00:07:27 2026 -0800
+
+    Shorten cut replies when nothing else is left to fold
+    
+    A long reply cut at the end of a small window, cut again when it went on,
+    left no tool output to shorten, and the run ended with an error: 1 of 20 runs
+    at 8k. The round a checkpoint had kept now folds too once the model replied to
+    it, and then the start of the oldest long reply is left out of the request.
+    History keeps the full reply.
+
+diff --git a/mimir/crates/mimir-agent/src/history_compression/processor.rs b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+index 926e706ac0..e604c23d2a 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/processor.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+@@ -390,11 +390,10 @@ async fn prepare_active_checkpoint(
+                 .map(|(start, end)| &carried[*start..=*end])
+         });
+     // A reply cut at the end of the window already answered the round before it.
+-    let replied = raw_rounds.last().is_some_and(|(_, end)| {
+-        raw_entries[*end + 1..]
++    let replied = newest_round.is_some()
++        && raw_entries[raw_rounds.last().map_or(0, |(_, end)| *end + 1)..]
+             .iter()
+-            .any(|entry| matches!(entry.message(), Message::Assistant(_)))
+-    });
++            .any(|entry| matches!(entry.message(), Message::Assistant(_)));
+     let unseen = cut != ActiveCut::Refused && !raw_rounds.is_empty() && !replied;
+     let keep_newest = unseen
+         || ((cut == ActiveCut::Proactive || !replied)
+@@ -6388,6 +6387,57 @@ mod tests {
+         assert!(kept[2].starts_with("new output 2"));
+     }
+ 
++    #[tokio::test]
++    async fn a_carried_round_folds_once_a_reply_after_it_was_cut() {
++        let carried = [
++            Message::user(
++                CheckpointFacts::default()
++                    .render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active),
++            ),
++            Message::user("active task"),
++            tool_call_message("tool-1", "shell"),
++            Message::tool_result("tool-1", "shell", "seen output ".repeat(100), false),
++        ];
++        let mut entries = carried
++            .into_iter()
++            .map(|message| {
++                ProjectedSessionEntry::Compaction(mimir_memory::ProjectedMessage {
++                    entry_id: "checkpoint-1".to_string(),
++                    message,
++                })
++            })
++            .collect::<Vec<_>>();
++        for replied in [false, true] {
++            if replied {
++                entries.push(projected_message("cut", Message::assistant("Now I see")));
++            }
++            let mut snapshot = Arc::try_unwrap(active_snapshot("cut-reply", entries.clone()))
++                .expect("fresh snapshot");
++            snapshot.latest_compaction = Some(mimir_memory::ProjectedCompaction {
++                entry_id: "checkpoint-1".to_string(),
++                compaction: SessionCompaction {
++                    trigger: SessionCompactionTrigger::Automatic,
++                    source_revision: snapshot.revision(),
++                    source_boundary: "earlier-boundary".to_string(),
++                    usage: Usage::default(),
++                    messages: Vec::new(),
++                },
++            });
++            let (summary, _) = summary_capture(Duration::ZERO, "");
++            let prepared = prepare_active_checkpoint(
++                Arc::new(snapshot),
++                &summary,
++                &test_cancellation(),
++                None,
++                ActiveCut::Pressed,
++                8_192,
++            )
++            .await
++            .expect("active checkpoint preparation should succeed");
++            assert_eq!(prepared.is_some(), replied);
++        }
++    }
++
+     #[tokio::test]
+     async fn a_newest_round_too_large_for_the_window_folds_too() {
+         let mut entries = vec![projected_message("task", Message::user("active task"))];
+diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+index 826647d664..4d37500a50 100644
+--- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
++++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+@@ -550,13 +550,21 @@ async fn fit_assembled_request(
+             ),
+         };
+         let Some(compaction) = compaction else {
++            if tool_output::shorten_oldest_reply_for_pressure(
++                &mut request_bundle.request.messages,
++                required_tokens.saturating_add(4),
++            ) {
++                *analysis =
++                    super::context_events::request_context_analysis(&request_bundle.request);
++                continue;
++            }
+             if fit_request_output_budget(request_bundle, input_tokens, context_window) {
+                 return Ok(());
+             }
+             return Err(assembled_overflow_error(
+                 input_tokens,
+                 context_window,
+-                "no tool output is left to shorten",
++                "nothing is left to shorten",
+             ));
+         };
+         emit_agent_event(
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_output/mod.rs b/mimir/crates/mimir-agent/src/runner/tool_output/mod.rs
+index 19d0120c07..014b1847d7 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_output/mod.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_output/mod.rs
+@@ -32,4 +32,5 @@ pub(crate) use artifacts::{
+ pub(in crate::runner) use projection::{
+     clear_oldest_tool_output_for_pressure, hydrate_artifact_recovery_paths_from_filesystem,
+     project_largest_file_read_for_pressure, project_tool_output_with_runtime,
++    shorten_oldest_reply_for_pressure,
+ };
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
+index 4216653857..87e854198f 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
+@@ -599,6 +599,57 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
+     None
+ }
+ 
++/// Stands where the start of a long reply was left out of a request.
++const REPLY_START_NOTE: &str = "[...] ";
++/// The end of a reply that always stays, so the model can go on from it.
++const REPLY_TAIL_BYTES: usize = 1_024;
++
++/// When no tool output is left to shorten: leaves out the start of the oldest
++/// long reply, as after replies cut at the end of a small window. Only this
++/// request changes; history keeps the full reply.
++pub(in crate::runner) fn shorten_oldest_reply_for_pressure(
++    messages: &mut [mimir_types::Message],
++    required_tokens: u64,
++) -> bool {
++    use mimir_types::{ContentBlock, Message, MessageContent};
++
++    let required_tokens = usize::try_from(required_tokens).unwrap_or(usize::MAX);
++    let shorten = |text: &mut String| {
++        if text.len() <= REPLY_TAIL_BYTES + REPLY_START_NOTE.len() * 2 {
++            return false;
++        }
++        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(text));
++        let cut = required_tokens
++            .saturating_mul(text.len())
++            .div_ceil(tokens.unwrap_or(usize::MAX).max(1))
++            .saturating_add(REPLY_START_NOTE.len() * 2)
++            .min(text.len() - REPLY_TAIL_BYTES);
++        *text = format!(
++            "{REPLY_START_NOTE}{}",
++            &text[text.ceil_char_boundary(cut)..]
++        );
++        true
++    };
++    messages.iter_mut().any(|message| {
++        let Message::Assistant(reply) = message else {
++            return false;
++        };
++        match &mut reply.content {
++            MessageContent::Text(text) => shorten(text),
++            MessageContent::Blocks(blocks) => blocks.iter_mut().any(|block| match block {
++                ContentBlock::Text { text, .. } => shorten(text),
++                // A signed thought must go back unchanged.
++                ContentBlock::Thinking {
++                    thinking,
++                    signature,
++                    ..
++                } if signature.is_empty() => shorten(thinking),
++                _ => false,
++            }),
++        }
++    })
++}
++
+ pub(in crate::runner) fn hydrate_artifact_recovery_paths_from_filesystem(
+     messages: &mut [mimir_types::Message],
+     artifact_root: Option<&ArtifactFilesystem>,
+@@ -743,7 +794,41 @@ fn byte_index_after_chars(content: &str, chars: usize) -> usize {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::read_on_note;
++    use super::{read_on_note, shorten_oldest_reply_for_pressure};
++    use mimir_types::{ContentBlock, Message, ProviderMetadata, ThinkingKind};
++
++    #[test]
++    fn the_oldest_long_reply_loses_its_start_and_a_signed_thought_stays() {
++        let thought = |signature: &str| {
++            Message::assistant_blocks(vec![ContentBlock::Thinking {
++                thinking: "thought ".repeat(1_000),
++                signature: signature.to_string(),
++                kind: ThinkingKind::default(),
++                duration_ms: 0,
++                provider_metadata: ProviderMetadata::default(),
++            }])
++        };
++        let mut messages = vec![
++            Message::user("task ".repeat(1_000)),
++            thought("signed"),
++            thought(""),
++            Message::assistant(format!("{}the end", "word ".repeat(1_000))),
++        ];
++        let before = messages.clone();
++        assert!(shorten_oldest_reply_for_pressure(&mut messages, 100));
++        assert_ne!(messages[2], before[2]);
++        assert_eq!(messages[3], before[3]);
++
++        let mut steps = 0;
++        while shorten_oldest_reply_for_pressure(&mut messages, 100_000) {
++            steps += 1;
++            assert!(steps < 10, "every step must make progress");
++        }
++        assert_eq!(messages[..2], before[..2]);
++        let last = messages[3].model_text();
++        assert!(last.starts_with("[...] ") && last.ends_with("the end"));
++        assert!(last.len() < 1_100, "{}", last.len());
++    }
+ 
+     #[test]
+     fn a_shortened_read_says_where_to_read_on() {

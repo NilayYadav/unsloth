@@ -550,13 +550,21 @@ async fn fit_assembled_request(
             ),
         };
         let Some(compaction) = compaction else {
+            if tool_output::shorten_oldest_reply_for_pressure(
+                &mut request_bundle.request.messages,
+                required_tokens.saturating_add(4),
+            ) {
+                *analysis =
+                    super::context_events::request_context_analysis(&request_bundle.request);
+                continue;
+            }
             if fit_request_output_budget(request_bundle, input_tokens, context_window) {
                 return Ok(());
             }
             return Err(assembled_overflow_error(
                 input_tokens,
                 context_window,
-                "no tool output is left to shorten",
+                "nothing is left to shorten",
             ));
         };
         emit_agent_event(
