@@ -1054,4 +1054,19 @@ mod tests {
             assert_eq!(connection.context_window(), window, "{entry}");
         }
     }
+
+    #[tokio::test]
+    async fn zz_measure() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::from_agent_dir(tempdir.path());
+        for host in ["127.0.0.1", "localhost"] {
+            std::fs::write(store.models_path(), serde_json::json!({"providers": {"local": {
+                "baseUrl": format!("http://{host}:59871/v1"), "api": "openai-chat-completions", "auth": "none", "models": {"m": {}}}}}).to_string()).unwrap();
+            let mut session = SessionConfig::with_id(tempdir.path(), "stopped-server");
+            session.apply_settings(store.load_global_settings().0);
+            let started = std::time::Instant::now();
+            let told = read_local_context_window(&store, &mut session, &HashMap::new(), "local", "m").await;
+            println!("MEASURED {host} {:?} {}", started.elapsed(), told.is_some());
+        }
+    }
 }

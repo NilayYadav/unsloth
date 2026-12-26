@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest]
-        tree: [r/new, r/head, ow/prev]
+        tree: [r/new, ow/prev]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
@@ -40,6 +40,5 @@ jobs:
       - if: always()
         run: |
           set +e
-          for i in $(seq 8); do cargo test --locked -p mimir-cli --bins -- configuration_does_not_wait_for_model a_stopped_local a_local_servers 2>&1 | grep -E '^test |finished in'; done
-          for i in $(seq 25); do cargo test --locked -p mimir-agent --lib stream_failure_and_timeout 2>&1 | grep -E '^test .*\.\.\.'; done | sort | uniq -c
+          for i in 1 2 3; do cargo test --locked -p mimir-cli --bins -- --nocapture zz_measure configuration_does_not_wait_for_model a_stopped_local request_settings 2>&1 | grep -E '^test |MEASURED|finished in'; done
         working-directory: ${{ matrix.tree }}/mimir
