@@ -1,0 +1,42 @@
+name: "staging-26674 reply layout"
+on:
+  push:
+    branches: ["pr-26674-reply-ui-ci"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      UNSLOTH_NO_TORCH: '1'
+      UNSLOTH_SKIP_AUTOSTART: '1'
+      UNSLOTH_LLAMA_CPP_BACKEND: cpu
+      STUDIO_REGRESS_PIN_SHAS: 'f69d0d78301f5c673d0e62be27f97a8c85a5ebdc:54b45b57382fc1c3edc74afac0b78ed15bffe991:replies-keep-line-breaks'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
+      - name: Compare the same saved reply in two clean Studio installs
+        run: |
+          git cat-file -e 54b45b57382fc1c3edc74afac0b78ed15bffe991^{commit}
+          git cat-file -e f69d0d78301f5c673d0e62be27f97a8c85a5ebdc^{commit}
+          export WORKSPACE="$RUNNER_TEMP/linebreaks"
+          mkdir -p "$WORKSPACE"
+          nice -n 19 ionice -c3 python -m pip install playwright httpx pillow uv
+          nice -n 19 ionice -c3 python -m playwright install chromium
+          nice -n 19 ionice -c3 python -u .github/scripts/pr_ui_diff.py --pr 26674 --repo "$PWD" --preflight
+          nice -n 19 ionice -c3 python -u .github/scripts/pr_ui_diff.py --pr 26674 --repo "$PWD"
+          mkdir -p evidence
+          cd "$WORKSPACE/outputs/ui_diff_26674"
+          cp meta.json combined/*.png before/*.png after/*.png "$GITHUB_WORKSPACE/evidence/"
+          cp before/video/*.webm after/video/*.webm "$GITHUB_WORKSPACE/evidence/"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: reply-layout
+          path: evidence/
+          if-no-files-found: error
