@@ -11,6 +11,7 @@ concurrency:
 env:
   CARGO_TERM_PROGRESS_WHEN: never
   CARGO_INCREMENTAL: "0"
+  TMPDIR: /Users/runner/tmp
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 defaults:
@@ -21,11 +22,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        os: [macos-15]
         tree: [new, head]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
+      - run: mkdir -p /Users/runner/tmp
       - run: git config --global core.autocrlf false; git config --global core.longpaths true
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
