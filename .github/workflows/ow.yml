@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest]
-        tree: [r/new, ow/prev]
+        tree: [r/new, r/head]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
@@ -34,11 +34,5 @@ jobs:
           mkdir -p ~/wt; cd ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-windows.zip"; 7z x -y *.zip > /dev/null; D=$(dirname "$(find "$PWD" -name wasm-tools.exe | head -1)"); cygpath -w "$D" >> $GITHUB_PATH
       - run: cargo guests 2>&1 | tail -2
         working-directory: ${{ matrix.tree }}/mimir
-      - if: matrix.tree == 'r/new'
-        run: cargo test --locked --workspace --no-fail-fast --lib --bins
-        working-directory: ${{ matrix.tree }}/mimir
-      - if: always()
-        run: |
-          set +e
-          for i in 1 2 3; do cargo test --locked -p mimir-cli --bins -- --nocapture zz_measure configuration_does_not_wait_for_model a_stopped_local request_settings 2>&1 | grep -E '^test |MEASURED|finished in'; done
+      - run: cargo test --locked --workspace --no-fail-fast --lib --bins
         working-directory: ${{ matrix.tree }}/mimir
