@@ -103,7 +103,6 @@ import {
   type NativeIntent,
   NativeAttachmentTargetContext,
   NativeAttachmentDragContext,
-  NativeAttachmentOwnerScopeContext,
   NativeModelChip,
   NativeModelDropOverlay,
   useNativeIntentStore,
@@ -4291,14 +4290,6 @@ export function ChatPage({
       nativeAttachmentTargetKey,
     );
   }
-  // Before it gets its address too, or a drop still being read changes owner then.
-  if (newChatShownId) nativeAttachmentScopesByThread.current.set(newChatShownId, nativeAttachmentTargetKey);
-  const baseAttachmentOwnerScope =
-    baseView?.mode === "project"
-      ? baseAttachmentTargetKey
-      : nativeAttachmentScopesByThread.current.get(
-          baseView?.mode === "single" ? baseView.threadId ?? newChatShownId ?? "" : "",
-        ) ?? null;
   const shownChatKey =
     view.mode === "single"
       ? `single:${view.threadId ?? newChatShownId ?? activeThreadId ?? view.newThreadNonce ?? "new"}`
@@ -6065,9 +6056,6 @@ export function ChatPage({
                   <NativeAttachmentTargetContext.Provider
                     value={baseAttachmentTargetKey}
                   >
-                    <NativeAttachmentOwnerScopeContext.Provider
-                      value={baseAttachmentOwnerScope}
-                    >
                       {contextMeterHost && active && !baseBackgrounded && createPortal(
                         <LiveContextUsageBar
                           // Keyed like the adapter's run (resolvedThreadId || "__default").
@@ -6157,7 +6145,6 @@ export function ChatPage({
                           <SingleContent threadId={baseView.threadId} />
                         </>
                       )}
-                    </NativeAttachmentOwnerScopeContext.Provider>
                   </NativeAttachmentTargetContext.Provider>
                 </NativeAttachmentDragContext.Provider>
               </ChatRuntimeProvider>

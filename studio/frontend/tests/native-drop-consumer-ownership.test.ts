@@ -48,35 +48,14 @@ function evaluate<T>(body: string, bindings: Record<string, unknown>): T {
 type Kind = "Image" | "OpenDocument" | "Audio" | "Video";
 type Destination = {
   key: string;
-  draft: string;
-  project: string | null;
   runtimeId: string;
+  // Moves when an unsent chat is given up.
   epoch?: number;
 };
 const original: Destination = {
   key: "project:project-a:draft-one",
-  draft: "draft-one",
-  project: "project-a",
   runtimeId: "__LOCALID_shared",
 };
-
-function ownerFor(destination: Destination): string {
-  const declaration = findNode(
-    (node) =>
-      ts.isVariableDeclaration(node) &&
-      node.name.getText(source) === "nativeAttachmentOwner",
-  );
-  return evaluate(
-    `const ${declaration.getText(source)}; return nativeAttachmentOwner;`,
-    {
-      threadListItemId: destination.runtimeId,
-      draftEpoch: destination.epoch ?? 0,
-      nativeAttachmentOwnerScope: destination.project
-        ? `project:${destination.project}:${destination.draft}`
-        : null,
-    },
-  );
-}
 
 function attachment(kind: Kind, name?: string): NativeIntent {
   name ??= {
@@ -217,7 +196,7 @@ function harness(
   };
   const intents = names.map((name) => attachment(kind, name));
   const host = hookHost();
-  const { useNativeAttachmentDrain } = loadWithStubs<
+  const { nativeAttachmentOwner, useNativeAttachmentDrain } = loadWithStubs<
     typeof import("../src/components/assistant-ui/use-native-attachment-drain.ts")
   >(
     new URL(
@@ -264,6 +243,7 @@ function harness(
       },
     },
   );
+  const ownerFor = ({ runtimeId, epoch = 0 }: Destination) => nativeAttachmentOwner(runtimeId, epoch, false);
   const cancelQueuedSendRef = {
     current: () => void cancelled.push(destination.key),
   };
@@ -300,6 +280,7 @@ function harness(
   );
   return {
     store,
+    owner: nativeAttachmentOwner,
     intent: intents[0]!,
     attached,
     errors,
@@ -346,13 +327,13 @@ for (const kind of ["Image", "OpenDocument", "Audio", "Video"] as const) {
         {
           ...original,
           key: "project:project-b:draft-one",
-          project: "project-b",
+          epoch: 1,
         },
         true,
       ],
       [
         "a new draft in the same project",
-        { ...original, key: "project:project-a:draft-two", draft: "draft-two" },
+        { ...original, key: "project:project-a:draft-two", epoch: 1 },
         false,
       ],
       [
@@ -408,6 +389,51 @@ for (const kind of ["Image", "OpenDocument", "Audio", "Video"] as const) {
     }
   }
 }
+
+for (const kind of ["Image", "OpenDocument", "Audio", "Video"] as const) {
+  for (const [label, next, remount] of [
+    ["the first message swaps the message box", original, true],
+    ["New chat is pressed again", { ...original, key: "single:again" }, false],
+  ] as const) {
+    test(`${kind}: Send stays held for a file still being read when ${label}`, async () => {
+      const h = harness(kind);
+      try {
+        await h.suspended;
+        h.mount(next, remount);
+        assert.equal(h.render(), true);
+        await h.finishRead();
+        assert.deepEqual(h.attached.map(({ key }) => key), [next.key]);
+        assert.equal(h.render(), false);
+      } finally {
+        h.cleanup();
+      }
+    });
+  }
+
+  test(`${kind}: a file still being read when another chat opens waits for its own, and holds no Send there`, async () => {
+    const h = harness(kind);
+    try {
+      await h.suspended;
+      // The address changes first, then the message box goes away.
+      h.mount({ ...original, key: "single:saved" });
+      h.mount({ key: "single:saved", runtimeId: "saved" }, true);
+      assert.equal(h.render(), false);
+      await h.finishRead();
+      assert.deepEqual([h.attached, h.pending("single:saved")], [[], []]);
+      assert.deepEqual(h.pending(original.key), [h.intent]);
+    } finally {
+      h.cleanup();
+    }
+  });
+}
+
+test("a sent chat keeps the drop owner its draft had, and the next draft on its thread has another", () => {
+  const { owner } = harness("Image", "no delay");
+  const draft = owner("thread", 1, false);
+  assert.equal(owner("thread", 1, true), draft, "sent");
+  assert.equal(owner("thread", 5, true), draft, "opened again after other chats");
+  assert.notEqual(owner("unsent", 1, false), owner("unsent", 2, false), "given up");
+});
 
 for (const kind of ["Image", "OpenDocument", "Audio", "Video"] as const) {
   test(`${kind}: a destination that keeps refusing the add is retried once, not looped`, async () => {
@@ -567,7 +593,7 @@ for (const kind of ["Image", "OpenDocument", "Audio", "Video"] as const) {
     try {
       await h.suspended;
       h.saveToHistory();
-      h.mount({ key: "single:next", draft: "next", project: null, runtimeId: "next" });
+      h.mount({ key: "single:next", runtimeId: "next" });
       await h.finishRead();
       assert.deepEqual(h.attached, []);
       h.mount(original);

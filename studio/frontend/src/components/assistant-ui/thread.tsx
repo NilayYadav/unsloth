@@ -295,7 +295,6 @@ import {
 import {
   NativeAttachmentDragContext,
   useNativeAttachmentTargetKey,
-  useNativeAttachmentOwnerScope,
 } from "@/features/native-intents";
 import { readAttachment, wasAttachmentAddCancelled } from "@/features/chat/draft-attachment-adapter";
 import {
@@ -693,7 +692,7 @@ import {
 } from "@/hooks/use-composer-rows";
 import { useUiSpaceScale } from "@/hooks/use-ui-space-scale";
 import { useExpandedComposerFill } from "./use-expanded-composer-fill";
-import { useNativeAttachmentDrain } from "./use-native-attachment-drain";
+import { nativeAttachmentOwner, useNativeAttachmentDrain } from "./use-native-attachment-drain";
 import { watchComposerClearance } from "@/lib/toast-offset";
 
 const PageDragContext = createContext(false);
@@ -3938,7 +3937,6 @@ const Composer: FC<{
     ({ threadListItem }) => threadListItem.id,
   );
   const nativeAttachmentTargetKey = useNativeAttachmentTargetKey();
-  const nativeAttachmentOwnerScope = useNativeAttachmentOwnerScope();
   const nativeAttachmentTargetKeyRef = useRef(nativeAttachmentTargetKey);
   nativeAttachmentTargetKeyRef.current = nativeAttachmentTargetKey;
 
@@ -4001,12 +3999,13 @@ const Composer: FC<{
   // A parked send must not fire on a failed drop; assigned below.
   const cancelQueuedSendRef = useRef<(() => void) | null>(null);
   const composerIdentityRef = useRef("");
-  // Unsent chats share one thread id.
   const draftEpoch = useChatRuntimeStore((s) => s.draftEpoch);
-  const nativeAttachmentOwner = JSON.stringify([nativeAttachmentOwnerScope, threadListItemId ?? "", draftEpoch]);
+  const threadListItemRemoteId = useAuiState(
+    ({ threadListItem }) => threadListItem.remoteId,
+  );
   const nativeDrop = {
     targetKey: nativeAttachmentTargetKey,
-    owner: nativeAttachmentOwner,
+    owner: nativeAttachmentOwner(threadListItemId ?? "", draftEpoch, threadListItemRemoteId !== undefined),
     disabled,
     cancelQueuedSendRef,
   };
@@ -4027,9 +4026,6 @@ const Composer: FC<{
   const hasMaterializingImageAttachments =
     drainingImages || drainingOpenDocuments;
   const threadIsRunning = useAuiState(({ thread }) => thread.isRunning);
-  const threadListItemRemoteId = useAuiState(
-    ({ threadListItem }) => threadListItem.remoteId,
-  );
   const referenceThreadId = threadId ?? activeThreadId ?? null;
   // Not referenceThreadId: it moves null -> remote id on first persist of the same composer.
   const composerIdentity = threadListItemId ?? "";

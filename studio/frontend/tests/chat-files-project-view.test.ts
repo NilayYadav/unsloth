@@ -88,8 +88,6 @@ function bridges(view: View): number {
     markProjectRuntimeReady: () => {},
     handleCompactionCountChange: () => {},
     NativeAttachmentTargetContext: { Provider: "target" },
-    NativeAttachmentOwnerScopeContext: { Provider: "owner" },
-    baseAttachmentOwnerScope: null,
     NativeAttachmentDragContext: { Provider: "drag" },
     baseAttachmentTargetKey: "key",
     nativeModelDropState: { status: "idle" },
