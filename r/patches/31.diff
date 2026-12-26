@@ -1,0 +1,45 @@
+diff --git a/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs b/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
+index f5c62953bd..5556b8559e 100644
+--- a/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
++++ b/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
+@@ -3549,6 +3549,18 @@ async fn saved_branch_configuration_is_restored_before_use_and_follows_pending_i
+     )
+     .with_model("model-a")
+     .unwrap();
++    // Windows stated in models.json are not asked for: the server below answers
++    // only one request.
++    std::fs::create_dir_all(&config.agent_dir).unwrap();
++    std::fs::write(
++        config.agent_dir.join("models.json"),
++        serde_json::json!({"providers": {"host-replacement-provider": {"models": {
++            "model-a": {"limit": {"context": 32_768}},
++            "model-b": {"limit": {"context": 65_536}}
++        }}}})
++        .to_string(),
++    )
++    .unwrap();
+     let runtime = RuntimeHost::new(
+         ConfigStore::from_agent_dir(&config.agent_dir),
+         SessionFrontend::Headless,
+@@ -3727,18 +3739,13 @@ async fn saved_branch_configuration_is_restored_before_use_and_follows_pending_i
+         Some("model-a")
+     );
+     let server = tokio::spawn(async move {
+-        let (mut stream, _) = listener.accept().await.unwrap();
++        let (mut stream, _) = mimir_test_support::accept_request(&listener).await;
+         let mut request = Vec::new();
+         let body = loop {
+             let mut buffer = [0; 4096];
+-            let count = stream.read(&mut buffer).await.unwrap_or(0);
++            let count = stream.read(&mut buffer).await.unwrap();
++            assert!(count > 0, "native request ended before its body arrived");
+             request.extend_from_slice(&buffer[..count]);
+-            if count == 0 || request.starts_with(b"GET ") {
+-                // A port probe, or a question for the context window that gave up.
+-                (stream, _) = listener.accept().await.unwrap();
+-                request.clear();
+-                continue;
+-            }
+             if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                 let headers = std::str::from_utf8(&request[..end]).unwrap();
+                 let length: usize = headers
