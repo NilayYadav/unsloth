@@ -2,7 +2,7 @@ name: r
 on:
   push:
     branches: [mimir-w49]
-    paths: ["r/**", ".github/workflows/r.yml"]
+    paths: [".github/workflows/r.yml"]
 permissions:
   contents: read
 concurrency:

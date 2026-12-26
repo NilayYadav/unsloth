@@ -298,14 +298,14 @@ pub(in crate::runner) async fn project_tool_output_with_runtime(
 }
 /// The tool kept the parts of its output it shows; the whole goes to a file.
 fn shortened_by_tool_projection(
-    shown: &str,
+    raw: &str,
     full: &str,
     artifact: RawOutputArtifact,
     retention: ToolRetentionFacts,
 ) -> ToolOutputProjection {
     let hint = artifact_hint(&artifact);
     let target = MAX_MODEL_TEXT_CHARS.saturating_sub(hint.chars().count().saturating_add(2));
-    let shown = generic_excerpt(shown, target);
+    let shown = generic_excerpt(raw, target);
     let reduction = OutputReduction::new(
         OutputReductionKind::GenericExcerpt,
         "tool-excerpt",
@@ -316,7 +316,9 @@ fn shortened_by_tool_projection(
     );
     ToolOutputProjection {
         display: ToolDisplayProjection {
-            text: full.to_string(),
+            // The file holds the rest; a copy of every long output would stay in
+            // memory for the whole session.
+            text: raw.to_string(),
             availability: ToolDisplayAvailability::RawArtifactPreferred,
         },
         model_text: format!("{}\n\n{hint}", shown.trim_end()),
@@ -563,6 +565,7 @@ fn both_ends(output: &str, savings: usize) -> Option<String> {
 pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
     messages: &mut [mimir_types::Message],
     required_tokens: u64,
+    context_window: u64,
 ) -> Option<crate::events::ToolResultCompaction> {
     let required_tokens = usize::try_from(required_tokens).unwrap_or(usize::MAX);
     for message in messages {
@@ -573,7 +576,10 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
             continue;
         };
         // Dense text gives up fewer characters for the same tokens.
-        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(text));
+        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(
+            text,
+            context_window,
+        ));
         let required_savings_bytes = required_tokens
             .saturating_mul(text.len())
             .div_ceil(tokens.unwrap_or(usize::MAX).max(1));
@@ -649,6 +655,7 @@ const REPLY_TAIL_BYTES: usize = 1_024;
 pub(in crate::runner) fn shorten_oldest_reply_for_pressure(
     messages: &mut [mimir_types::Message],
     required_tokens: u64,
+    context_window: u64,
 ) -> bool {
     use mimir_types::{ContentBlock, Message, MessageContent};
 
@@ -657,7 +664,10 @@ pub(in crate::runner) fn shorten_oldest_reply_for_pressure(
         if text.len() <= REPLY_TAIL_BYTES + REPLY_START_NOTE.len() * 2 {
             return false;
         }
-        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(text));
+        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(
+            text,
+            context_window,
+        ));
         let cut = required_tokens
             .saturating_mul(text.len())
             .div_ceil(tokens.unwrap_or(usize::MAX).max(1))
@@ -856,12 +866,12 @@ mod tests {
             Message::assistant(format!("{}the end", "word ".repeat(1_000))),
         ];
         let before = messages.clone();
-        assert!(shorten_oldest_reply_for_pressure(&mut messages, 100));
+        assert!(shorten_oldest_reply_for_pressure(&mut messages, 100, 8_192));
         assert_ne!(messages[2], before[2]);
         assert_eq!(messages[3], before[3]);
 
         let mut steps = 0;
-        while shorten_oldest_reply_for_pressure(&mut messages, 100_000) {
+        while shorten_oldest_reply_for_pressure(&mut messages, 100_000, 8_192) {
             steps += 1;
             assert!(steps < 10, "every step must make progress");
         }
@@ -881,15 +891,15 @@ mod tests {
         let mut messages = vec![Message::tool_result("call", "shell", output, false)];
         let text = |messages: &[Message]| messages[0].model_text();
 
-        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 1_000).is_some());
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 1_000, 8_192).is_some());
         let shown = text(&messages);
         assert!(shown.starts_with("step 0 ok\n"), "{shown}");
         assert!(shown.contains("\n[... lines not shown ...]\nstep "));
         assert!(shown.ends_with(&format!("build finished with 1 failed step\n\n{hint}")));
 
-        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000).is_some());
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000, 8_192).is_some());
         assert_eq!(text(&messages), hint);
-        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000).is_none());
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000, 8_192).is_none());
     }
 
     #[test]

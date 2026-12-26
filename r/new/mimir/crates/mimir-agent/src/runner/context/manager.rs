@@ -52,7 +52,14 @@ impl<'a> ContextManager<'a> {
                 .cloned()
                 .unwrap_or_else(|| self.agent.prompt_context.snapshot()),
         )?;
-        let analysis = request_context_analysis(&request_bundle.request);
+        let analysis = request_context_analysis(
+            &request_bundle.request,
+            request_bundle
+                .model_selection
+                .model
+                .context_window
+                .unwrap_or_default(),
+        );
 
         Ok(ContextRequestFrame {
             request_bundle,

@@ -621,6 +621,11 @@ impl Agent {
         self.model_runtime.resolve(model)
     }
 
+    fn window(&self) -> context_analyzer::ContextWindow {
+        self.model_runtime
+            .window(self.model.model.as_deref().unwrap_or_default())
+    }
+
     fn model_context_window(&self, model: &str) -> u64 {
         self.model_runtime.context_window(model)
     }
