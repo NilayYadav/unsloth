@@ -939,7 +939,9 @@ def test_an_unsent_new_chat_keeps_its_files_until_a_project_or_a_link_opens():
     assert out == [0, 0, 0, 1, 2, 3, 4, 4, 5, 6, 6, 7, 7, 7, 8, 8, 8]
 
 
-@pytest.mark.parametrize(("then", "dropped"), [('newThreadNonce: "n2"', 0), ('newThreadNonce: "p2", projectId: "p2"', 1)])
+@pytest.mark.parametrize(
+    ("then", "dropped"), [('newThreadNonce: "n2"', 0), ('newThreadNonce: "p2", projectId: "p2"', 1)]
+)
 def test_a_chat_taken_out_of_its_project_keeps_its_saved_files_after_a_saved_chat(then, dropped):
     out = _run(
         "renderSettled, world",
@@ -958,8 +960,16 @@ def test_a_chat_taken_out_of_its_project_keeps_its_saved_files_after_a_saved_cha
     ("project", "then", "cleared"),
     [
         ("undefined", '{ newThreadNonce: "n2" }', False),
-        ('"p1"', '{ newThreadNonce: "old", projectId: "p1" }, { newThreadNonce: "n2", projectId: "p1" }', False),
-        ("undefined", '{ newThreadNonce: "old", projectId: "p1" }, { newThreadNonce: "n2", projectId: "p1" }', True),
+        (
+            '"p1"',
+            '{ newThreadNonce: "old", projectId: "p1" }, { newThreadNonce: "n2", projectId: "p1" }',
+            False,
+        ),
+        (
+            "undefined",
+            '{ newThreadNonce: "old", projectId: "p1" }, { newThreadNonce: "n2", projectId: "p1" }',
+            True,
+        ),
         ('"p1"', '{ newThreadNonce: "n2" }', True),
     ],
 )
