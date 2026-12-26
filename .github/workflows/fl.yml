@@ -23,5 +23,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - run: cargo test --locked -p mimir-agent --lib summaries_of_text_full 2>&1 | tail -30
+      - run: cargo test --locked -p mimir-agent --lib a_carried_round_folds 2>&1 | tail -30
         working-directory: fl/trees/old/mimir

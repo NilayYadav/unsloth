@@ -2080,11 +2080,11 @@ impl CheckpointFacts {
         );
         self.narrative_carried_forward = true;
         let started = Instant::now();
-        let input = conversation_summary_input(
-            Some(&prior),
-            &turns,
-            summary.input_char_budget(TOOL_SUMMARY_MAX_TOKENS),
+        let budget = summary.input_char_budget(
+            TOOL_SUMMARY_MAX_TOKENS,
+            &format!("{prior}\n{}", turns.join("\n")),
         );
+        let input = conversation_summary_input(Some(&prior), &turns, budget);
         let request = CompletionRequest {
             model: String::new(),
             messages: vec![Message::user(input)],
@@ -3154,7 +3154,8 @@ async fn summarize_tool_response(
     let Some(summary) = summary else {
         return Ok((fallback, Usage::default()));
     };
-    let response = clip_summary_input(response, summary.input_char_budget(TOOL_SUMMARY_MAX_TOKENS));
+    let budget = summary.input_char_budget(TOOL_SUMMARY_MAX_TOKENS, response);
+    let response = clip_summary_input(response, budget);
     let request = CompletionRequest {
         model: String::new(),
         messages: vec![Message::user(format!("Response:\n{response}"))],
@@ -4124,7 +4125,7 @@ mod tests {
             requests
                 .iter()
                 .all(|request| request.messages[0].model_text().chars().count()
-                    <= runtime.input_char_budget(TOOL_SUMMARY_MAX_TOKENS) + 10)
+                    <= runtime.input_char_budget(TOOL_SUMMARY_MAX_TOKENS, "") + 10)
         );
     }
 
@@ -6385,6 +6386,57 @@ mod tests {
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[0], "active task");
         assert!(kept[2].starts_with("new output 2"));
+    }
+
+    #[tokio::test]
+    async fn a_carried_round_folds_once_a_reply_after_it_was_cut() {
+        let carried = [
+            Message::user(
+                CheckpointFacts::default()
+                    .render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active),
+            ),
+            Message::user("active task"),
+            tool_call_message("tool-1", "shell"),
+            Message::tool_result("tool-1", "shell", "seen output ".repeat(100), false),
+        ];
+        let mut entries = carried
+            .into_iter()
+            .map(|message| {
+                ProjectedSessionEntry::Compaction(mimir_memory::ProjectedMessage {
+                    entry_id: "checkpoint-1".to_string(),
+                    message,
+                })
+            })
+            .collect::<Vec<_>>();
+        for replied in [false, true] {
+            if replied {
+                entries.push(projected_message("cut", Message::assistant("Now I see")));
+            }
+            let mut snapshot = Arc::try_unwrap(active_snapshot("cut-reply", entries.clone()))
+                .expect("fresh snapshot");
+            snapshot.latest_compaction = Some(mimir_memory::ProjectedCompaction {
+                entry_id: "checkpoint-1".to_string(),
+                compaction: SessionCompaction {
+                    trigger: SessionCompactionTrigger::Automatic,
+                    source_revision: snapshot.revision(),
+                    source_boundary: "earlier-boundary".to_string(),
+                    usage: Usage::default(),
+                    messages: Vec::new(),
+                },
+            });
+            let (summary, _) = summary_capture(Duration::ZERO, "");
+            let prepared = prepare_active_checkpoint(
+                Arc::new(snapshot),
+                &summary,
+                &test_cancellation(),
+                None,
+                ActiveCut::Pressed,
+                8_192,
+            )
+            .await
+            .expect("active checkpoint preparation should succeed");
+            assert_eq!(prepared.is_some(), replied);
+        }
     }
 
     #[tokio::test]
