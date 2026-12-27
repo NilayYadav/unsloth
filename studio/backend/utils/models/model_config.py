@@ -3479,6 +3479,47 @@ def _direct_gguf_for_variant(
     return detect_gguf_model(str(f), model_root)
 
 
+def is_hf_gguf_folder(name: str) -> bool:
+    if name.count("/") != 1 or "gguf" not in name.partition("/")[2].lower():
+        return False
+    from hub.utils.paths import is_valid_repo_id
+    from utils.account_context import is_owner_context
+    from utils.utils import _LOADABLE_WEIGHT_SUFFIXES
+
+    if not is_owner_context() or not is_valid_repo_id(name):
+        return False
+    folder = Path(name)
+    try:
+        if not (folder / ".cache" / "huggingface").is_dir():
+            return False
+        other = _LOADABLE_WEIGHT_SUFFIXES - {".gguf"}
+        if any(os.path.splitext(file)[1].lower() in other for file in os.listdir(folder)):
+            return False
+    except OSError:
+        return False
+    from hub.services.models.catalog_classification import _gguf_path_task
+    from hub.utils.gguf_sources import CHAT_GGUF_TASKS
+
+    return _gguf_path_task(folder, (name,)) in CHAT_GGUF_TASKS
+
+
+def _hf_folder_gguf(name: str, gguf_variant: Optional[str]):
+    """False keeps normal routing; None selects the repo; a filename selects the folder."""
+    if not is_hf_gguf_folder(name):
+        return False
+    from hub.services.models.gguf_variants import _will_serve
+
+    found = (
+        _find_local_gguf_by_variant(name, gguf_variant) if gguf_variant else detect_gguf_model(name)
+    )
+    return found if _will_serve(found) else None
+
+
+def gguf_source_name(name: str, gguf_variant: Optional[str]) -> Optional[str]:
+    # None asks the offline guard to probe the Hub even though the directory exists.
+    return None if _hf_folder_gguf(name, gguf_variant) is None else name
+
+
 def _find_local_gguf_by_variant(
     directory: str,
     variant: str,
@@ -4787,7 +4828,8 @@ class ModelConfig:
         audio_cpp_config = cls._from_audio_cpp_identifier(identifier, gguf_variant, hf_token)
         if audio_cpp_config is not None:
             return audio_cpp_config
-        is_local = is_local_path(identifier)
+        held = _hf_folder_gguf(identifier, gguf_variant)
+        is_local = is_local_path(identifier) and held is not None
         path = normalize_path(identifier) if is_local else identifier
         if is_local:
             _refuse_missing_local_model(identifier)
@@ -4822,9 +4864,9 @@ class ModelConfig:
                 return gguf_lora_config
             # Variant lookup is directory-only: a loose GGUF echoing its quant would fall to Transformers.
             if gguf_variant and Path(path).is_dir():
-                gguf_file = _find_local_gguf_by_variant(path, gguf_variant)
+                gguf_file = held or _find_local_gguf_by_variant(path, gguf_variant)
             else:
-                gguf_file = detect_gguf_model(path)
+                gguf_file = held or detect_gguf_model(path)
             if gguf_file:
                 gguf_lora_config = cls._from_gguf_lora(
                     identifier,
