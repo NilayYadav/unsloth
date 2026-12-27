@@ -4136,6 +4136,10 @@ from state.tool_approvals import (
 
 from core.inference.model_ids import display_model_name, model_id_matches, public_model_id
 from core.inference.api_monitor import api_monitor
+from core.inference.token_limit import (
+    admit as _enforce_token_limit,
+    enabled as _token_limit_enabled,
+)
 from core.inference.image_orientation import exif_upright
 from core.inference.mcp_images import (
     MAX_MODEL_IMAGES as _MCP_MAX_MODEL_IMAGES,
@@ -8850,11 +8854,18 @@ def _monitor_usage(
     # isinstance, not truthiness: a non-dict usage would raise into the stream.
     if isinstance(usage, dict) and usage:
         details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+        prompt = usage.get("prompt_tokens") or usage.get("input_tokens")
+        completion = usage.get("completion_tokens") or usage.get("output_tokens")
+        if (prompt is None or completion is None) and _token_limit_enabled():
+            if prompt is None and usage.get("prompt_tokens") == 0:
+                prompt = 0
+            if completion is None and usage.get("completion_tokens") == 0:
+                completion = 0
         api_monitor.set_usage(
             monitor_id,
-            prompt_tokens = usage.get("prompt_tokens") or usage.get("input_tokens"),
+            prompt_tokens = prompt,
             included_cache_hits = details.get("cached_tokens") if isinstance(details, dict) else None,
-            completion_tokens = usage.get("completion_tokens") or usage.get("output_tokens"),
+            completion_tokens = completion,
             total_tokens = usage.get("total_tokens"),
             context_length = context_length,
         )
@@ -9187,7 +9198,11 @@ async def _stall_wait_frames(
         timeout = _LOCAL_TOOL_STREAM_STALL_KEEPALIVE_S
 
 
-def _monitor_call_text(name: Any, arguments: Any = None) -> str:
+def _monitor_call_text(
+    name: Any,
+    arguments: Any = None,
+    monitor_id = None,
+) -> str:
     call_name = str(name or "tool")
     if arguments is None or arguments == "":
         return f"Tool call: {call_name}"
@@ -9196,11 +9211,13 @@ def _monitor_call_text(name: Any, arguments: Any = None) -> str:
     else:
         args_text = arguments
     if len(args_text) > 500:
+        if monitor_id and _token_limit_enabled():
+            api_monitor.note_hidden_output(monitor_id, len(args_text) - 500)
         args_text = args_text[:497] + "..."
     return f"Tool call: {call_name}({args_text})"
 
 
-def _monitor_tool_calls_text(tool_calls: Any) -> str:
+def _monitor_tool_calls_text(tool_calls: Any, monitor_id = None) -> str:
     if not isinstance(tool_calls, list):
         return ""
     parts: list[str] = []
@@ -9214,7 +9231,7 @@ def _monitor_tool_calls_text(tool_calls: Any) -> str:
         args = fn.get("arguments")
         if args is None:
             args = tool_call.get("arguments")
-        parts.append(_monitor_call_text(name, args))
+        parts.append(_monitor_call_text(name, args, monitor_id))
     return "\n".join(parts)
 
 
@@ -9291,6 +9308,20 @@ def _flush_monitor_stream_tool_calls(
     api_monitor.append_reply(monitor_id, prefix + "\n".join(parts), stamp_first_token = False)
 
 
+def _monitor_reasoning_chars(part: dict) -> int:
+    reasoning = delta_reasoning_text(part) or _delta_text(part.get("reasoning"))
+    if reasoning:
+        return len(reasoning)
+    blocks = part.get("content")
+    if not isinstance(blocks, list):
+        return 0
+    return sum(
+        len(_delta_text(block.get("thinking")))
+        for block in blocks
+        if isinstance(block, dict) and block.get("type") == "thinking"
+    )
+
+
 def _monitor_openai_chunk(
     monitor_id: Optional[str],
     data: dict,
@@ -9333,20 +9364,10 @@ def _monitor_openai_chunk(
         delta = choice.get("delta") or {}
         message = choice.get("message") or {}
         raw_content = delta.get("content") if isinstance(delta, dict) else None
-        if isinstance(delta, dict) and (
-            delta.get("reasoning_content")
-            or delta_reasoning_text(delta)
-            or (
-                isinstance(raw_content, list)
-                and any(
-                    isinstance(part, dict)
-                    and part.get("type") == "thinking"
-                    and _delta_text(part.get("thinking"))
-                    for part in raw_content
-                )
-            )
-        ):
-            api_monitor.mark_first_token(monitor_id)
+        if isinstance(delta, dict) and (chars := _monitor_reasoning_chars(delta)):
+            api_monitor.mark_first_token(monitor_id, reasoning_chars = chars)
+        elif message and isinstance(message, dict) and (chars := _monitor_reasoning_chars(message)):
+            api_monitor.note_hidden_output(monitor_id, chars)
 
         streamed_tool_delta = False
         if streaming and isinstance(delta, dict):
@@ -9382,7 +9403,7 @@ def _monitor_openai_chunk(
                 _flush_monitor_stream_tool_calls(monitor_id, choice_index)
             continue
         if not streaming and isinstance(delta, dict):
-            tool_text = _monitor_tool_calls_text(delta.get("tool_calls"))
+            tool_text = _monitor_tool_calls_text(delta.get("tool_calls"), monitor_id)
             if tool_text:
                 api_monitor.append_reply(monitor_id, tool_text)
                 continue
@@ -9390,10 +9411,21 @@ def _monitor_openai_chunk(
             reply_parts.append((idx, choice["text"]))
         elif isinstance(message, dict):
             text = message.get("content")
+            calls = message.get("tool_calls")
+            if message and _token_limit_enabled():
+                if not calls and isinstance(message.get("function_call"), dict):
+                    calls = [{"function": message["function_call"]}]
+                hidden = len(_delta_text(message.get("refusal")))
+                if isinstance(text, str) and calls:
+                    hidden += len(_monitor_tool_calls_text(calls, monitor_id))
+                elif isinstance(text, list):
+                    hidden += len(_delta_text(text))
+                if hidden:
+                    api_monitor.note_hidden_output(monitor_id, hidden)
             if isinstance(text, str):
                 reply_parts.append((idx, text))
             else:
-                tool_text = _monitor_tool_calls_text(message.get("tool_calls"))
+                tool_text = _monitor_tool_calls_text(calls, monitor_id)
                 if tool_text:
                     reply_parts.append((idx, tool_text))
         if streaming and choice.get("finish_reason"):
@@ -9565,7 +9597,9 @@ def _monitor_anthropic_payload(
         delta = data.get("delta") or {}
         text = delta.get("text") if isinstance(delta, dict) else None
         if isinstance(delta, dict) and delta.get("type") == "thinking_delta":
-            api_monitor.mark_first_token(monitor_id)
+            api_monitor.mark_first_token(
+                monitor_id, reasoning_chars = len(_delta_text(delta.get("thinking")))
+            )
         if isinstance(text, str) and text:
             api_monitor.append_reply(monitor_id, text)
         elif isinstance(delta, dict) and delta.get("type") == "input_json_delta":
@@ -9619,7 +9653,7 @@ def _monitor_anthropic_sse_line(
     return _monitor_anthropic_payload(monitor_id, data, context_length)
 
 
-def _monitor_anthropic_content_blocks(content: Any) -> str:
+def _monitor_anthropic_content_blocks(content: Any, monitor_id = None) -> str:
     if not isinstance(content, list):
         return ""
     parts: list[str] = []
@@ -9628,8 +9662,10 @@ def _monitor_anthropic_content_blocks(content: Any) -> str:
             continue
         if block.get("type") == "text" and isinstance(block.get("text"), str):
             parts.append(block["text"])
+        elif monitor_id and block.get("type") == "thinking":
+            api_monitor.note_hidden_output(monitor_id, len(_delta_text(block.get("thinking"))))
         elif block.get("type") in ("tool_use", "server_tool_use"):
-            parts.append(_monitor_call_text(block.get("name"), block.get("input")))
+            parts.append(_monitor_call_text(block.get("name"), block.get("input"), monitor_id))
     return "".join(parts)
 
 
@@ -9652,7 +9688,7 @@ def _monitor_anthropic_json_response(
     if not isinstance(data, dict):
         api_monitor.finish(monitor_id, status)
         return
-    text = _monitor_anthropic_content_blocks(data.get("content"))
+    text = _monitor_anthropic_content_blocks(data.get("content"), monitor_id)
     if text:
         api_monitor.set_reply(monitor_id, text)
     if data.get("stop_reason"):
@@ -26634,6 +26670,7 @@ async def generate_stream(
             headers = {"Retry-After": "1"},
         )
 
+    metered = await _enforce_token_limit(fastapi_request)
     backend = await asyncio.to_thread(get_inference_backend)
 
     if not backend.active_model_name:
@@ -26683,6 +26720,9 @@ async def generate_stream(
     async def stream():
         gen = None
         completed = False
+        stats_holder = {}
+        last_text = ""
+        monitor_id = None
         # The generator only awaits to_thread(next), so it would not notice a disconnect.
         disconnect_watcher = asyncio.create_task(
             _await_disconnect_then_cancel(fastapi_request, cancel_event)
@@ -26691,6 +26731,16 @@ async def generate_stream(
         _tracker = _TrackedCancel(cancel_event, model = backend.active_model_name)
         _tracker.__enter__()
         try:
+            if metered:
+                monitor_id = api_monitor.start(
+                    endpoint = "/api/inference/generate/stream",
+                    method = "POST",
+                    model = backend.active_model_name,
+                    prompt = (request.system_prompt or "")
+                    + _monitor_prompt_from_messages(request.messages),
+                    subject = current_subject,
+                    via_api_key = _request_used_api_key(fastapi_request),
+                )
             gen = backend.generate_chat_response(
                 messages = request.messages,
                 system_prompt = request.system_prompt,
@@ -26703,6 +26753,7 @@ async def generate_stream(
                 repetition_penalty = request.repetition_penalty,
                 presence_penalty = request.presence_penalty,
                 cancel_event = cancel_event,
+                **({"stats_holder": stats_holder} if metered else {}),
             )
             gen_step = ThreadStepper(gen).next
             _DONE = object()
@@ -26726,6 +26777,7 @@ async def generate_stream(
                     yield f"data: {json.dumps({'error': _friendly_gen_stream_error(chunk)})}\n\n"
                     yield "data: [DONE]\n\n"
                     return
+                last_text = chunk
                 yield f"data: {json.dumps({'content': chunk})}\n\n"
             if completed:
                 yield "data: [DONE]\n\n"
@@ -26755,6 +26807,11 @@ async def generate_stream(
                         pass
             finally:
                 _tracker.__exit__(None, None, None)
+                if monitor_id:
+                    if isinstance(last_text, str) and last_text:
+                        api_monitor.set_reply(monitor_id, last_text)
+                    _monitor_usage(monitor_id, (stats_holder.get("stats") or {}).get("usage"))
+                    api_monitor.finish(monitor_id, "completed" if completed else "cancelled")
 
     return _sse_streaming_response(stream())
 
@@ -35288,7 +35345,7 @@ async def _proxy_to_external_provider(
             _account_cancel_key(key) for key in (payload.cancel_id, payload.session_id) if key
         )
 
-        async def _codex_stream():
+        async def _codex_stream(monitor_id = None):
             current_access_token = access_token
 
             async def _refresh_codex_access() -> tuple[str, str]:
@@ -35566,6 +35623,9 @@ async def _proxy_to_external_provider(
                         policy = policy,
                         cancel_event = cancel_event,
                         mcp_image = _mcp_image,
+                        on_pass_reported = functools.partial(_monitor_usage, monitor_id)
+                        if monitor_id
+                        else None,
                     )
                     if policy
                     else CodexTransport(client, run).stream(
@@ -35678,7 +35738,29 @@ async def _proxy_to_external_provider(
                             if not bucket:
                                 _CANCEL_REGISTRY.pop(key, None)
 
-        _codex_body = _codex_stream()
+        async def _metered_codex_stream():
+            monitor_id = api_monitor.start(
+                endpoint = "/v1/chat/completions",
+                method = "POST",
+                model = model,
+                prompt = _monitor_prompt_from_messages(payload.messages),
+                subject = current_subject,
+            )
+            try:
+                async with aclosing(_codex_stream(monitor_id)) as source:
+                    async for frame in source:
+                        if cancel_event.is_set():
+                            api_monitor.finish(monitor_id, "cancelled")
+                        _monitor_openai_sse_line(monitor_id, frame.strip())
+                        yield frame
+            finally:
+                api_monitor.finish(monitor_id, "cancelled")
+
+        _codex_body = (
+            _metered_codex_stream()
+            if _token_limit_enabled() and not getattr(request.state, "skip_api_monitor", False)
+            else _codex_stream()
+        )
         _codex_stops = _normalize_stop_sequences(payload.stop)
         if _codex_stops:
             # Codex is not sent stop sequences, so cut here.
@@ -36631,6 +36713,11 @@ async def _proxy_to_external_provider(
                     # Only headerless callers have tool calls withheld, so only they need a healed, never-sent call flagged.
                     on_withheld_tool_call = (None if _ui_events else _tool_call_stripper.arm),
                     on_provider_turn_end = _end_provider_turn,
+                    on_pass_reported = (
+                        functools.partial(_monitor_usage, monitor_id)
+                        if monitor_id and _token_limit_enabled()
+                        else None
+                    ),
                 ),
                 cancel_event = cancel_event,
                 mcp_image = _mcp_image,
@@ -36850,7 +36937,9 @@ async def _proxy_to_external_provider(
                     + "\n\n"
                 )
             if not sent_done:
-                if not stream_failed:
+                if not stream_failed and cancel_event.is_set() and _token_limit_enabled():
+                    api_monitor.finish(monitor_id, "cancelled")
+                elif not stream_failed:
                     _monitor_openai_sse_line(monitor_id, "data: [DONE]")
                 yield "data: [DONE]\n\n"
         except asyncio.CancelledError:
@@ -38465,6 +38554,7 @@ async def openai_chat_completions(
             status_code = 403,
             detail = "External providers can only be used from the Unsloth UI or with an API key.",
         )
+    await _enforce_token_limit(request)
     stream_id = _reserve_resumable_stream(request, collect, current_subject)
     try:
         async with _pin_native_chat_turn(request, payload.expected_native_load_id):
@@ -39391,7 +39481,9 @@ async def produce_openai_chat_completions(
                         def _reply_lines(reasoning, visible):
                             lines = []
                             if reasoning:
-                                api_monitor.mark_first_token(monitor_id)
+                                api_monitor.mark_first_token(
+                                    monitor_id, reasoning_chars = len(reasoning)
+                                )
                                 lines.append(
                                     _chat_reasoning_chunk(
                                         completion_id, created, model_name, reasoning
@@ -40221,6 +40313,18 @@ async def produce_openai_chat_completions(
                         _stripped if _msg is _gguf_continue_target else _stripped.strip()
                     )
 
+            pass_completion = 0
+
+            def record_tool_pass(event):
+                nonlocal pass_completion
+                if monitor_id and _token_limit_enabled():
+                    pass_completion += event.get("completion_tokens") or 0
+                    api_monitor.set_usage(
+                        monitor_id,
+                        prompt_tokens = event.get("prompt_tokens"),
+                        completion_tokens = pass_completion,
+                    )
+
             def gguf_generate_with_tools():
                 from core.inference.skill_mentions import load_mentioned_skills
                 from state.tool_approvals import LiveToolPermissions
@@ -40478,7 +40582,9 @@ async def produce_openai_chat_completions(
                             return chunks
                         reasoning_delta, visible_delta = reasoning_extractor.feed(new_text)
                         if reasoning_delta:
-                            api_monitor.mark_first_token(monitor_id)
+                            api_monitor.mark_first_token(
+                                monitor_id, reasoning_chars = len(reasoning_delta)
+                            )
                             chunks.append(
                                 _chat_reasoning_chunk(
                                     completion_id, created, model_name, reasoning_delta
@@ -40499,7 +40605,9 @@ async def produce_openai_chat_completions(
                         chunks = []
                         if final_reasoning:
                             # Held-back markers can make this the FIRST output of all.
-                            api_monitor.mark_first_token(monitor_id)
+                            api_monitor.mark_first_token(
+                                monitor_id, reasoning_chars = len(final_reasoning)
+                            )
                             chunks.append(
                                 _chat_reasoning_chunk(
                                     completion_id, created, model_name, final_reasoning
@@ -40656,6 +40764,7 @@ async def produce_openai_chat_completions(
                             continue
 
                         if event["type"] == "context_usage":
+                            record_tool_pass(event)
                             # Must not reach the content branch below: its empty text resets prev_text.
                             if _ui_events:
                                 yield f"data: {json.dumps(event)}\n\n"
@@ -40702,7 +40811,9 @@ async def produce_openai_chat_completions(
                             continue
                         reasoning_delta, visible_delta = reasoning_extractor.feed(new_text)
                         if reasoning_delta:
-                            api_monitor.mark_first_token(monitor_id)
+                            api_monitor.mark_first_token(
+                                monitor_id, reasoning_chars = len(reasoning_delta)
+                            )
                             yield _chat_reasoning_chunk(
                                 completion_id, created, model_name, reasoning_delta
                             )
@@ -40960,6 +41071,8 @@ async def produce_openai_chat_completions(
                             # preamble emitted before a tool call (its own earlier
                             # turn) isn't carried -- only the final turn is.
                             raw_text = event.get("text", "")
+                        elif event.get("type") == "context_usage":
+                            record_tool_pass(event)
                     provenance = {**_gguf_think_prov, **snapshot_mark}
                     if raw_text is not None:
                         # Strip once: stripping every cumulative event is quadratic in the turn.
@@ -41085,7 +41198,9 @@ async def produce_openai_chat_completions(
                 api_monitor.set_reply(monitor_id, visible_text)
                 _monitor_usage(
                     monitor_id,
-                    {
+                    None
+                    if not completion_usage and pass_completion
+                    else {
                         "prompt_tokens": _prompt_tokens,
                         "prompt_tokens_details": _usage.get("prompt_tokens_details"),
                         "completion_tokens": _completion_tokens,
@@ -41367,7 +41482,9 @@ async def produce_openai_chat_completions(
                             continue
                         reasoning_delta, visible_delta = reasoning_extractor.feed(new_text)
                         if reasoning_delta:
-                            api_monitor.mark_first_token(monitor_id)
+                            api_monitor.mark_first_token(
+                                monitor_id, reasoning_chars = len(reasoning_delta)
+                            )
                             yield _chat_reasoning_chunk(
                                 completion_id, created, model_name, reasoning_delta
                             )
@@ -41380,7 +41497,9 @@ async def produce_openai_chat_completions(
                     final_reasoning, final_visible = reasoning_extractor.finish()
                     if final_reasoning:
                         # Held-back markers can make this the FIRST output of all.
-                        api_monitor.mark_first_token(monitor_id)
+                        api_monitor.mark_first_token(
+                            monitor_id, reasoning_chars = len(final_reasoning)
+                        )
                         yield _chat_reasoning_chunk(
                             completion_id, created, model_name, final_reasoning
                         )
@@ -42621,7 +42740,9 @@ async def produce_openai_chat_completions(
                         return out
                     reasoning_delta, visible_delta = reasoning_extractor.feed(new_text)
                     if reasoning_delta:
-                        api_monitor.mark_first_token(monitor_id)
+                        api_monitor.mark_first_token(
+                            monitor_id, reasoning_chars = len(reasoning_delta)
+                        )
                         out.append(
                             _chat_reasoning_chunk(
                                 completion_id, created, model_name, reasoning_delta
@@ -42640,7 +42761,7 @@ async def produce_openai_chat_completions(
                     out = []
                     if fr:
                         # Held-back markers can make this the FIRST output of all.
-                        api_monitor.mark_first_token(monitor_id)
+                        api_monitor.mark_first_token(monitor_id, reasoning_chars = len(fr))
                         out.append(_chat_reasoning_chunk(completion_id, created, model_name, fr))
                     if fv:
                         fv = text_break.before(fv)
@@ -42782,7 +42903,9 @@ async def produce_openai_chat_completions(
                         continue
                     reasoning_delta, visible_delta = reasoning_extractor.feed(new_text)
                     if reasoning_delta:
-                        api_monitor.mark_first_token(monitor_id)
+                        api_monitor.mark_first_token(
+                            monitor_id, reasoning_chars = len(reasoning_delta)
+                        )
                         yield _chat_reasoning_chunk(
                             completion_id, created, model_name, reasoning_delta
                         )
@@ -43515,7 +43638,9 @@ async def produce_openai_chat_completions(
                     # Split reasoning first so tool markup inside a reasoning block is never healed.
                     reasoning_delta, visible_delta = reasoning_extractor.feed(new_text)
                     if reasoning_delta:
-                        api_monitor.mark_first_token(monitor_id)
+                        api_monitor.mark_first_token(
+                            monitor_id, reasoning_chars = len(reasoning_delta)
+                        )
                         yield _chat_reasoning_chunk(
                             completion_id, created, model_name, reasoning_delta
                         )
@@ -43539,7 +43664,7 @@ async def produce_openai_chat_completions(
 
                 final_reasoning, final_visible = reasoning_extractor.finish()
                 if final_reasoning:
-                    api_monitor.mark_first_token(monitor_id)
+                    api_monitor.mark_first_token(monitor_id, reasoning_chars = len(final_reasoning))
                     yield _chat_reasoning_chunk(completion_id, created, model_name, final_reasoning)
                 if final_visible:
                     if healer is None:
@@ -46509,6 +46634,7 @@ async def openai_completions(request: Request, current_subject: str = Depends(ge
     """
     from utils.hardware import DeviceType, get_device
 
+    await _enforce_token_limit(request)
     try:
         _pre = await request.json()
     except (json.JSONDecodeError, ValueError):
@@ -47439,6 +47565,7 @@ def _embeddings_input_present(body: dict) -> bool:
 async def openai_embeddings(request: Request, current_subject: str = Depends(get_current_subject)):
     """OpenAI-compatible embeddings: the resident embedding GGUF when one is loaded,
     else Unsloth's configured embedding model."""
+    await _enforce_token_limit(request)
     try:
         requested_model = _raw_body_model(await request.json())
     except (json.JSONDecodeError, ValueError):
@@ -48745,7 +48872,7 @@ async def _responses_non_streaming(
             max_output_tokens = payload.max_output_tokens,
             instructions = payload.instructions,
         )
-        api_monitor.set_reply(monitor_id, text or _monitor_tool_calls_text(tool_calls))
+        api_monitor.set_reply(monitor_id, text or _monitor_tool_calls_text(tool_calls, monitor_id))
         _monitor_usage(
             monitor_id,
             usage_data,
@@ -49289,7 +49416,7 @@ class _ResponsesStreamTranslator:
             visible_delta += self.extractor.release()
         if reasoning_delta:
             # Stamp here, not on visible text, which would time from the end of thinking.
-            api_monitor.mark_first_token(monitor_id)
+            api_monitor.mark_first_token(monitor_id, reasoning_chars = len(reasoning_delta))
             yield from self._reasoning_text_events(reasoning_delta)
         # Visible text only, never reasoning. Healer events keep their order so text after a
         # healed call never jumps ahead of its function_call item.
@@ -49333,7 +49460,7 @@ class _ResponsesStreamTranslator:
         final_reasoning, final_visible = self.extractor.finish()
         if final_reasoning:
             # Held-back markers can make this the FIRST output of all.
-            api_monitor.mark_first_token(monitor_id)
+            api_monitor.mark_first_token(monitor_id, reasoning_chars = len(final_reasoning))
             yield from self._reasoning_text_events(final_reasoning)
         # Heal held residue (an unclosed tool block) before the trailing text, keeping healer order.
         healer = self.healer
@@ -49424,7 +49551,9 @@ class _ResponsesStreamTranslator:
                         "input": custom_input,
                     },
                 }
-                api_monitor.append_reply(monitor_id, _monitor_call_text(st["name"], custom_input))
+                api_monitor.append_reply(
+                    monitor_id, _monitor_call_text(st["name"], custom_input, monitor_id)
+                )
                 yield self.sse("response.output_item.done", item_done)
                 continue
 
@@ -49478,7 +49607,9 @@ class _ResponsesStreamTranslator:
                     "arguments": st["arguments"],
                 },
             }
-            api_monitor.append_reply(monitor_id, _monitor_call_text(st["name"], st["arguments"]))
+            api_monitor.append_reply(
+                monitor_id, _monitor_call_text(st["name"], st["arguments"], monitor_id)
+            )
             yield self.sse("response.output_item.done", item_done)
 
         total_tokens = self.input_tokens + self.output_tokens
@@ -50190,6 +50321,7 @@ async def openai_responses(
     """
     _admit_tool_access(payload)
     connection = await _request_connection(payload.model)
+    await _enforce_token_limit(request)
     for history_param in ("previous_response_id", "conversation"):
         if getattr(payload, history_param, None) is not None:
             raise HTTPException(
@@ -53344,6 +53476,11 @@ async def _anthropic_in_process_messages(
             finally:
                 _monitor_perf_sink.reset(sink_token)
             if cancel_event.is_set():
+                if monitor_id and _token_limit_enabled():
+                    try:
+                        _monitor_openai_chunk(monitor_id, json.loads(result.body), context_length)
+                    except (AttributeError, TypeError, ValueError):
+                        pass
                 raise asyncio.CancelledError()
             response = _anthropic_message_from_openai_completion(
                 json.loads(result.body),
@@ -53382,6 +53519,7 @@ async def anthropic_messages(
     """
     _mark_claude_code_thinking(payload, request)
     _admit_tool_access(payload)
+    await _enforce_token_limit(request)
     await _set_project_skill_scope(payload)
     set_requested_zone(request)
     await asyncio.to_thread(warm_anthropic_pdf_documents, payload.messages)
