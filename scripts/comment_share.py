@@ -222,7 +222,7 @@ def main() -> int:
     for _, message in sorted(rows, reverse = True):
         print(message)
     print(f"{len(rows)} file(s) over the comment limit")
-    return 0
+    return 1
 
 
 if __name__ == "__main__":
