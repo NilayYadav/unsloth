@@ -6070,13 +6070,14 @@ class ClientPreferencesPayload(BaseModel):
 
 
 class ClientPreferencesResponse(ClientPreferencesPayload):
+    restoreId: Optional[str] = None
     saved: bool = False
     updatedAt: Optional[int] = None
 
 
 def _client_preferences_response(stored: dict) -> ClientPreferencesResponse:
     response = ClientPreferencesResponse.model_validate(
-        {k: stored.get(k) for k in (*ClientPreferencesPayload.model_fields, "updatedAt")}
+        {k: stored.get(k) for k in (*ClientPreferencesPayload.model_fields, "updatedAt", "restoreId")}
     )
     response.saved = bool(stored)
     return response

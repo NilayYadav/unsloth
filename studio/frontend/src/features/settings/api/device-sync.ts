@@ -5,6 +5,7 @@ import { authFetch } from "@/features/auth";
 import { readFastApiError } from "@/lib/format-fastapi-error";
 
 export type ClientPreferences = {
+  restoreId?: string | null;
   saved: boolean;
   updatedAt: number | null;
   interfaceScale: number | null;
@@ -20,7 +21,7 @@ export type ClientPreferences = {
 };
 
 export type ClientPreferencesChanges = Partial<
-  Omit<ClientPreferences, "saved" | "updatedAt">
+  Omit<ClientPreferences, "saved" | "updatedAt" | "restoreId">
 >;
 
 export type ChatBackgroundRecord = {

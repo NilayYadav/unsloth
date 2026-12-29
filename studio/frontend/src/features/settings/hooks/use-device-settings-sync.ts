@@ -19,6 +19,7 @@ import { useGlobalSystemPromptStore } from "@/features/chat/stores/global-system
 // eslint-disable-next-line no-restricted-imports
 import { usePlusMenuPrefsStore } from "@/features/chat/stores/plus-menu-prefs-store";
 import {
+  accountDatabaseName,
   accountTransitionPending,
   BROWSER_ACCOUNT_KEY,
   sameBrowserAccount,
@@ -49,6 +50,7 @@ import {
   type PendingFields,
   PENDING_SECTIONS,
   readPending,
+  writePending,
 } from "../lib/client-prefs-pending";
 
 const PUSH_DEBOUNCE_MS = 800;
@@ -201,11 +203,15 @@ export function startClientPreferencesSync(): () => void {
   let cancelled = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const touched = readPending();
+  const restoreKey = accountDatabaseName("unsloth_client_prefs_restore");
+  const previousRestore = localStorage.getItem(restoreKey);
+  const duringLoad: Partial<Pending> = {};
   let edits = 0;
   const touch = (section: keyof Pending, fields: PendingFields = true) => {
     // A menu record without its layout stamp is reset on the next load.
     if (section === "plusMenu") fields = addPending(fields, ["layout"]);
     touched[section] = addPending(touched[section], fields);
+    if (!loaded) duringLoad[section] = addPending(duringLoad[section] ?? false, fields);
     edits++;
     markPending([section], fields);
   };
@@ -266,9 +272,23 @@ export function startClientPreferencesSync(): () => void {
       if (cancelled || switched()) return;
       loaded = true;
       applying = true;
+      const restored = remote.restoreId && previousRestore !== remote.restoreId;
+      if (restored) {
+        for (const section of PENDING_SECTIONS) {
+          touched[section] = duringLoad[section] ?? false;
+        }
+        // Another tab may already have applied this restore and queued new edits.
+        if (localStorage.getItem(restoreKey) !== remote.restoreId) writePending(touched);
+      }
       const shared = readPending();
       for (const section of PENDING_SECTIONS) {
-        const value = remote[all[section].field];
+        const saved = remote[all[section].field];
+        const fallback = all[section].fallback;
+        const value = !restored
+          ? saved
+          : isPrefs(fallback) && isPrefs(saved)
+            ? { ...fallback, ...prefsFromRemote(saved, fallback) }
+            : saved ?? fallback;
         const pending = shared[section]
           ? addPending(touched[section], shared[section])
           : touched[section];
@@ -283,12 +303,15 @@ export function startClientPreferencesSync(): () => void {
         }
         last[section] = all[section].read();
       }
+      if (remote.restoreId && restored) localStorage.setItem(restoreKey, remote.restoreId);
       applying = false;
       for (const section of PENDING_SECTIONS) {
         const value = remote[all[section].field];
         if (value != null && touched[section] !== true) all[section].afterLoad?.(value);
       }
       for (const section of PENDING_SECTIONS) {
+        // A restored account is authoritative even for absent fields.
+        if (remote.restoreId) break;
         const value = remote[all[section].field];
         const local = last[section];
         const fallback = all[section].fallback;

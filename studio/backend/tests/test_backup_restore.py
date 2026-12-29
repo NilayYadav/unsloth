@@ -1766,3 +1766,22 @@ def test_a_restore_can_be_prepared_with_a_damaged_current_database(root, tmp_pat
     assert _setting() == "before"
     (tmp_path / "unplugged").rename(tmp_path / "drive")
     assert _folder() == folder and folder.parent == drive
+
+
+@pytest.mark.parametrize("saved", [{}, {"globalSystemPrompt": {"systemPrompt": "Before"}}])
+def test_restore_marks_client_preferences_even_when_the_backup_used_defaults(root, saved):
+    from utils import device_sync_settings as sync
+
+    _setting("original")
+    if saved:
+        sync.update_client_preferences(saved)
+    made = _back_up(root)
+    previous = None
+    for _ in range(2):
+        sync.update_client_preferences({"globalSystemPrompt": {"systemPrompt": "After"}})
+        restore.stage(made)
+        assert _restart()["ok"]
+        prefs = sync.get_client_preferences()
+        assert prefs.get("globalSystemPrompt") == saved.get("globalSystemPrompt")
+        assert prefs["restoreId"] and prefs["restoreId"] != previous
+        previous = prefs["restoreId"]
