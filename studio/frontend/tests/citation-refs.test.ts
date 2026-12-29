@@ -245,3 +245,16 @@ test("a copied reply keeps numbers that are no source marks", () => {
   );
   assert.equal(withoutSourceMarks("$$5 \\[ w[1] \\]\n", LEASE), "$$5 \\[ w[1] \\]\n");
 });
+
+test("a single price needs support from the sentence shown on hover", () => {
+  const claim = "The Basic subscription plan costs $45 per month.";
+  const spring = "The Basic subscription plan costs $25 per month. Family costs $45.";
+  const summer = claim + " Family costs $65.";
+  for (const [a, b] of [[spring, summer], [summer, spring]]) {
+    const passages = [{ number: 1, text: a }, { number: 2, text: b }];
+    assert.equal(addMissingCitations(claim, passages), claim + (a === summer ? " [1]" : " [2]"));
+  }
+  assert.equal(addMissingCitations(claim, [{ number: 1, text: spring }]), claim);
+  const both = "Basic costs $25 per month and Family costs $45.";
+  assert.equal(addMissingCitations(both, [{ number: 1, text: spring }]), both + " [1]");
+});
