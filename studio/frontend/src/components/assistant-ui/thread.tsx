@@ -55,7 +55,7 @@ import { AutoReadAloud } from "@/components/assistant-ui/auto-read-aloud";
 import { VoiceShortcuts } from "@/components/assistant-ui/voice-shortcuts";
 import { SelectionQuoteLayer } from "@/components/assistant-ui/selection-quote-layer";
 import { ComposerQuoteChips } from "@/components/assistant-ui/composer-quote-chips";
-import { createAnnotationsFile } from "@/features/chat/utils/document-annotations";
+import { copyableAnnotationsText, createAnnotationsFile } from "@/features/chat/utils/document-annotations";
 import { useSelectionQuotes } from "@/features/chat/quotes/selection-quotes-store";
 import { CompactionDivider } from "@/components/assistant-ui/compaction-divider";
 import { ModelSwitchCaption } from "@/components/assistant-ui/model-switch-caption";
@@ -547,7 +547,7 @@ import { downloadFile, isDownloadCancelled } from "@/lib/native-files";
 import { toast } from "@/lib/toast";
 import { Tick02Icon } from "@/lib/tick-icon";
 import { useChatShortcutClaims } from "@/features/chat/side-chat-focus";
-import { SideChatOriginContext, sendToMainChat, threadOfChat, useThreadOfChat } from "@/features/chat/side-chat-return";
+import { SideChatClearContext, SideChatOriginContext, sendToMainChat, threadOfChat, useThreadOfChat } from "@/features/chat/side-chat-return";
 import { useBrowserStore } from "@/features/browser";
 import { BrowserAgentMenuItem, BrowserAgentPill } from "@/features/browser/agent/lazy-composer-toggle";
 import { CreateImageMenuItem, CreateImagePill } from "@/features/chat/create-image-toggle";
@@ -9509,6 +9509,7 @@ const MessageStopReading: FC = () => {
 };
 
 function useDeleteMessage() {
+  const clearSideChat = useContext(SideChatClearContext);
   const aui = useAui();
   const messageId = useAuiState(({ message }) => message.id);
   const isRunning = useAuiState(({ thread }) => thread.isRunning);
@@ -9544,7 +9545,13 @@ function useDeleteMessage() {
       await deleteThreadMessage({
         thread: {
           export: () => thread.export(),
-          import: (data) => thread.import(data),
+          import: (data) => {
+            if (clearSideChat && data.messages.length === 0) {
+              clearSideChat(() => thread.import(data));
+            } else {
+              thread.import(data);
+            }
+          },
         },
         messageId,
         remoteId,
@@ -9681,8 +9688,14 @@ const CopyButton: FC = () => {
   const { copied, copy } = useCopyFeedback(COPY_RESET_MS);
 
   const handleCopy = () => {
-    const pasted = attachmentsPastedText(aui.message().getState().attachments);
-    const text = [replyText(aui.message()), pasted]
+    const attachments = aui.message().getState().attachments;
+    const pasted = attachmentsPastedText(attachments);
+    const annotations = (attachments ?? []).flatMap((attachment) =>
+      (attachment.content ?? []).map((part) =>
+        part.type === "text" ? copyableAnnotationsText(part.text) : "",
+      ),
+    );
+    const text = [replyText(aui.message()), pasted, ...annotations]
       .filter((part) => part.length > 0)
       .join("\n\n");
     void copy(text);
