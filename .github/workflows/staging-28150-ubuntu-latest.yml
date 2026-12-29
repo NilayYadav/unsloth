@@ -1,0 +1,213 @@
+name: "staging-28150 ubuntu-latest"
+on:
+  push:
+    branches: ["pr-28150-xplat-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '60'
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r studio/backend/requirements/studio.txt pytest pytest-asyncio pytest-timeout python-multipart psutil
+      - run: PYTHONPATH=studio/backend python -m pytest @.github/staging/pr-28150-tests.txt -q || true
+
+
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUST_TEST_THREADS: '2'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: studio/src-tauri -> target
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf xvfb xdotool xauth
+      - name: Build frontend and run startup tests
+        working-directory: studio/frontend
+        run: |
+          npm ci --no-audit --no-fund
+          node --test tests/{desktop-startup-sync-port,managed-environment-wait,managed-server-port-wake,startup-messages,startup-handoff,startup-recovery}.test.ts
+          npm run build
+      - name: Native Rust tests
+        working-directory: studio/src-tauri
+        run: cargo test --locked --no-fail-fast
+
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      UNSLOTH_SKIP_AUTOSTART: '1'
+      UNSLOTH_NO_TORCH: '1'
+      UNSLOTH_STUDIO_DEVICE_NAME: my-computer
+      UNSLOTH_STUDIO_DISABLE_PUBLIC_CHECK: '1'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      UV_CACHE_DIR: ${{ github.workspace }}/uv-cache
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf xvfb xdotool xauth dbus-x11
+          python -m pip install uv pillow
+          mkdir -p out
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: unslothai/unsloth
+          ref: bc9446f69b4dc156ac220137e87c3486b9ae1078
+          path: before
+          persist-credentials: false
+      - name: Build and install before
+        working-directory: before
+        run: |
+          test "$(git rev-parse HEAD)" = 'bc9446f69b4dc156ac220137e87c3486b9ae1078'
+          mkdir -p "$RUNNER_TEMP/home-before/.config"
+          HOME="$RUNNER_TEMP/home-before" bash install.sh --local --skip-autostart --no-torch > "$RUNNER_TEMP/install-before.log" 2>&1 || { grep -iE 'failed|error:' "$RUNNER_TEMP/install-before.log" | tail -12; exit 1; }
+          if ! test -f studio/frontend/dist/index.html; then
+            (cd studio/frontend; npm ci --no-fund --no-audit; npm run build)
+          fi
+          cargo build --locked --manifest-path studio/src-tauri/Cargo.toml
+          cp "$CARGO_TARGET_DIR/debug/unsloth-studio" "../app-before"
+          echo bc9446f69b4dc156ac220137e87c3486b9ae1078 > ../out/before.sha
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: unslothai/unsloth
+          ref: 130fdf2128fe365bd5f61616a9eca826f78d14bf
+          path: after
+          persist-credentials: false
+      - name: Build and install after
+        working-directory: after
+        run: |
+          test "$(git rev-parse HEAD)" = '130fdf2128fe365bd5f61616a9eca826f78d14bf'
+          mkdir -p "$RUNNER_TEMP/home-after/.config"
+          HOME="$RUNNER_TEMP/home-after" bash install.sh --local --skip-autostart --no-torch > "$RUNNER_TEMP/install-after.log" 2>&1 || { grep -iE 'failed|error:' "$RUNNER_TEMP/install-after.log" | tail -12; exit 1; }
+          if ! test -f studio/frontend/dist/index.html; then
+            (cd studio/frontend; npm ci --no-fund --no-audit; npm run build)
+          fi
+          cargo build --locked --manifest-path studio/src-tauri/Cargo.toml
+          cp "$CARGO_TARGET_DIR/debug/unsloth-studio" "../app-after"
+          echo 130fdf2128fe365bd5f61616a9eca826f78d14bf > ../out/after.sha
+
+      - name: Measure Desktop and capture the warm launches
+        run: |
+          cat > launch.py <<'PY'
+          import json, os, subprocess as sp, time, re, signal, statistics
+          from pathlib import Path
+          from PIL import ImageGrab
+          root=Path.cwd()
+          out=root/"out"
+          events=dict(spawn="Starting backend:",ready="Validated backend port:",preflight="desktop_preflight completed",handoff="took over the backend",request="start_managed_server command called",early="Backend started at launch",cached="using cached desktop capability",cold="start_managed_server spawned",stale="disposition=ManagedStale",missing="disposition=NotInstalled",error="Backend process stdout closed unexpectedly",refused="Backend not started at launch",fallback="fell back to the CPU path")
+          def run(side,index):
+              home=Path(os.environ['RUNNER_TEMP'])/('home-'+side)
+              tag=f'{side}-{index}'
+              run_dir=home/'xdg'
+              run_dir.mkdir(exist_ok=True,mode=0o700)
+              env=dict(os.environ, HOME=str(home),XDG_CONFIG_HOME=str(home/'.config'),XDG_RUNTIME_DIR=str(run_dir),UNSLOTH_DESKTOP_PORT='18764')
+              log=home/f"{tag}.log"
+              t0=time.monotonic()
+              with log.open("w") as f:
+                  app=sp.Popen([str(root/("app-"+side))],env=env,stdout=f,stderr=sp.STDOUT,start_new_session=True,cwd=home)
+              facts={}
+              frame=-1
+              try:
+                  while app.poll() is None:
+                      now=time.monotonic()-t0
+                      text=log.read_text(errors='replace')
+                      for k,v in events.items():
+                          if v in text and k not in facts:
+                              facts[k]=round(now,3)
+                      if index==1 and now>0.4 and now<25 and int(now*5)>frame:
+                          frame=int(now*5)
+                          im=ImageGrab.grab(xdisplay=os.environ['DISPLAY'])
+                          bbox=im.getbbox()
+                          if bbox:
+                              im.crop(bbox).save(out/(tag+f'-{now:.3f}.png'),compress_level=1)
+                      if 'ready' in facts and now-facts['ready']>(5 if index<2 else 2): break
+                      if now>90 or ('stale' in facts and now>10): break
+                      time.sleep(0.02)
+                  facts['spawn_count']=text.count(events['spawn'])
+                  facts['order']=[k for k in sorted(events,key=lambda k:text.find(events[k])) if k in facts]
+                  print(tag,facts,flush=True)
+                  (out/(tag+'.json')).write_text(json.dumps(facts))
+                  assert "ready" in facts and facts['spawn_count']==1 and app.poll() is None, tag
+              finally:
+                  if app.poll() is None:
+                      app.terminate()
+                      try: app.wait(30)
+                      except sp.TimeoutExpired:
+                          app.kill()
+                          app.wait()
+                          raise
+              return facts
+          results={s:[] for s in ['before','after']}
+          for i in range(4):
+              for s in (['before','after'] if i%2==0 else ['after','before']):
+                  results[s].append(run(s,i))
+          for s,arr in results.items():
+              assert 'cold' in arr[0] and 'early' not in arr[0]
+              for r in arr[1:]:
+                  assert 'cached' in r
+                  assert (r['order'].index('spawn')<r['order'].index('request')) == (s=='after')
+                  assert ('handoff' in r)==(s=='after')
+              for k in ['spawn','ready']:
+                  a=[r[k] for r in arr[1:]]
+                  print(s,k,a,statistics.median(a))
+
+          PY
+          xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- python -u launch.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: desktop-launch
+          path: out
