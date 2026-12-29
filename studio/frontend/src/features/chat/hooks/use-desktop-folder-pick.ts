@@ -9,6 +9,7 @@ import {
   useNativePathLeases,
 } from "@/features/native-intents";
 import { isTauri } from "@/lib/api-base";
+import { getProjectFolderAccess } from "../api/chat-api";
 import { folderName } from "../lib/folder-path";
 
 export type ServerFolderSelection = { serverPath: string; displayName: string };
@@ -18,6 +19,9 @@ export type WorkingFolderSelection =
 export type DesktopFolderPick = () => Promise<WorkingFolderSelection | null>;
 
 async function pickFolderPath(): Promise<ServerFolderSelection | null> {
+  if (!(await getProjectFolderAccess()).serverPath) {
+    throw new Error("Turn off LAN and remote access, then choose the folder again.");
+  }
   const serverPath = await pickNativeWorkingFolder();
   return serverPath ? { serverPath, displayName: folderName(serverPath) } : null;
 }

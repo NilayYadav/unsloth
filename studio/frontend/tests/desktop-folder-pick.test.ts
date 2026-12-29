@@ -38,7 +38,9 @@ function desktopPick(options: {
   owner?: boolean;
   leases: { supported: boolean; byPath: boolean };
   picked?: string | null;
+  published?: boolean;
 }) {
+  let dialogs = 0;
   const signed = async () => ({ token: "lease", displayName: "repo" });
   const { useDesktopFolderPick } = loadWithStubs<{
     useDesktopFolderPick: () => (() => Promise<unknown>) | null;
@@ -46,13 +48,23 @@ function desktopPick(options: {
     "@/features/auth": { useIsAccountOwner: () => options.owner ?? true },
     "@/features/native-intents": {
       pickNativeDocumentFolder: signed,
-      pickNativeWorkingFolder: async () => options.picked ?? null,
+      pickNativeWorkingFolder: async () => {
+        dialogs += 1;
+        return options.picked ?? null;
+      },
       useNativePathLeases: () => options.leases,
     },
     "@/lib/api-base": { isTauri: options.tauri ?? true },
+    "../api/chat-api": {
+      getProjectFolderAccess: async () => ({ serverPath: !options.published }),
+    },
     "../lib/folder-path": { folderName },
   });
-  return { pick: hookRunner().render(useDesktopFolderPick), signed };
+  return {
+    pick: hookRunner().render(useDesktopFolderPick),
+    signed,
+    dialogs: () => dialogs,
+  };
 }
 
 test("an attached Desktop sends the folder the OS dialog picked as a path", async () => {
@@ -61,6 +73,13 @@ test("an attached Desktop sends the folder the OS dialog picked as a path", asyn
   assert.deepEqual(await pick?.(), { serverPath: "/home/me/repo", displayName: "repo" });
   const cancelled = desktopPick({ leases, picked: null });
   assert.equal(await cancelled.pick?.(), null);
+});
+
+test("an attached Desktop says why before opening the dialog when the server is published", async () => {
+  const leases = { supported: false, byPath: true };
+  const { pick, dialogs } = desktopPick({ leases, picked: "/home/me/repo", published: true });
+  await assert.rejects(async () => pick?.(), /Turn off LAN and remote access/);
+  assert.equal(dialogs(), 0);
 });
 
 test("Desktop keeps signed grants for a backend it started", () => {
