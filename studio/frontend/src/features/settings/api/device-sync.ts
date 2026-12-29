@@ -43,17 +43,19 @@ export async function loadClientPreferences(): Promise<ClientPreferences> {
   );
 }
 
+export class PromptConflict extends Error {}
+
 export async function saveClientPreferences(
   data: ClientPreferencesChanges,
+  baseGlobalSystemPrompt?: Record<string, string>,
 ): Promise<ClientPreferences> {
-  return json(
-    await authFetch("/api/settings/client-preferences", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data),
-    }),
-    "Failed to save preferences",
-  );
+  const response = await authFetch("/api/settings/client-preferences", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...data, baseGlobalSystemPrompt }),
+  });
+  if (baseGlobalSystemPrompt && response.status === 409) throw new PromptConflict();
+  return json(response, "Failed to save preferences");
 }
 
 export async function loadChatBackground(): Promise<ChatBackgroundRecord> {

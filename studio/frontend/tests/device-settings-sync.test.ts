@@ -706,3 +706,25 @@ test("an edit made while restored preferences load survives the restore", async 
   stop();
   assert.deepEqual(puts, [{ chat: { sendShortcut: "mod-enter" } }]);
 });
+
+test("focusing Studio refreshes just the prompt without writing it back", async () => {
+  freshBrowser();
+  account = { ...empty, globalSystemPrompt: { systemPrompt: "Before" } };
+  const stop = startClientPreferencesSync();
+  await settle();
+  account = {
+    ...empty,
+    globalSystemPrompt: { systemPrompt: "Elsewhere", systemVariables: "{}" },
+    chat: { showReplyTimes: true },
+  };
+  fireWindowEvent("focus", {});
+  await settle();
+  assert.equal(useGlobalSystemPromptStore.getState().systemPrompt, "Elsewhere");
+  assert.equal(useGlobalSystemPromptStore.getState().systemVariables, "{}");
+  assert.equal(useChatPreferencesStore.getState().showReplyTimes, false);
+  assert.deepEqual(puts, []);
+  useChatPreferencesStore.getState().setShowReplyTimes(true);
+  await settle();
+  stop();
+  assert.deepEqual(puts, [{ chat: { showReplyTimes: true } }]);
+});

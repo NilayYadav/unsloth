@@ -15,7 +15,7 @@ import {
 // eslint-disable-next-line no-restricted-imports
 import { useChatPreferencesStore } from "@/features/chat/stores/chat-preferences-store";
 // eslint-disable-next-line no-restricted-imports
-import { useGlobalSystemPromptStore } from "@/features/chat/stores/global-system-prompt-store";
+import { type GlobalSystemPrompt, isEditingGlobalPrompt, useGlobalSystemPromptStore } from "@/features/chat/stores/global-system-prompt-store";
 // eslint-disable-next-line no-restricted-imports
 import { usePlusMenuPrefsStore } from "@/features/chat/stores/plus-menu-prefs-store";
 import {
@@ -35,6 +35,7 @@ import { useEffect } from "react";
 import {
   type ClientPreferencesChanges,
   loadClientPreferences,
+  PromptConflict,
   saveClientPreferences,
 } from "../api/device-sync";
 import {
@@ -196,6 +197,47 @@ function pendingValue(value: unknown, fields: PendingFields): unknown {
   return Object.fromEntries(fields.filter((key) => key in value).map((key) => [key, value[key]]));
 }
 
+function savedPrompt(value: Prefs | null): GlobalSystemPrompt {
+  return {
+    systemPrompt: typeof value?.systemPrompt === "string" ? value.systemPrompt : "",
+    systemVariables: typeof value?.systemVariables === "string" ? value.systemVariables : "",
+  };
+}
+
+export async function refreshGlobalPrompt(): Promise<void> {
+  if (readPending().globalSystemPrompt || accountTransitionPending()) return;
+  const account = localStorage.getItem(BROWSER_ACCOUNT_KEY);
+  const before = useGlobalSystemPromptStore.getState();
+  const remote = await loadClientPreferences();
+  if (
+    !accountTransitionPending() && sameBrowserAccount(account) &&
+    before === useGlobalSystemPromptStore.getState() && !readPending().globalSystemPrompt
+  ) {
+    useGlobalSystemPromptStore.setState(savedPrompt(remote.globalSystemPrompt));
+  }
+}
+
+export async function saveGlobalPrompt(value: GlobalSystemPrompt, base: GlobalSystemPrompt) {
+  const account = localStorage.getItem(BROWSER_ACCOUNT_KEY);
+  if (accountTransitionPending()) throw new Error("Account changed");
+  const changes = Object.fromEntries(
+    Object.entries(value).filter(([key, text]) => base[key as keyof GlobalSystemPrompt] !== text),
+  );
+  let saved;
+  let conflict = false;
+  try {
+    saved = await saveClientPreferences({ globalSystemPrompt: changes }, base);
+  } catch (error) {
+    if (!(error instanceof PromptConflict)) throw error;
+    conflict = true;
+    saved = await loadClientPreferences();
+  }
+  if (accountTransitionPending() || !sameBrowserAccount(account)) throw new Error("Account changed");
+  const current = savedPrompt(saved.globalSystemPrompt);
+  useGlobalSystemPromptStore.setState(current);
+  return conflict ? current : null;
+}
+
 export function startClientPreferencesSync(): () => void {
   const all = sections();
   let loaded = false;
@@ -255,6 +297,10 @@ export function startClientPreferencesSync(): () => void {
     last[section] = all[section].read();
     return all[section].subscribe(() => {
       const next = all[section].read();
+      if (section === "globalSystemPrompt" && !isEditingGlobalPrompt()) {
+        last[section] = next;
+        return;
+      }
       const forced = forcedFields(section);
       if (applying || (!forced && same(next, last[section]))) return;
       if (switched()) return;
@@ -267,6 +313,10 @@ export function startClientPreferencesSync(): () => void {
     });
   });
 
+  const refresh = () => {
+    if (loaded && !switched()) void refreshGlobalPrompt().catch(() => undefined);
+  };
+  window.addEventListener("focus", refresh);
   void loadClientPreferences()
     .then((remote) => {
       if (cancelled || switched()) return;
@@ -339,6 +389,7 @@ export function startClientPreferencesSync(): () => void {
 
   return () => {
     cancelled = true;
+    window.removeEventListener("focus", refresh);
     clearTimeout(timer);
     for (const stop of stops) stop();
   };
