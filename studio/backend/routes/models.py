@@ -973,6 +973,13 @@ def _resolve_browse_target(
         is_denied_system_path,
     )
 
+    outside = (
+        "Unsloth cannot use that folder as a working folder. Pick one under your home "
+        "folder, or add it as a custom model folder first."
+        if exact
+        else "That folder is outside the places Unsloth can browse. Pick one under "
+        "your home folder, or add it as a custom model folder first."
+    )
     requested_path = _normalize_browse_request_path(path, exact)
     resolved_roots: list[Path] = []
     seen_roots: set[str] = set()
@@ -1025,13 +1032,7 @@ def _resolve_browse_target(
                     detail = "Invalid path",
                 ) from exc
             if not _is_path_inside_allowlist(resolved_child, resolved_roots):
-                raise HTTPException(
-                    status_code = 403,
-                    detail = (
-                        "That folder is outside the places Unsloth can browse. Pick one under "
-                        "your home folder, or add it as a custom model folder first."
-                    ),
-                )
+                raise HTTPException(status_code = 403, detail = outside)
             if contains_sensitive_path_component(str(resolved_child)):
                 raise HTTPException(
                     status_code = 403,
@@ -1062,13 +1063,7 @@ def _resolve_browse_target(
             )
         return current
 
-    raise HTTPException(
-        status_code = 403,
-        detail = (
-            "That folder is outside the places Unsloth can browse. Pick one under "
-            "your home folder, or add it as a custom model folder first."
-        ),
-    )
+    raise HTTPException(status_code = 403, detail = outside)
 
 
 def _browse_scope(path: Optional[str]):

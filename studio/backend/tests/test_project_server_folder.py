@@ -84,6 +84,7 @@ def test_a_path_goes_through_the_browser_allowlist_and_the_folder_checks(
     with pytest.raises(HTTPException) as exc_info:
         chat_history._resolve_server_working_folder(str(outside))
     assert exc_info.value.status_code == 403
+    assert "as a working folder" in exc_info.value.detail
     for reserved in (studio, home):
         with pytest.raises(HTTPException) as exc_info:
             chat_history._resolve_server_working_folder(str(reserved))
