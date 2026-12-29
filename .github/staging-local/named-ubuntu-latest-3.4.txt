@@ -1,0 +1,2 @@
+tests/vllm_compat/test_extended_module_imports.py
+tests/vllm_compat/test_unsloth_zoo_imports.py
