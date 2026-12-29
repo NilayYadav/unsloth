@@ -54,6 +54,8 @@ class SourceProject:
     # {session: slug an earlier build filed it under}; its chat moves here unless the user moved it.
     moved_from: dict[Path, str] = field(default_factory = dict)
     legacy_name: str = ""
+    # Explicit Studio projects have their own documents even before their first chat.
+    studio_db: Optional[Path] = None
 
 
 @dataclass
@@ -82,7 +84,7 @@ class Transcript:
     new_ids: bool = False
     # {message id: what an older reader stored}; a row still holding it is upgraded.
     superseded: dict[str, list[dict]] = field(default_factory = dict)
-    on_new: Optional[Callable[[], None]] = None
+    on_new: Optional[Callable[[ImportSummary], None]] = None
     forward_parents: dict[str, str] = field(default_factory = dict)
 
 
@@ -721,7 +723,7 @@ def _import_session(
             summary.skipped += 1
             return False
     if not existing and transcript.on_new:
-        transcript.on_new()
+        transcript.on_new(summary)
     stored = studio_db.list_chat_messages(thread_id) if existing else []
     stored_mark = studio_db.get_external_import_mark(source.key, session_id) if existing else None
     if transcript.new_ids:
@@ -835,7 +837,8 @@ def _import_project(
     else:
         project_id = project_id_for(source, project.slug)
         existing = studio_db.get_chat_project(project_id) or {}
-    if project_id and (existing or not _all_filed(source, project)):
+    standalone = project.studio_db is not None and not project.sessions
+    if project_id and (existing or standalone or not _all_filed(source, project)):
         prefix = f"{source.label} · " if source.prefix_projects else ""
         name = existing.get("name")
         if not name or (project.legacy_name and name == f"{prefix}{project.legacy_name}"):
@@ -874,12 +877,12 @@ def _import_project(
             summary.warnings.append(f"{path.name}: could not be imported ({exc}).")
         if (summary.new_chats, summary.messages) != (new_chats, messages):
             changed[path] = summary.new_chats > new_chats
-    if changed and source.copy_documents:
-        new_project = bool(project_id) and not existing
+    new_project = bool(project_id) and not existing
+    if source.copy_documents and (changed or (standalone and new_project)):
         source.copy_documents(project, new_project, changed, summary, indexing)
     if project_id is None:
         summary.chats += imported
-    elif studio_db.list_chat_threads(project_id = project_id):
+    elif standalone or studio_db.list_chat_threads(project_id = project_id):
         # updatedAt only moves when something landed, so a no-op click does not re-sort the sidebar.
         if (summary.new_chats, summary.messages) != before:
             studio_db.update_chat_project(project_id, {"updatedAt": now_ms})
