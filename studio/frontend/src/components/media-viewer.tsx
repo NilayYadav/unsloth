@@ -49,7 +49,7 @@ import "@/features/create/create.css";
 
 export interface MediaViewerActions {
   primary?: { label: string; icon: IconSvgElement; onClick: () => void; disabled?: boolean };
-  onEdit?: () => void;
+  onEdit?: (prompt?: string) => void;
   onDownload?: () => void;
   viewOriginal?: { label: string; onClick: () => void };
   reveal?: { label: string; onClick: () => void };
@@ -371,12 +371,14 @@ export function MediaViewer({
       className={lightbox ? "max-[359px]:hidden" : undefined}
     />
   );
-  const editButton = actions.onEdit && (
+  const editPrompt = useRef<string | null>(null);
+  const openEditor = actions.onEdit && (() => actions.onEdit?.(editPrompt.current ?? undefined));
+  const editButton = openEditor && (
     <ViewerPill
       icon={Edit03Icon}
       label={t("library.viewer.edit")}
       floating={lightbox}
-      onClick={actions.onEdit}
+      onClick={openEditor}
     />
   );
   const controls = (
@@ -644,7 +646,8 @@ export function MediaViewer({
                   itemKey={editKey}
                   title={title}
                   editor={editing}
-                  onOpenEditor={actions.onEdit}
+                  promptRef={editPrompt}
+                  onOpenEditor={openEditor}
                   className={
                     rail ? "bottom-4 max-sm:bottom-24 sm:left-12 sm:max-lg:pl-14" : "bottom-4"
                   }

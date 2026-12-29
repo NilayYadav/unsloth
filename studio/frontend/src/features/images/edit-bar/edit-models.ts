@@ -8,6 +8,7 @@ import { modelDisplayName } from "@/features/model-picker";
 import { curatedDisplayNameFor } from "@/features/model-picker/components/model-selector/model-catalog";
 import { withLoadedPrecision } from "@/features/model-picker/components/model-selector/loaded-precision-trigger";
 import { useDenseQuantSchemes, useHostClass, useSlowMediaRows } from "@/hooks/use-host-class";
+import { translate } from "@/i18n";
 import { loadedTransformerPrecisionLabel } from "@/lib/resolved-precision";
 
 import {
@@ -192,14 +193,21 @@ export function editRequest(
         limits,
         family,
       );
-  const references = (ask.references ?? []).slice(0, maxReferences(model));
+  // A downloaded model's actual limit is only known after loading it.
+  const references = ask.references ?? [];
+  const limit = maxReferences(model);
+  if (references.length > limit) {
+    throw new Error(limit === 0
+      ? translate("imageEdit.noReferences")
+      : translate("imageEdit.referenceLimit", { count: limit }));
+  }
   return {
     prompt: ask.prompt,
     saved_prompt: ask.title === ask.prompt ? undefined : ask.title,
     ...size,
     workflow: workflowOf(model) ?? "edit",
     init_image: ask.image,
-    reference_images: references.length > 0 ? references : undefined,
+    reference_images: references.length > 0 ? [...references] : undefined,
     seed: Math.floor(Math.random() * 2 ** 32),
     seed_is_random: true,
     ...sourceFields(ask.from),
