@@ -165,7 +165,7 @@ export function CodingPage() {
           >
             <header
               className={cn(
-                "@container flex h-12 shrink-0 items-center gap-1.5 pr-2 sm:pr-4",
+                "@container pointer-events-none relative z-40 flex h-12 shrink-0 items-center gap-1.5 pr-2 sm:pr-4",
                 // Clear the shell's own sidebar controls, as the chat header does.
                 isMobile
                   ? "pl-12 pt-2"
@@ -177,7 +177,7 @@ export function CodingPage() {
               )}
             >
               <h2
-                className="flex min-w-0 items-center gap-2 overflow-hidden font-heading text-ui-13p5"
+                className="pointer-events-auto flex min-w-0 items-center gap-2 overflow-hidden font-heading text-ui-13p5"
                 data-testid="coding-opened-conversation"
                 title={state.active?.cwd ?? undefined}
               >
@@ -205,7 +205,7 @@ export function CodingPage() {
                   }
                 />
               )}
-              <div className="ml-auto flex shrink-0 items-center gap-1.5 self-stretch">
+              <div className="pointer-events-auto ml-auto flex shrink-0 items-center gap-1.5 self-stretch">
                 <CodingContextUsage run={run} />
                 <CodingSummary />
                 <div
