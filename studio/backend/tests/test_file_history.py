@@ -4,6 +4,7 @@
 import hashlib
 import importlib.util
 import itertools
+import json
 import os
 import stat
 import subprocess
@@ -2108,6 +2109,16 @@ def test_a_file_is_not_put_back_over_another_spelling_the_user_made(chat):
     assert (workdir / "Notes.md").read_text(encoding = "utf-8") == "by hand\n"
 
 
+def test_a_stored_page_version_is_read_only_from_its_own_folder(chat, tmp_path):
+    workdir, history = chat
+    file_history.set_turn("chat-1", "u1")
+    _edit("page.html", "", "<p>one</p>\n")
+    _edit("page.html", "one", "two")
+    digest = hashlib.sha256(b"<p>one</p>\n").hexdigest()
+    assert history.read_version(str(workdir), "page.html", digest) == b"<p>one</p>\n"
+    assert history.read_version(str(tmp_path), "page.html", digest) is None
+
+
 def _use_zlib(monkeypatch, compress):
     monkeypatch.setattr(file_history, "_zstd", None, raising = False)
     monkeypatch.setattr(
@@ -2142,6 +2153,20 @@ def first_call(tmp_path):
         return history
 
     return run
+
+
+def test_a_regenerated_page_keeps_its_version_beyond_the_card_limit(
+    first_call, tmp_path, monkeypatch
+):
+    files = {f"detail{i}.html": b"x" for i in range(25)}
+    files["report.html"] = b"new"
+    history = first_call(files)
+    monkeypatch.setattr(file_history, "store", lambda: history)
+    monkeypatch.setattr(file_history, "current_turn", lambda: ("chat-1", "u1"))
+    result = tools._created_file_sentinels(str(tmp_path / "project"), {"report.html": (0, 3, None)})
+    rows = json.loads(result.partition("__FILES__:")[2])
+    assert len(rows) == 25 and all(row["name"] != "report.html" for row in rows)
+    assert rows[0]["otherPages"] == {"report.html": hashlib.sha256(b"new").hexdigest()}
 
 
 def _states(history):
