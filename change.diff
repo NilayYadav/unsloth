@@ -1,0 +1,127 @@
+diff --git a/studio/backend/tests/test_claude_desktop.py b/studio/backend/tests/test_claude_desktop.py
+index efa8f2fd06..61c7577a42 100644
+--- a/studio/backend/tests/test_claude_desktop.py
++++ b/studio/backend/tests/test_claude_desktop.py
+@@ -4,6 +4,7 @@
+ import json
+ import os
+ import sys
++from contextlib import nullcontext
+ from types import SimpleNamespace
+ 
+ import psutil
+@@ -76,32 +77,38 @@ def test_launch_passes_the_window_only_to_the_child(tmp_path, monkeypatch, platf
+         )
+ 
+ 
+-def test_windows_packaged_launch_passes_context_and_checks_result(tmp_path, monkeypatch):
+-    app = r"C:\Program Files\WindowsApps\Claude_1\app\Claude.exe"
++@pytest.mark.parametrize("returncode", [0, 1])
++def test_windows_packaged_launch_goes_through_the_app_alias(tmp_path, monkeypatch, returncode):
++    alias = tmp_path / "Microsoft/WindowsApps/Claude_pzs8sxrjxfjjc/claude-desktop.exe"
++    alias.parent.mkdir(parents = True)
++    alias.touch()
+     monkeypatch.setattr(desktop, "_local_app_data", lambda: tmp_path)
+     monkeypatch.setattr(desktop, "sys", SimpleNamespace(platform = "win32"))
+-    monkeypatch.setattr(
+-        desktop, "os", SimpleNamespace(name = "nt", environ = {}, startfile = lambda app: None)
+-    )
+-
+-    def manifest(script):
+-        return app if "Get-AppxPackageManifest" in script else "Claude_pzs8sxrjxfjjc"
+-
+-    monkeypatch.setattr(desktop, "_powershell", manifest)
+-
+-    def launch(command, **kwargs):
+-        env = kwargs["env"]
+-        assert env["UNSLOTH_DESKTOP_COMMAND"] == f'"{app}"'
+-        assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "8192"
+-        assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "2048"
+-        assert env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] == "90"
+-        assert "Win32_Process" in command[-1]
+-        return SimpleNamespace(returncode = 1)
+-
+-    monkeypatch.setattr(desktop.subprocess, "run", launch)
+-    with pytest.raises(OSError, match = "Claude Desktop"):
++    monkeypatch.setattr(desktop, "os", SimpleNamespace(name = "nt", environ = {}, path = os.path))
++    launches = []
++
++    def run(
++        command,
++        env = None,
++        **kwargs,
++    ):
++        if "Win32_Process" not in command[-1]:
++            return SimpleNamespace(returncode = 0, stdout = r"C:\WindowsApps\Claude_1\app\Claude.exe")
++        launches.append(env)
++        return SimpleNamespace(returncode = returncode)
++
++    monkeypatch.setattr(desktop.subprocess, "run", run)
++    assert desktop.installed()
++    with pytest.raises(OSError, match = "couldn't start") if returncode else nullcontext():
+         desktop.open_app(8192)
+ 
++    (env,) = launches
++    assert env["UNSLOTH_DESKTOP_COMMAND"].startswith('cmd.exe /d /c start "" ')
++    assert env["UNSLOTH_DESKTOP_COMMAND"].endswith(desktop.subprocess.list2cmdline([str(alias)]))
++    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "8192"
++    assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "2048"
++    assert env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] == "90"
++
+ 
+ def test_connect_writes_a_profile_that_points_at_studio(library):
+     desktop.connect(BASE, "sk-unsloth-key", "unsloth/model", key_id = 7)
+@@ -839,6 +846,7 @@ def test_reconnect_cannot_interleave_with_deferred_cleanup(library, monkeypatch)
+     digest = desktop._session_digest(desktop.state())
+     child = """
+ import sys
++from contextlib import nullcontext
+ from pathlib import Path
+ sys.path.insert(0, str(Path(sys.argv[1]).parent))
+ import claude_desktop as desktop
+diff --git a/studio/backend/utils/claude_desktop.py b/studio/backend/utils/claude_desktop.py
+index ed0c040cf7..5d1ad93a23 100644
+--- a/studio/backend/utils/claude_desktop.py
++++ b/studio/backend/utils/claude_desktop.py
+@@ -270,28 +270,14 @@ def _run(command: list, timeout: float = 15) -> subprocess.CompletedProcess:
+     )
+ 
+ 
+-def _powershell(script: str) -> str:
+-    return _run(["powershell", "-NoProfile", "-Command", script]).stdout.strip()
+-
+-
+ def _windows_app() -> Optional[list[str]]:
+     squirrel = _local_app_data() / "AnthropicClaude" / "Update.exe"
+     if squirrel.is_file():
+         return [str(squirrel), "--processStart", "claude.exe"]
+-    with contextlib.suppress(OSError, subprocess.SubprocessError):
+-        executable = _powershell(
+-            """
+-            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+-            $pkg = Get-AppxPackage -Name Claude | Select-Object -First 1
+-            if ($pkg) {
+-                $apps = ($pkg | Get-AppxPackageManifest).Package.Applications.Application
+-                $app = $apps | Where-Object Id -eq 'Claude' | Select-Object -First 1
+-                if ($app.Executable) { Join-Path $pkg.InstallLocation $app.Executable }
+-            }
+-            """
+-        )
+-        if executable:
+-            return [executable]
++    # Windows denies a packaged app's own .exe to other programs. WMI can't run its alias, cmd can.
++    alias = _local_app_data() / "Microsoft/WindowsApps/Claude_pzs8sxrjxfjjc/claude-desktop.exe"
++    if os.path.lexists(alias):
++        return ["cmd.exe", "/d", "/c", "start", "", str(alias)]
+     return None
+ 
+ 
+@@ -305,7 +291,7 @@ def _open_windows_app(settings: dict) -> None:
+         $command = $env:UNSLOTH_DESKTOP_COMMAND
+         Remove-Item Env:UNSLOTH_DESKTOP_COMMAND
+         $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{
+-            CreateFlags = [uint32]1024
++            CreateFlags = [uint32]1032  # Unicode environment, no console
+             EnvironmentVariables = [string[]](Get-ChildItem Env: | ForEach-Object {
+                 $_.Name + '=' + $_.Value
+             })
