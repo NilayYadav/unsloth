@@ -8,66 +8,60 @@ env:
   BASE: 6f52d20191ff93dc4a13ed054ba0fa7649194f3d
   CLAUDE_X64: https://downloads.claude.ai/releases/win32/x64/20.10192.0/Claude-35bae62d8dfb7e99f3f7794e6d95be862c94a78d.msix
 jobs:
-  tests:
-    strategy:
-      fail-fast: false
-      matrix: { os: [ubuntu-latest, windows-2025, windows-2022, macos-15] }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    defaults: { run: { shell: bash } }
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false, path: probe }
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false, repository: unslothai/unsloth, ref: '6f52d20191ff93dc4a13ed054ba0fa7649194f3d', path: src }
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-      - run: |
-          python -m pip install -q uv
-          uv pip install -q --system -r src/studio/backend/requirements/studio.txt pytest pytest-asyncio httpx psutil typer rich pyyaml numpy
-          python -m pip install -q --no-deps -e src || true
-      - name: Main, new test only (must fail)
-        run: |
-          set +o pipefail; cd src && git apply --include='*test_claude_desktop.py' ../probe/change.diff
-          python -m pytest -q studio/backend/tests/test_claude_desktop.py -k alias 2>&1 | tail -25 | tee m.txt
-          grep -q "2 failed" m.txt
-      - name: With the fix
-        run: |
-          cd src && git apply --exclude='*test_claude_desktop.py' ../probe/change.diff && git diff --stat
-          python -m pytest -q studio/backend/tests/test_claude_desktop.py studio/backend/tests/test_api_key_expiry.py unsloth_cli/tests/test_start_app.py > f.txt 2>&1; rc=$?; tail -25 f.txt; exit $rc
-      - name: Same files on main, for comparison
-        if: always()
-        run: |
-          set +o pipefail; cd src && git stash -q && python -m pytest -q studio/backend/tests/test_claude_desktop.py studio/backend/tests/test_api_key_expiry.py unsloth_cli/tests/test_start_app.py 2>&1 | tail -12
-  older:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2022, windows-2025]
-        kind: [old-installer, no-launcher]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+  studio:
+    runs-on: windows-2025
+    timeout-minutes: 35
     defaults: { run: { shell: powershell } }
+    env: { UNSLOTH_NO_TORCH: '1', UNSLOTH_SKIP_AUTOSTART: '1', PYTHONIOENCODING: utf-8 }
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: |
+      - name: Install Claude Desktop and Unsloth
+        run: |
           $ProgressPreference = 'SilentlyContinue'
-          python -m pip install -q psutil
-          if ('${{ matrix.kind }}' -eq 'old-installer') {
-            curl.exe -sSfL -o setup.exe https://downloads.claude.ai/releases/win32/x64/1.0.2768/Claude-21341c944a9d74880b52a77c4f1522f47f52d0da.exe
-            Get-AuthenticodeSignature setup.exe | Format-List Status
-            Start-Process .\setup.exe -ArgumentList '--silent'
-            $end = (Get-Date).AddMinutes(3)
-            while (-not (Test-Path "$env:LOCALAPPDATA\AnthropicClaude\app-*\claude.exe") -and (Get-Date) -lt $end) { Start-Sleep 2 }
-            Start-Sleep 15
-            Get-ChildItem "$env:LOCALAPPDATA\AnthropicClaude" | Format-Table Name
-            Get-Process claude -ErrorAction SilentlyContinue | Stop-Process -Force
-            $global:LASTEXITCODE = 0
-          } else {
-            curl.exe -sSfL -o claude.msix https://downloads.claude.ai/releases/win32/x64/1.49585.0/Claude-41ad1dff5275eedc8af25989f59f33c5efe14063.msix
-            Add-AppxPackage claude.msix
-            Get-AppxPackage Claude | Format-List Version
-          }
-      - run: python older.py
+          curl.exe -sSfL -o claude.msix $env:CLAUDE_X64
+          Add-AppxPackage claude.msix
+          Invoke-WebRequest https://unsloth.ai/install.ps1 -OutFile install.ps1 -UseBasicParsing
+          powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 *>&1 | Select-Object -Last 4
+          python -m pip install -q playwright
+          python -m playwright install chromium | Select-Object -Last 1
+          "UI_PW=$([guid]::NewGuid().ToString('N'))" >> $env:GITHUB_ENV
+      - name: Settings screen before the fix
+        run: python ui.py main
+      - name: Settings screen with the fix
+        if: always()
+        run: |
+          Copy-Item fixed.py "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Lib\site-packages\studio\backend\utils\claude_desktop.py" -Force
+          python ui.py fixed
+      - if: always()
+        run: Get-ChildItem studio-*.log | ForEach-Object { "== $_"; Select-String -Path $_ -Pattern 'claude-desktop/|Traceback|Error' | Select-Object -Last 15 | ForEach-Object Line }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shots, path: shots, retention-days: 1 }
+  cli:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults: { run: { shell: powershell } }
+    env: { UNSLOTH_NO_TORCH: '1', UNSLOTH_SKIP_AUTOSTART: '1', PYTHONIOENCODING: utf-8 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Install Claude Desktop and Unsloth
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          curl.exe -sSfL -o claude.msix $env:CLAUDE_X64
+          Add-AppxPackage claude.msix
+          Invoke-WebRequest https://unsloth.ai/install.ps1 -OutFile install.ps1 -UseBasicParsing
+          powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 *>&1 | Select-Object -Last 4
+          "UI_PW=$([guid]::NewGuid().ToString('N'))" >> $env:GITHUB_ENV
+      - name: The reporter's command with the fix
+        run: |
+          Copy-Item fixed.py "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Lib\site-packages\studio\backend\utils\claude_desktop.py" -Force
+          $p = Start-Process "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Scripts\unsloth.exe" -PassThru -NoNewWindow -RedirectStandardOutput o.txt -RedirectStandardError e.txt -ArgumentList 'start claude --app --model unsloth/Qwen3.5-0.8B-GGUF --gguf-variant Q4_K_M --max-seq-length 65536'
+          $null = $p.Handle; $end = (Get-Date).AddMinutes(5)
+          while (-not $p.HasExited -and (Get-Date) -lt $end -and -not (Select-String -Quiet 'until this command exits' o.txt)) { Start-Sleep 2 }
+          Start-Sleep 5
+          "exited: $($p.HasExited) code: $($p.ExitCode)"
+          Get-Content o.txt, e.txt
+          "claude processes: $(@(Get-Process claude -ErrorAction SilentlyContinue | Where-Object Path -like '*WindowsApps*').Count)"
+          taskkill /F /T /PID $p.Id | Out-Null
