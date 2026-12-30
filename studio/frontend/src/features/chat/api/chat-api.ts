@@ -575,6 +575,7 @@ export async function countChatInputTokens(payload: {
   studio_tool_history?: boolean;
   run_tools_locally?: boolean;
   breakdown?: boolean;
+  previous_reasoning?: Record<string, unknown>;
   // `model` is informational: the endpoint counts with the resident one.
 }, serializedPayload = JSON.stringify(payload)): Promise<ChatCountTokensResponse> {
   const response = await authFetch("/api/inference/chat/count_tokens", {
@@ -587,6 +588,7 @@ export async function countChatInputTokens(payload: {
 
 export interface ChatCountTokensResponse {
   input_tokens: number;
+  reprocess_tokens?: number;
   model?: string;
   breakdown?: {
     system: number;
