@@ -9131,6 +9131,13 @@ export const id = {
     },
   },
   chatPage: {
+    reasoningPrefix: {
+      message: "Balasan berikutnya mungkin lambat: sekitar {tokens} token diproses ulang",
+      restore: "Kembali ke “{effort}”",
+      restoreOn: "Aktifkan lagi mode Berpikir",
+      restoreOff: "Nonaktifkan lagi mode Berpikir",
+      restorePreserve: "Urungkan perubahan",
+    },
     newChat: "Chat baru",
     projectLocation: "Lokasi proyek",
     projectFallback: "Proyek",
