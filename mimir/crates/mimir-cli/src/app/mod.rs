@@ -39,7 +39,7 @@ use crate::ui::theme;
 
 use crate::ui::terminal::TerminalHost;
 
-use mimir_memory::instructions::{InstructionFileInfo, InstructionScope};
+use mimir_memory::instructions::{InstructionFileInfo, InstructionScope, PROJECT_FILES};
 use ratatui::termina::event::{KeyCode, KeyEvent, KeyEventKind, Modifiers as KeyModifiers};
 use std::collections::HashMap;
 use std::env;
@@ -146,7 +146,12 @@ fn context_labels_for_instructions(
         .collect::<Vec<_>>();
 
     if context_files.len() == 1 && context_files[0].scope == InstructionScope::Project {
-        return vec!["AGENTS.md".to_string()];
+        return context_files[0]
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .into_iter()
+            .collect();
     }
 
     let home = home_dir_for_context_label();
@@ -161,7 +166,9 @@ fn context_labels_for_instructions(
 }
 
 fn is_agents_file(path: &Path) -> bool {
-    path.file_name().and_then(|name| name.to_str()) == Some("AGENTS.md")
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| PROJECT_FILES.contains(&name))
 }
 
 fn context_path_label(path: &Path, cwd: &Path, home: Option<&Path>) -> String {

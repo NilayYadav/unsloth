@@ -23,6 +23,8 @@ pub struct InstructionFileInfo {
     pub mtime: u64,
 }
 
+pub const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+
 const MAX_INCLUDE_DEPTH: usize = 10;
 const MAX_INCLUDE_SIZE: u64 = 40_000;
 
@@ -46,10 +48,9 @@ pub fn load_instruction_files(project_root: &Path) -> Vec<InstructionFileInfo> {
 
     for dir in ancestor_dirs(project_root) {
         let root = include_root(&dir);
-        let project_path = dir.join("AGENTS.md");
-        if let Some(info) =
-            load_instruction_file(&project_path, InstructionScope::Project, Some(&root))
-        {
+        if let Some(info) = PROJECT_FILES.iter().find_map(|name| {
+            load_instruction_file(&dir.join(name), InstructionScope::Project, Some(&root))
+        }) {
             files.push(info);
         }
 
@@ -310,6 +311,23 @@ mod tests {
         assert!(info.content.contains("My rule."), "{}", info.content);
     }
 
+    #[test]
+    fn a_folder_without_agents_md_uses_claude_md() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        write(&project.join("CLAUDE.md"), "Claude rule.");
+        write(&project.join("app/AGENTS.md"), "App rule.");
+        write(&project.join("app/CLAUDE.md"), "Unused rule.");
+        let text = prompt(&project.join("app"));
+        assert!(
+            text.contains("Claude rule.") && text.contains("App rule."),
+            "{text}"
+        );
+        assert!(!text.contains("Unused rule."), "{text}");
+        write(&project.join("app/AGENTS.md"), "\n");
+        assert!(prompt(&project.join("app")).contains("Unused rule."));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_linked_instruction_file_cannot_leave_the_project() {
@@ -317,8 +335,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         write(&temp.path().join("private.md"), "PRIVATE");
-        write(&project.join("CLAUDE.md"), "Shared rules.");
-        for (target, loads) in [("../private.md", false), ("CLAUDE.md", true)] {
+        write(&project.join("rules.md"), "Shared rules.");
+        for (target, loads) in [("../private.md", false), ("rules.md", true)] {
             let link = project.join("AGENTS.md");
             let _ = std::fs::remove_file(&link);
             symlink(target, &link).unwrap();

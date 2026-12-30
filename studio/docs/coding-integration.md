@@ -279,7 +279,7 @@ Mimir leaves subagent tools disabled by default to save context. To enable them,
 
 The project picker offers a project folder, **No project**, the repository's local checkouts and **Open folder…**. The composer remembers the last choice across New and reloads. Without a `cwd`, `POST /conversations` creates a private folder under `<studio_root>/coding/chats/`. Those chats list with `cwd: null`, show as No project, and never appear in recent projects. The folder sets the working directory. Terminal access depends on the selected permission and host policy.
 
-Studio respects Mimir's existing project trust when listing models, creating a conversation and reopening one. The default headless policy keeps project-provided settings, hooks, MCP servers, skills and custom agents inactive until the folder is trusted. File access and project instructions in `AGENTS.md` remain available. To grant trust for a new project with local extensions, run interactive `mimir` in the folder using the same profile and choose **Trust this folder**. Reopen the session after changing trust.
+Studio respects Mimir's existing project trust when listing models, creating a conversation and reopening one. The default headless policy keeps project-provided settings, hooks, MCP servers, skills and custom agents inactive until the folder is trusted. File access and project instructions in `AGENTS.md`, or in `CLAUDE.md` when a folder has no `AGENTS.md`, remain available. To grant trust for a new project with local extensions, run interactive `mimir` in the folder using the same profile and choose **Trust this folder**. Reopen the session after changing trust.
 
 ### Models and Run settings
 
