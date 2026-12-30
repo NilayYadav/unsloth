@@ -9,6 +9,7 @@ const DISCONNECTED =
 async function checkFrame(
   frame: string,
   onView?: (view: unknown) => Promise<void> | void,
+  onGoogleApproval?: (id: string) => void,
 ): Promise<void> {
   const lines = frame.split(/\r?\n/);
   const event = lines
@@ -33,6 +34,11 @@ async function checkFrame(
         { requiresReopen: true },
       );
     await onView?.(view);
+    return;
+  }
+  if (event === "google_approval") {
+    const { google_approval: id } = JSON.parse(data) as { google_approval?: unknown };
+    if (typeof id === "string") onGoogleApproval?.(id);
     return;
   }
   if (event !== "disconnected" && event !== "error") return;
@@ -123,6 +129,7 @@ export async function consumeCodingEvents(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   onView?: (view: unknown) => Promise<void> | void,
+  onGoogleApproval?: (id: string) => void,
 ): Promise<void> {
   const reader = body.getReader();
   const cancel = () => {
@@ -150,7 +157,7 @@ export async function consumeCodingEvents(
           throw new Error(
             "Studio received an update too large to show. Reconnect to load the chat again.",
           );
-        await checkFrame(frame.event, accept);
+        await checkFrame(frame.event, accept, onGoogleApproval);
         buffer = frame.remainder;
         frame = takeSseFrame(buffer);
         // Awaiting resolved promises does not let input or paint tasks run.

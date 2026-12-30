@@ -8,19 +8,77 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 
+async def serve_signed_in(server_id, revision, origin, key):
+    """Studio makes these calls itself, so only one process ever refreshes the sign-in."""
+    import httpx
+    import mcp_types as types
+    from mcp.server import Server
+    from mcp.server.stdio import stdio_server
+
+    async def ask(operation, **body):
+        try:
+            response = await studio.post(operation, json = {"revision": revision, **body})
+            answer = response.json()
+        except (httpx.HTTPError, ValueError):
+            raise ValueError("Studio could not reach this connection.") from None
+        if response.status_code != 200:
+            detail = answer.get("detail") if isinstance(answer, dict) else None
+            raise ValueError(
+                detail if isinstance(detail, str) else "Studio could not use this connection."
+            )
+        return answer
+
+    async def list_tools(_ctx, _params):
+        return types.ListToolsResult.model_validate(await ask("tools"))
+
+    async def call_tool(_ctx, params):
+        try:
+            return types.CallToolResult.model_validate(
+                await ask("call", name = params.name, arguments = params.arguments or {})
+            )
+        except ValueError as exc:
+            return types.CallToolResult(
+                is_error = True, content = [types.TextContent(type = "text", text = str(exc))]
+            )
+
+    async def list_resources(_ctx, _params):
+        return types.ListResourcesResult.model_validate(await ask("resources"))
+
+    async def read_resource(_ctx, params):
+        return types.ReadResourceResult.model_validate(await ask("read", name = str(params.uri)))
+
+    server = Server(
+        "studio-" + server_id,
+        on_list_tools = list_tools,
+        on_call_tool = call_tool,
+        on_list_resources = list_resources,
+        on_read_resource = read_resource,
+    )
+    async with (
+        httpx.AsyncClient(
+            base_url = f"{origin}/api/coding/connections/connectors/{server_id}/",
+            headers = {"Authorization": f"Bearer {key}"},
+            timeout = None,
+            trust_env = False,
+        ) as studio,
+        stdio_server() as (reader, writer),
+    ):
+        await server.run(reader, writer, server.create_initialization_options())
+
+
 async def serve(server_id, revision):
     import mcp_types as types
     from mcp.server import Server
     from mcp.server.stdio import stdio_server
     from mcp.shared.exceptions import MCPError
 
-    from core.coding_capabilities import shared_http_server
+    from core.coding_capabilities import shared_server
     from core.inference import mcp_client
     from storage import mcp_servers_db
 
     def connection():
         row = mcp_servers_db.get_server(server_id)
-        if not shared_http_server(row) or row["updated_at"] != revision:
+        if not shared_server(row) or row["updated_at"] != revision:
             raise ValueError("This connection changed. Open a new Coding conversation.")
         return row
 
@@ -95,4 +153,9 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     home, server_id, revision = sys.argv[1:]
     os.environ["UNSLOTH_STUDIO_HOME"] = home
-    asyncio.run(serve(server_id, revision))
+    studio_url = os.environ.pop("UNSLOTH_CODING_STUDIO_URL", None)
+    studio_key = os.environ.pop("UNSLOTH_CODING_STUDIO_KEY", None)
+    if studio_url and studio_key:
+        asyncio.run(serve_signed_in(server_id, revision, studio_url, studio_key))
+    else:
+        asyncio.run(serve(server_id, revision))

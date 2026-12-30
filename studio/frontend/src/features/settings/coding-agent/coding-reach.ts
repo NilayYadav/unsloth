@@ -43,26 +43,18 @@ export function skillCodingReach(
  * What an unsaved form would get. Only a preview: Studio's internal endpoints look like ordinary
  * HTTP, so a saved server's limit comes from the host (`coding_limit`).
  */
-export function mcpTransportLimit(transport: {
-  http: boolean;
-  useOauth: boolean;
-}): McpCodingLimit | null {
-  if (!transport.http) return "local-command";
-  if (transport.useOauth) return "oauth";
-  return null;
+export function mcpTransportLimit(transport: { http: boolean }): McpCodingLimit | null {
+  return transport.http ? null : "local-command";
 }
 
 /** A limit outranks the switch: turning a Chat-only server on would still not reach Code. */
 export function mcpCodingReach(
-  server: Pick<McpServerConfig, "url" | "use_oauth" | "is_enabled" | "coding_limit">,
+  server: Pick<McpServerConfig, "url" | "is_enabled" | "coding_limit">,
 ): CodingReach {
   // Absent only from a host older than the field: fall back to the transport preview.
   const limit =
     server.coding_limit === undefined
-      ? mcpTransportLimit({
-          http: isHttpMcpAddress(server.url),
-          useOauth: server.use_oauth,
-        })
+      ? mcpTransportLimit({ http: isHttpMcpAddress(server.url) })
       : server.coding_limit;
   if (limit) return { state: "limited", reason: limit };
   return server.is_enabled ? AVAILABLE : OFF;

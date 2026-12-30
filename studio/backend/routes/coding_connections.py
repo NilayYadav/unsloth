@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import secrets
 from contextlib import asynccontextmanager, nullcontext
 from email.utils import format_datetime, parsedate_to_datetime
 
@@ -12,6 +14,7 @@ import anyio
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict
 
 from auth import storage
 from core.coding_connections import (
@@ -25,6 +28,7 @@ from core.inference.openai_codex_client import CodexQuotaError, CodexTransportEr
 from utils.account_context import AccountContext, bind_account, reset_account
 
 router = APIRouter(include_in_schema = False)
+logger = logging.getLogger(__name__)
 
 
 def _current_login(account: AccountContext) -> bool:
@@ -189,10 +193,18 @@ async def models(connection_id: str, request: Request):
     raise HTTPException(404, "This connection is no longer available.")
 
 
-async def _session_account(request: Request) -> AccountContext:
+async def _session_account(request: Request, connector: str | None = None) -> AccountContext:
+    from core.coding_capabilities import connector_token
     from core.coding_runtime import connection_account_for
 
     scheme, _, bearer = request.headers.get("Authorization", "").partition(" ")
+    if connector is not None:
+        runtime = getattr(request.app.state, "coding_runtime", None)
+        token = runtime and runtime._connection_token
+        matches = token and secrets.compare_digest(
+            bearer.encode(), connector_token(token, connector).encode()
+        )
+        bearer = token if matches else ""
     account = (
         connection_account_for(request.app, bearer)
         if scheme.lower() == "bearer" and bearer
@@ -217,3 +229,40 @@ async def _provider_response(connection_id: str, request: Request, resolve):
     finally:
         reset_account(binding)
     return ConnectionResponse(exchange, account, meter)
+
+
+class ConnectorRequest(BaseModel):
+    model_config = ConfigDict(extra = "forbid")
+    revision: str
+    name: str = ""
+    arguments: dict = {}
+
+
+@router.post("/connectors/{server_id}/{operation}")
+async def use_connector(
+    server_id: str,
+    operation: Literal["tools", "call", "resources", "read"],
+    body: ConnectorRequest,
+    request: Request,
+):
+    from core import coding_connectors
+    from routes.coding import google_prompter
+
+    account = await _session_account(request, server_id)
+    binding = bind_account(account)
+    try:
+        return await coding_connectors.request(
+            server_id,
+            body.revision,
+            operation,
+            name = body.name,
+            arguments = body.arguments,
+            show_google = google_prompter(),
+        )
+    except coding_connectors.ConnectorError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        logger.warning("Code connector request failed: %s", type(exc).__name__)
+        raise HTTPException(502, "Studio could not use this connection.") from exc
+    finally:
+        reset_account(binding)

@@ -2390,13 +2390,11 @@ export const vi = {
         description: "Dùng chung với Trò chuyện. Các cuộc trò chuyện Coding mới có thể gọi mọi máy chủ đang bật, trừ những máy chủ được đánh dấu Chỉ Trò chuyện.",
         reach: {
           localCommand: "Chỉ Trò chuyện: lệnh cục bộ",
-          oauth: "Chỉ Trò chuyện: đăng nhập OAuth",
           studioInternal: "Chỉ Trò chuyện: điểm cuối Studio",
           other: "Chỉ Trò chuyện",
         },
         draft: {
           localCommand: "Chỉ Trò chuyện. Coding không thể khởi chạy lệnh cục bộ.",
-          oauth: "Chỉ Trò chuyện. Coding không thể hoàn tất đăng nhập OAuth; tiêu đề tĩnh hoạt động ở cả hai.",
         },
       },
     },

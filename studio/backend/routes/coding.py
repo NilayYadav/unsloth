@@ -35,7 +35,7 @@ from core.coding_terminals import served_url
 from core.coding_worktree import worktree_project
 from loggers import get_logger
 from models.model_load_config import ModelLoadConfig
-from utils.account_context import current_account, current_account_id, run_as
+from utils.account_context import arun_as, current_account, current_account_id, run_as
 from utils.paths import studio_root
 
 logger = get_logger(__name__)
@@ -660,6 +660,24 @@ async def check_terminal_command(body: TerminalCommand, runtime = Depends(_termi
     """Judge one command for the terminal plugin, before any approval prompt."""
     return await asyncio.to_thread(
         run_as, runtime._account, coding_terminal.decide, body.mode, body.command, body.cwd
+    )
+
+
+class ConnectorCall(BaseModel):
+    model_config = ConfigDict(extra = "forbid")
+    mode: Literal["ask", "auto", "off", "full"]
+    server: str = Field(min_length = 1, max_length = 128)
+    tool: str = Field(min_length = 1, max_length = 512)
+    arguments: dict = {}
+
+
+@_terminal.post("/connectors/check")
+async def check_connector_call(body: ConnectorCall, runtime = Depends(_terminal_plugin)):
+    """Judge one MCP call for the terminal plugin, before any approval prompt."""
+    from core import coding_connectors
+    return await arun_as(
+        runtime._account,
+        coding_connectors.check(body.mode, body.server, body.tool, body.arguments),
     )
 
 
@@ -1520,6 +1538,19 @@ async def create_conversation(body: ProjectSelection, request: Request):
 _open_views: set[tuple[str, asyncio.Queue]] = set()
 
 
+def google_prompter():
+    """Shows Google's own confirmation in every open Code view. None when nobody could see it."""
+    views = [queue for _, queue in _open_views]
+    if not views:
+        return None
+
+    def show(event: dict) -> None:
+        for queue in views:
+            queue.put_nowait(event)
+
+    return show
+
+
 async def _hand_off_plan(
     request: Request, source: ReviewedPlanSource, status: str, implementer: str
 ) -> None:
@@ -2229,6 +2260,9 @@ async def conversation_events(conversation_id: str, request: Request, generation
                 if isinstance(item, CodingRuntimeError):
                     yield _disconnected(item)
                     return
+                if "google_approval" in item:
+                    yield "event: google_approval\ndata: " + json.dumps(item) + "\n\n"
+                    continue
                 event = item.get("event")
                 split = isinstance(event, dict) and event.get("type") == "fragment"
                 try:

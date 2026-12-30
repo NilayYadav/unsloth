@@ -220,12 +220,31 @@ export function activityBucket(kind: string | null | undefined): string {
   }
 }
 
+/** The Studio connector a gateway call names, and that connector's own tool. */
+export function connectorCall(tool: CodingRow["tool"]) {
+  if (tool?.display_kind !== "mcp") return null;
+  const [, name, id, called] =
+    /^studio-(?:([a-z0-9-]+)-)?([a-z0-9]+)(?:\.(.+)|: \w+)$/.exec(tool.argument ?? "") ?? [];
+  return id ? { id, name: name ?? id, tool: called ?? null } : null;
+}
+
 /** Split a native label once for both the transcript and Activity. */
-export function toolLabel(tool: NonNullable<CodingRow["tool"]>, summary?: string) {
+export function toolLabel(
+  tool: NonNullable<CodingRow["tool"]>,
+  summary?: string,
+  connectors?: ReadonlyMap<string, string>,
+) {
   const title = tool.title || tool.name || "Tool";
   const colon = title.indexOf(": ");
   const split = colon > 0 && colon <= 40;
   const verb = split ? title.slice(0, colon) : title;
+  const connector = connectorCall(tool);
+  if (connector) {
+    const name = connectors?.get(connector.id) ?? connector.name;
+    if (!connector.tool) return { verb, subject: name };
+    const label = `${name} · ${connector.tool}`;
+    return title.startsWith("Describe") ? { verb: "Describe", subject: label } : { verb: label, subject: "" };
+  }
   const subject = tool.argument || (split ? title.slice(colon + 2) : "");
   if (
     tool.display_kind === "file_read" && (tool.location_count ?? 0) > 1 &&

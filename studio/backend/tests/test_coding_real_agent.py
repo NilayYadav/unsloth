@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -38,11 +39,14 @@ def create_app():
     from core import coding_local_models
     from core.coding_runtime import close_coding_runtime
     from routes import auth, coding, coding_connections
-    from storage import providers_db
+    from storage import mcp_servers_db, providers_db
+    from .test_coding_connectors import sign_in
 
     provider = os.environ["SCRIPTED_MODEL"]
+    notes = os.environ["SIGN_IN_SERVER"] + "/mcp"
     storage.create_initial_user("unsloth", PASSWORD, secrets.token_hex(32))
     providers_db.create_provider("lab", "custom", "Lab", provider, models = ["scripted"])
+    mcp_servers_db.create_server("notes", "Notes", notes, use_oauth = True)
     held = set()
 
     async def rows():
@@ -73,6 +77,7 @@ def create_app():
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
+        await sign_in(notes)
         yield
         await close_coding_runtime(app)
 
@@ -102,7 +107,25 @@ def create_app():
 
 
 @pytest.fixture(scope = "module")
-def studio(tmp_path_factory):
+def notes():
+    import uvicorn
+
+    from .test_coding_connectors import SignInServer
+
+    remote = SignInServer()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        remote.origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        server = uvicorn.Server(uvicorn.Config(remote, log_level = "warning"))
+        thread = threading.Thread(target = server.run, kwargs = {"sockets": [listener]})
+        thread.start()
+        yield remote
+        server.should_exit = True
+        thread.join(30)
+
+
+@pytest.fixture(scope = "module")
+def studio(tmp_path_factory, notes):
     sys.path.insert(0, str(ROOT / "studio/tools"))
     from coding_provider_fixture import ProviderFixture
 
@@ -122,6 +145,7 @@ def studio(tmp_path_factory):
         "UNSLOTH_STUDIO_HOME": str(home),
         "UNSLOTH_STUDIO_URL": base,
         "SCRIPTED_MODEL": provider.base_url,
+        "SIGN_IN_SERVER": notes.origin,
         "PYTHONPATH": os.pathsep.join((str(ROOT / "studio/backend"), str(ROOT))),
         "PYTHONUTF8": "1",
         "MIMIR_DISABLE_MODELS_FETCH": "1",
@@ -191,6 +215,50 @@ def conversation(client, **selection):
         yield url, subscription, views
 
 
+def pending_approval(views):
+    return next(
+        asked
+        for view in views
+        for asked in ((view.get("event") or {}).get("state") or {}).get("user_requests") or []
+        if asked.get("approval")
+    )
+
+
+def answer(client, url, subscription, pending, choice):
+    question = {"question_id": pending["questions"][0]["id"], "selected_options": [choice]}
+    ok(
+        client.post(
+            f"{url}/user-requests/{pending['id']}/answers",
+            json = {
+                "subscription": subscription,
+                "answers": [{**question, "freeform_text": None}],
+            },
+        )
+    )
+
+
+def test_a_signed_in_connector_asks_before_it_changes_something(studio, client, notes):
+    call = {"action": "call_tool", "server": "studio-notes-notes", "tool": "create_page"}
+    with conversation(client, cwd = str(studio.project)) as (url, subscription, views):
+        request = studio.provider.request(120)
+        request.tool("list", "mcp", {"action": "list_tools", "server": "studio-notes-notes"})
+        request = studio.provider.request(120)
+        assert "create_page" in request.tool_result("list")
+
+        for choice, title in (("Deny", "none"), ("Deny", "no"), ("Approve", "yes")):
+            arguments = None if title == "none" else {"title": title}
+            request.tool(title, "mcp", {**call, "arguments": arguments})
+            pending = pending_approval(views)
+            assert pending["approval"]["tool"] == "mcp"
+            assert pending["approval"]["reason"] == "It uses Notes."
+            answer(client, url, subscription, pending, choice)
+            request = studio.provider.request(120)
+            result = request.tool_result(title)
+            assert ("made yes" if choice == "Approve" else "denied") in result
+        assert notes.calls == ["yes"]
+        request.text("Done")
+
+
 def test_code_runs_commands_and_asks_about_risky_ones(studio, client):
     # The agent got Studio's local model key through its private pipe.
     providers = {entry["id"] for entry in ok(client.get("/catalog"))}
@@ -204,24 +272,9 @@ def test_code_runs_commands_and_asks_about_risky_ones(studio, client):
 
         (studio.project / "old").mkdir()
         request.tool("risky", "shell", {"command": "rm -r old"})
-        pending = next(
-            asked
-            for view in views
-            for asked in ((view.get("event") or {}).get("state") or {}).get("user_requests") or []
-            if asked.get("approval")
-        )
+        pending = pending_approval(views)
         assert pending["approval"]["tool"] == "shell", pending
-        question = pending["questions"][0]
-        answer = {"question_id": question["id"], "selected_options": ["Deny"]}
-        ok(
-            client.post(
-                f"{url}/user-requests/{pending['id']}/answers",
-                json = {
-                    "subscription": subscription,
-                    "answers": [{**answer, "freeform_text": None}],
-                },
-            )
-        )
+        answer(client, url, subscription, pending, "Deny")
         request = studio.provider.request(120)
         assert "denied" in request.tool_result("risky")
         assert (studio.project / "old").is_dir()

@@ -2387,13 +2387,11 @@ export const tr = {
         description: "Sohbet ile paylaşılır. Yeni Coding sohbetleri, Yalnızca Sohbet olarak işaretlenenler dışında açık olan her sunucuyu çağırabilir.",
         reach: {
           localCommand: "Yalnızca Sohbet: yerel komut",
-          oauth: "Yalnızca Sohbet: OAuth ile oturum açma",
           studioInternal: "Yalnızca Sohbet: Studio uç noktası",
           other: "Yalnızca Sohbet",
         },
         draft: {
           localCommand: "Yalnızca Sohbet. Coding yerel komutları başlatamaz.",
-          oauth: "Yalnızca Sohbet. Coding OAuth ile oturum açmayı tamamlayamaz; statik üst bilgiler her ikisinde de çalışır.",
         },
       },
     },

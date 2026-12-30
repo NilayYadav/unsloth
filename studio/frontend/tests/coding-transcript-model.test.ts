@@ -162,6 +162,29 @@ test("saving a tool doesn't close its group or join two known requests", () => {
   assert.ok(frozen.kind === "activity" && !frozen.live);
 });
 
+test("a connector call shows the connector's name, as Chat does", () => {
+  const label = (title: string, argument: string, names?: Map<string, string>) => {
+    const row = tool("call", { kind: "mcp" });
+    return toolLabel({ ...row.tool!, title, argument }, undefined, names);
+  };
+  const names = new Map([["45e2", "Gmail (work)"]]);
+  const call = "studio-gmail-work-45e2.search_threads";
+  assert.deepEqual(label(`MCP ${call}`, call, names), { verb: "Gmail (work) · search_threads", subject: "" });
+  assert.deepEqual(label(`MCP ${call}`, call), { verb: "gmail-work · search_threads", subject: "" });
+  assert.deepEqual(label(`Describe MCP ${call}`, call, names), {
+    verb: "Describe",
+    subject: "Gmail (work) · search_threads",
+  });
+  assert.deepEqual(label("List MCP tools", "studio-45e2: list_tools", names), {
+    verb: "List MCP tools",
+    subject: "Gmail (work)",
+  });
+  assert.deepEqual(label("MCP docs.search", "docs.search", names), {
+    verb: "MCP docs.search",
+    subject: "docs.search",
+  });
+});
+
 test("a batched read counts its targets in the live and saved summary", () => {
   const batch = tool("batch", { kind: "file_read", status: "running" });
   batch.tool!.location_count = 2;

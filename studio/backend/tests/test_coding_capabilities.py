@@ -7,7 +7,7 @@ import anyio
 import pytest
 
 from auth import storage as auth_storage
-from core.coding_capabilities import shared_http_server, write_catalog
+from core.coding_capabilities import connector_id, connector_key, shared_server, write_catalog
 from core.inference import skills
 from storage import mcp_servers_db
 from utils.paths import auth_db_path
@@ -23,6 +23,21 @@ def isolated_studio(tmp_path, monkeypatch):
     monkeypatch.delenv("UNSLOTH_STUDIO_SKILLS_HOME", raising = False)
 
 
+@pytest.mark.parametrize(
+    "name, key",
+    [
+        ("Gmail", "studio-gmail-45e20022fce44e9d"),
+        ("Météo (work)", "studio-meteo-work-45e20022fce44e9d"),
+        ("笔记", "studio-45e20022fce44e9d"),
+        ("x" * 200, "studio-" + "x" * 32 + "-45e20022fce44e9d"),
+    ],
+)
+def test_the_agent_sees_a_connectors_name(name, key):
+    row = {"id": "45e20022fce44e9d", "display_name": name}
+    assert connector_key(row) == key and len(key) <= 64
+    assert connector_id(key) == row["id"]
+
+
 def test_host_catalog_tracks_settings_without_copying_secrets(tmp_path):
     skills.create_skill("deploy", "Deployment", "Inspect the release.")
     mcp_servers_db.create_server(
@@ -34,7 +49,7 @@ def test_host_catalog_tracks_settings_without_copying_secrets(tmp_path):
     path = tmp_path / "host.json"
     write_catalog(path)
     data = json.loads(path.read_bytes())
-    assert list(data["mcpServers"]) == ["studio-remote"]
+    assert list(data["mcpServers"]) == ["studio-remote-remote"]
     assert data["agentSkillDirectories"] == [str(tmp_path / ".agents/skills/deploy")]
     assert "private" not in path.read_text() and "example.org" not in path.read_text()
 
@@ -46,7 +61,7 @@ def test_host_catalog_tracks_settings_without_copying_secrets(tmp_path):
 
 @pytest.mark.parametrize("blocked", [{"refused": "Sign in again"}, {"pending_setup": True}])
 def test_incomplete_or_unreadable_server_is_not_shared(blocked):
-    assert not shared_http_server({"url": "https://example.org/mcp", "is_enabled": True, **blocked})
+    assert not shared_server({"url": "https://example.org/mcp", "is_enabled": True, **blocked})
 
 
 @pytest.mark.asyncio
@@ -101,7 +116,7 @@ async def test_saved_http_tool_round_trip_and_revocation(tmp_path):
                 )
                 catalog = tmp_path / "catalog.json"
                 write_catalog(catalog)
-                definition = json.loads(catalog.read_bytes())["mcpServers"]["studio-fixture"]
+                definition = json.loads(catalog.read_bytes())["mcpServers"]["studio-fixture-fixture"]
                 async with Client(StdioTransport(**definition, keep_alive = False)) as client:
                     assert [tool.name for tool in await client.list_tools()] == ["twice"]
                     assert (await client.call_tool_mcp("app_only", {})).is_error

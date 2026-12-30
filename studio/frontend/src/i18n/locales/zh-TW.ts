@@ -2300,13 +2300,11 @@ export const zhTW = {
         description: "與聊天共用。新的 Coding 對話可以呼叫所有已開啟的伺服器，標示為「僅限聊天」的除外。",
         reach: {
           localCommand: "僅限聊天：本機指令",
-          oauth: "僅限聊天：OAuth 登入",
           studioInternal: "僅限聊天：Studio 端點",
           other: "僅限聊天",
         },
         draft: {
           localCommand: "僅限聊天。Coding 無法啟動本機指令。",
-          oauth: "僅限聊天。Coding 無法完成 OAuth 登入；靜態標頭在兩者中皆可使用。",
         },
       },
     },

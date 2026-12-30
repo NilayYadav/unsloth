@@ -536,6 +536,14 @@ export function toApproval(request: NativeUserRequest): Approval | null {
     const change = editChange(details.tool, input);
     if (change) return { ...base, kind: "edit", path: input.path, change };
   }
+  // The gateway's name says nothing; name the connector's own tool.
+  if (
+    details.tool === "mcp" &&
+    isRecord(input) &&
+    input.action === "call_tool" &&
+    typeof input.tool === "string"
+  )
+    return { ...base, tool: input.tool, kind: "tool", input: input.arguments ?? {} };
   return { ...base, kind: "tool", input };
 }
 

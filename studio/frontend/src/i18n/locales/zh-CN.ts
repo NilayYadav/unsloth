@@ -2238,13 +2238,11 @@ export const zhCN = {
         description: "与聊天共享。新的 Coding 对话可以调用所有已开启的服务器，标记为“仅聊天”的除外。",
         reach: {
           localCommand: "仅聊天：本地命令",
-          oauth: "仅聊天：OAuth 登录",
           studioInternal: "仅聊天：Studio 端点",
           other: "仅聊天",
         },
         draft: {
           localCommand: "仅聊天。Coding 无法启动本地命令。",
-          oauth: "仅聊天。Coding 无法完成 OAuth 登录；静态标头在两者中均可使用。",
         },
       },
     },

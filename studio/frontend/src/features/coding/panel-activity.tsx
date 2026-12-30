@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useState, useSyncExternalStore } from "react";
 import { type ActivityCall, activityCalls, panelActivity } from "./activity-model";
+import { useConnectorNames } from "./connector-names";
 import type { PanelHost, PanelView } from "./panel-controller";
 import { PanelEmpty } from "./panel-empty";
 import type { CodingRun } from "./run-session";
@@ -93,7 +94,8 @@ function ActivityList({ run, host }: { run: CodingRun; host: PanelHost }) {
   );
   const [showFinished, setShowFinished] = useState(false);
   const todos = todoList(state);
-  const { running, finished: all } = activityCalls(state.rows);
+  const connectors = useConnectorNames(state.rows);
+  const { running, finished: all } = activityCalls(state.rows, connectors);
   const finished = all.filter((call) => !cleared.has(call.key));
   if (!hasPlan && !running.length && !finished.length && !agents.length)
     return (

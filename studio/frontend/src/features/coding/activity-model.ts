@@ -43,7 +43,10 @@ function callState(tool: NonNullable<CodingRow["tool"]>): ActivityState {
 }
 
 /** The chat's tool calls, running first, then finished newest first. */
-export function activityCalls(rows: readonly CodingRow[]): {
+export function activityCalls(
+  rows: readonly CodingRow[],
+  connectors?: ReadonlyMap<string, string>,
+): {
   running: ActivityCall[];
   finished: ActivityCall[];
 } {
@@ -57,7 +60,7 @@ export function activityCalls(rows: readonly CodingRow[]): {
     const key = readingRowKey(row);
     if (seen.has(key)) continue;
     seen.add(key);
-    const { verb, subject } = toolLabel(tool);
+    const { verb, subject } = toolLabel(tool, undefined, connectors);
     const detail = tool.target_path || subject;
     const call: ActivityCall = {
       key,

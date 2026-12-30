@@ -2267,13 +2267,11 @@ export const en = {
         description: "Shared with Chat. New Code conversations can call every server that's on, except those marked Chat only.",
         reach: {
           localCommand: "Chat only: local command",
-          oauth: "Chat only: OAuth sign-in",
           studioInternal: "Chat only: Studio endpoint",
           other: "Chat only",
         },
         draft: {
           localCommand: "Chat only. Code can't start local commands.",
-          oauth: "Chat only. Code can't complete OAuth sign-in; static headers work in both.",
         },
       },
     },

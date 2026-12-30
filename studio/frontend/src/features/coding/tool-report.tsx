@@ -29,6 +29,7 @@ import {
   useState,
 } from "react";
 import { boundedContentKeyDown } from "./bounded-content";
+import { useConnectorNames } from "./connector-names";
 import { FileChangeReport } from "./file-change-report";
 import type { CodingRow } from "./run-types";
 import { declinedWords, type ToolEnd, toolEnd, toolLabel } from "./transcript-model";
@@ -376,12 +377,13 @@ export function ToolReport({
   const key = itemKey ?? `invocation:${tool?.invocation_id ?? row.id}`;
   const [open, toggle] = useDisclosure(key, false);
   const detail = useId();
+  const connectors = useConnectorNames([row]);
   if (!tool) return null;
   const end = toolEnd(tool);
   const words = end && declinedWords(end);
   const failed = end?.kind === "failed";
   const running = tool.status === "running";
-  const { verb, subject } = toolLabel(tool, summary);
+  const { verb, subject } = toolLabel(tool, summary, connectors);
   const stats = diffStats(tool);
   const status = words?.label ?? (end && endLabel[end.kind]);
   const output = tool.output.replace(/\s+$/, "");

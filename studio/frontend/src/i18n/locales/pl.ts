@@ -2402,13 +2402,11 @@ export const pl = {
         description: "Współdzielone z Czatem. Nowe rozmowy w Coding mogą wywoływać każdy włączony serwer, z wyjątkiem oznaczonych jako Tylko Czat.",
         reach: {
           localCommand: "Tylko Czat: polecenie lokalne",
-          oauth: "Tylko Czat: logowanie OAuth",
           studioInternal: "Tylko Czat: punkt końcowy Studio",
           other: "Tylko Czat",
         },
         draft: {
           localCommand: "Tylko Czat. Coding nie może uruchamiać poleceń lokalnych.",
-          oauth: "Tylko Czat. Coding nie może dokończyć logowania OAuth; statyczne nagłówki działają w obu.",
         },
       },
     },

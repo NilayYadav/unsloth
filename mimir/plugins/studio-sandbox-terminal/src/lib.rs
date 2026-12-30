@@ -19,6 +19,7 @@ use studio::{Decision, Studio};
 mod studio;
 
 const SHELL: &str = "shell";
+const MCP: &str = "mcp";
 const PERMISSIONS: &str = "permissions";
 const EDIT_TOOLS: [&str; 2] = ["edit_file", "write_file"];
 const EDIT_REASON: &str = "Ask before edits is on.";
@@ -91,6 +92,35 @@ impl ShellInput {
     /// The command of a run. `inspect` and `terminate` start nothing.
     fn run(self) -> Option<String> {
         matches!(self.action.as_deref(), None | Some("run")).then_some(self.command)
+    }
+}
+
+/// The part of the native `mcp` input this plugin reads.
+#[derive(Deserialize)]
+struct McpInput {
+    action: String,
+    server: Option<String>,
+    tool: Option<String>,
+    uri: Option<String>,
+    arguments: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl McpInput {
+    /// The server, tool and arguments of a call. Listing and status reach no tool.
+    fn call(self) -> Option<(String, String, serde_json::Value)> {
+        match self.action.as_str() {
+            "call_tool" => Some((
+                self.server?,
+                self.tool?,
+                self.arguments.unwrap_or_default().into(),
+            )),
+            "read_resource" => Some((
+                self.server?,
+                "read_resource".into(),
+                serde_json::json!({"uri": self.uri?}),
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -500,6 +530,51 @@ impl Terminal {
     }
 }
 
+impl Terminal {
+    async fn review_mcp(&self, input: ai::ToolPreExecution) -> ai::ToolPreExecutionOutcome {
+        let Some((server, tool, arguments)) = json::from_wire(input.input.clone())
+            .ok()
+            .and_then(McpInput::call)
+        else {
+            return ai::ToolPreExecutionOutcome::Continue(input);
+        };
+        let mode = self.permissions.mode();
+        let checked = match &self.studio {
+            Some(studio) => {
+                studio
+                    .check_connector(&mode.argument(), &server, &tool, &arguments)
+                    .await
+            }
+            None => Err("Studio could not check this call.".into()),
+        };
+        mcp_outcome(input, mode, checked)
+    }
+}
+
+/// A call Studio could not judge asks, unless the mode never does.
+fn mcp_outcome(
+    input: ai::ToolPreExecution,
+    mode: Mode,
+    checked: Result<studio::Answer, String>,
+) -> ai::ToolPreExecutionOutcome {
+    let (decision, reason) = match checked {
+        Ok(answer) => (answer.decision, answer.reason.unwrap_or_default()),
+        Err(_) if matches!(mode, Mode::Off | Mode::Full) => (Decision::Run, String::new()),
+        Err(error) => (Decision::Ask, error),
+    };
+    match decision {
+        Decision::Run => ai::ToolPreExecutionOutcome::Continue(input),
+        Decision::Ask => ai::ToolPreExecutionOutcome::Ask(ai::ToolPreExecutionDecision {
+            value: input,
+            reason,
+        }),
+        Decision::Refuse => ai::ToolPreExecutionOutcome::Deny(ai::ToolPreExecutionDecision {
+            value: input,
+            reason,
+        }),
+    }
+}
+
 impl ToolPreExecution for Terminal {
     async fn intercept_tool_pre_execution(
         &self,
@@ -513,6 +588,9 @@ impl ToolPreExecution for Terminal {
         }
         if input.tool_name == SHELL {
             return Ok(self.review_shell(input).await);
+        }
+        if input.tool_name == MCP {
+            return Ok(self.review_mcp(input).await);
         }
         Ok(ai::ToolPreExecutionOutcome::Continue(input))
     }
@@ -554,6 +632,74 @@ mod tests {
 
     fn change(json: serde_json::Value) -> Change {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn only_mcp_calls_and_reads_are_checked() {
+        let call = |input| serde_json::from_value::<McpInput>(input).unwrap().call();
+        assert_eq!(
+            call(serde_json::json!({
+                "action":"call_tool","server":"studio-a","tool":"create","arguments":{"n":1}
+            })),
+            Some((
+                "studio-a".into(),
+                "create".into(),
+                serde_json::json!({"n":1})
+            ))
+        );
+        assert_eq!(
+            call(serde_json::json!({"action":"read_resource","server":"studio-a","uri":"x://y"})),
+            Some((
+                "studio-a".into(),
+                "read_resource".into(),
+                serde_json::json!({"uri":"x://y"})
+            ))
+        );
+        for arguments in [serde_json::json!({}), serde_json::Value::Null] {
+            assert_eq!(
+                call(serde_json::json!({
+                    "action":"call_tool","server":"studio-a","tool":"create","arguments":arguments
+                })),
+                Some(("studio-a".into(), "create".into(), serde_json::json!({})))
+            );
+        }
+        for action in ["status", "list_tools", "search_tools", "describe_tool"] {
+            assert_eq!(call(serde_json::json!({"action":action})), None);
+        }
+    }
+
+    #[test]
+    fn an_mcp_call_waits_for_approval_when_studio_says_so_or_cannot_say() {
+        let answer = |decision| {
+            Ok(studio::Answer {
+                decision,
+                reason: Some("It uses Notion.".into()),
+                sandbox: false,
+            })
+        };
+        assert!(matches!(
+            mcp_outcome(edit(MCP), Mode::Auto, answer(Decision::Run)),
+            ai::ToolPreExecutionOutcome::Continue(_)
+        ));
+        match mcp_outcome(edit(MCP), Mode::Auto, answer(Decision::Ask)) {
+            ai::ToolPreExecutionOutcome::Ask(decision) => {
+                assert_eq!(decision.reason, "It uses Notion.");
+            }
+            _ => panic!("the call was not held for approval"),
+        }
+        for (mode, asks) in [
+            (Mode::Ask, true),
+            (Mode::Auto, true),
+            (Mode::Off, false),
+            (Mode::Full, false),
+        ] {
+            let outcome = mcp_outcome(edit(MCP), mode, Err("gone".into()));
+            assert_eq!(
+                matches!(outcome, ai::ToolPreExecutionOutcome::Ask(_)),
+                asks,
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

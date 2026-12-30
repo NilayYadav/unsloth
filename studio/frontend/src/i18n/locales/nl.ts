@@ -2404,13 +2404,11 @@ export const nl = {
         description: "Gedeeld met Chat. Nieuwe Coding-gesprekken kunnen elke server aanroepen die aan staat, behalve die met de markering Alleen Chat.",
         reach: {
           localCommand: "Alleen Chat: lokale opdracht",
-          oauth: "Alleen Chat: OAuth-aanmelding",
           studioInternal: "Alleen Chat: Studio-eindpunt",
           other: "Alleen Chat",
         },
         draft: {
           localCommand: "Alleen Chat. Coding kan geen lokale opdrachten starten.",
-          oauth: "Alleen Chat. Coding kan de OAuth-aanmelding niet voltooien; statische headers werken in beide.",
         },
       },
     },

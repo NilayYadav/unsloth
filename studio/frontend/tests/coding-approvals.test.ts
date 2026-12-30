@@ -84,6 +84,20 @@ test("Studio's reading of a command reaches the approval; without it nothing is 
   assert.equal(bare.kind === "command" && bare.alwaysAllow, null);
 });
 
+test("a connector call is named by its own tool, with only that tool's input", () => {
+  const call = approval(
+    request({
+      tool: "mcp",
+      cwd: "/p",
+      reason: "It uses Notion.",
+      input: { action: "call_tool", server: "studio-a", tool: "create_page", arguments: { title: "Plan" } },
+    }),
+  );
+  assert.equal(approvalWording(call).question, "Use create_page?");
+  assert.deepEqual(call.kind === "tool" && call.input, { title: "Plan" });
+  assert.equal(call.reason, "It uses Notion.");
+});
+
 test("every shell launch asks as a command, and inspecting or stopping a session offers no Always allow", () => {
   const policy = {
     effect: "runs_tests" as const,

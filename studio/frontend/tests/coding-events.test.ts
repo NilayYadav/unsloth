@@ -386,3 +386,22 @@ test("process-loss SSE requires deliberate reopen, unlike transient per-view ove
     assert.equal(source.cancelled(), true);
   }
 });
+
+test("Google's confirmation reaches its own handler and never the view", async () => {
+  const controller = new AbortController();
+  const asked: string[] = [];
+  const views: unknown[] = [];
+  const body = new Response(
+    'event: google_approval\ndata: {"google_approval": "abc"}\n\n',
+  ).body!;
+  await assert.rejects(
+    consumeCodingEvents(
+      body,
+      controller.signal,
+      (view) => void views.push(view),
+      (id) => void asked.push(id),
+    ),
+  );
+  assert.deepEqual(asked, ["abc"]);
+  assert.deepEqual(views, []);
+});

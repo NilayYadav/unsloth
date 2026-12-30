@@ -688,8 +688,12 @@ class CodingRuntime:
                 directory = self._capability_directory
                 if directory is not None and expected_generation == self._generation:
                     try:
+                        studio = (self._connection_origin, self._connection_token)
                         await anyio.to_thread.run_sync(
-                            write_catalog, Path(directory.name) / "capabilities.json"
+                            write_catalog,
+                            Path(directory.name) / "capabilities.json",
+                            None,
+                            studio if all(studio) else None,
                         )
                     except OSError as exc:
                         raise CodingRuntimeError(

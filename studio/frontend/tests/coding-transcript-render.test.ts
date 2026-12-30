@@ -62,6 +62,7 @@ const fileReport = loadWithStubs<typeof FileReport>(
 );
 stubs["./file-change-report"] = fileReport;
 stubs["./transcript-model"] = transcriptModel;
+stubs["./connector-names"] = { useConnectorNames: () => new Map() };
 const toolReport = loadWithStubs<typeof ToolReport>(
   new URL("../src/features/coding/tool-report.tsx", import.meta.url),
   stubs,

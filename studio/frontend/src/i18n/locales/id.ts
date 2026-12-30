@@ -2390,13 +2390,11 @@ export const id = {
         description: "Dibagikan dengan Chat. Percakapan Coding baru dapat memanggil setiap server yang aktif, kecuali yang ditandai Hanya Chat.",
         reach: {
           localCommand: "Hanya Chat: perintah lokal",
-          oauth: "Hanya Chat: login OAuth",
           studioInternal: "Hanya Chat: endpoint Studio",
           other: "Hanya Chat",
         },
         draft: {
           localCommand: "Hanya Chat. Coding tidak dapat menjalankan perintah lokal.",
-          oauth: "Hanya Chat. Coding tidak dapat menyelesaikan login OAuth; header statis berfungsi di keduanya.",
         },
       },
     },

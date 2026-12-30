@@ -20,7 +20,6 @@ import {
 
 const LIMIT_LABEL: Record<McpCodingLimit, TranslationKey> = {
   "local-command": "settings.codingAgent.mcp.reach.localCommand",
-  oauth: "settings.codingAgent.mcp.reach.oauth",
   "studio-internal": "settings.codingAgent.mcp.reach.studioInternal",
   unavailable: "settings.codingAgent.mcp.reach.other",
 };

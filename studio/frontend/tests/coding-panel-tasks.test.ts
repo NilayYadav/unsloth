@@ -28,6 +28,7 @@ const { activityPanel } = loadWithStubs<{ activityPanel: View }>(
   {
     ...stubs,
     "./activity-model": activity,
+    "./connector-names": { useConnectorNames: () => new Map() },
     "./transcript-model": transcript,
     "@/features/browser/store": { useBrowserStore: { getState: () => ({ fullView: false }) } },
     "./subagent-card": {

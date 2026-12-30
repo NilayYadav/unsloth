@@ -585,7 +585,11 @@ export function createCodingRunApi(openingGeneration: number): RunApi {
       if (!response.body)
         throw new Error("Studio lost the connection to this chat. Reconnect to keep following it.");
       if (!signal.aborted) onConnected();
-      await consumeCodingEvents(response.body, signal, onView);
+      await consumeCodingEvents(response.body, signal, onView, (id) => {
+        void import("@/features/connectors/google-approval").then(
+          ({ reviewCodingGoogleAction }) => reviewCodingGoogleAction(id, signal),
+        );
+      });
     },
   };
 }

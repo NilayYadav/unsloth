@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { authFetch, getAuthSessionEpoch } from "@/features/auth";
 import { translate } from "@/i18n";
+import { toast } from "@/lib/toast";
 
 interface GooglePreview {
   app: string;
@@ -83,4 +84,12 @@ export async function reviewGoogleAction(
     signal,
   });
   if (!result.ok && result.status !== 404) throw new Error("Could not answer Google approval");
+}
+
+export async function reviewCodingGoogleAction(id: string, signal: AbortSignal): Promise<void> {
+  try {
+    await reviewGoogleAction(id, "coding", signal, getAuthSessionEpoch());
+  } catch {
+    if (!signal.aborted) toast.error(translate("settings.connectors.failed"));
+  }
 }

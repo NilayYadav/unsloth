@@ -2394,13 +2394,11 @@ export const cs = {
         description: "Sdíleno s Chatem. Nové konverzace v Coding mohou volat každý zapnutý server, kromě těch označených Jen Chat.",
         reach: {
           localCommand: "Jen Chat: místní příkaz",
-          oauth: "Jen Chat: přihlášení přes OAuth",
           studioInternal: "Jen Chat: koncový bod Studia",
           other: "Jen Chat",
         },
         draft: {
           localCommand: "Jen Chat. Coding nemůže spouštět místní příkazy.",
-          oauth: "Jen Chat. Coding nemůže dokončit přihlášení přes OAuth; statické hlavičky fungují v obou.",
         },
       },
     },

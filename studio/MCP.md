@@ -914,11 +914,14 @@ for the job.
 
 ### Using Studio connections in Coding
 
-New owner Coding conversations use the enabled HTTP MCP connections from Studio.
-New Chat and Coding share the saved URL, static headers and enabled setting. Local
-commands, OAuth sign-ins and Studio's built-in tools stay in Chat. A hosted Mimir
-conversation gets a private stdio bridge per connection. The bridge opens the
-saved HTTP transport through Studio. It shares model-visible tools and listed
+New owner Coding conversations use the enabled HTTP MCP connections from Studio,
+including the ones you sign in to. New Chat and Coding share the saved URL, static
+headers, sign-in and enabled setting. Local commands and Studio's built-in tools stay
+in Chat. A hosted Mimir conversation gets a private stdio bridge per connection. For a
+connection with a sign-in, the bridge asks Studio to make each call, so the sign-in
+never leaves Studio. Tool calls follow the conversation's permission and the choices
+saved for each tool. Google apps also show Google's own confirmation in Code. The
+`unsloth` terminal does not get connections with a sign-in. The bridge shares model-visible tools and listed
 model-visible resources, including their MIME types. MCP app widgets stay in
 Chat. The bridge rejects further calls if the saved
 connection changes or is disabled. Open a new conversation to use updated settings.

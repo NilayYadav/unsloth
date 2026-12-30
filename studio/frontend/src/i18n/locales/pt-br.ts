@@ -2264,13 +2264,11 @@ export const ptBR = {
         description: "Compartilhados com o Chat. As novas conversas do Coding podem chamar todos os servidores ativados, exceto os marcados como «Somente no Chat».",
         reach: {
           localCommand: "Somente no Chat: comando local",
-          oauth: "Somente no Chat: login com OAuth",
           studioInternal: "Somente no Chat: endpoint do Studio",
           other: "Somente no Chat",
         },
         draft: {
           localCommand: "Somente no Chat. O Coding não consegue iniciar comandos locais.",
-          oauth: "Somente no Chat. O Coding não consegue concluir o login com OAuth; cabeçalhos estáticos funcionam nos dois.",
         },
       },
     },

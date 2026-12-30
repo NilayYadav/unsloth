@@ -2337,13 +2337,11 @@ export const sv = {
         description: "Delas med Chatt. Nya Coding-konversationer kan anropa varje server som är på, utom de som är markerade Endast Chatt.",
         reach: {
           localCommand: "Endast Chatt: lokalt kommando",
-          oauth: "Endast Chatt: OAuth-inloggning",
           studioInternal: "Endast Chatt: Studio-slutpunkt",
           other: "Endast Chatt",
         },
         draft: {
           localCommand: "Endast Chatt. Coding kan inte starta lokala kommandon.",
-          oauth: "Endast Chatt. Coding kan inte slutföra OAuth-inloggning; statiska rubriker fungerar i båda.",
         },
       },
     },

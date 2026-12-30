@@ -2271,13 +2271,11 @@ export const de = {
         description: "Geteilt mit Chat. Neue Coding-Unterhaltungen können jeden aktiven Server aufrufen, außer den als „Nur Chat“ markierten.",
         reach: {
           localCommand: "Nur Chat: lokaler Befehl",
-          oauth: "Nur Chat: OAuth-Anmeldung",
           studioInternal: "Nur Chat: Studio-Endpunkt",
           other: "Nur Chat",
         },
         draft: {
           localCommand: "Nur Chat. Coding kann keine lokalen Befehle starten.",
-          oauth: "Nur Chat. Coding kann die OAuth-Anmeldung nicht abschließen; statische Header funktionieren in beiden.",
         },
       },
     },
