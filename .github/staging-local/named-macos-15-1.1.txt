@@ -1,0 +1,2 @@
+tests/test_verified_cached_gguf.py
+tests/test_scratch_hub_scope_28845.py
