@@ -70,3 +70,8 @@ except OSError as e:
     say("  FAIL", e)
 cleanup()
 say(real_run(["icacls", exe], capture_output=True, text=True, errors="replace").stdout)
+
+say("[7] normal Windows app activation (AppsFolder)")
+r = real_run(["powershell", "-NoProfile", "-Command", "$p = Get-AppxPackage Claude; Start-Process ('shell:AppsFolder\\' + $p.PackageFamilyName + '!Claude')"], capture_output=True, text=True, errors="replace", timeout=40)
+say("  rc", r.returncode, r.stderr.strip()[-300:], "pids", alive())
+cleanup()
