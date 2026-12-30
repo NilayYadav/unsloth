@@ -5,6 +5,8 @@ import functools
 
 # Share of the RAM free when conversion starts.
 _DECODED_SHARE = 0.35
+# Decoded bytes of a row from which threads save time: a picture of 512 x 384.
+THREADS_FROM = 512 * 384 * 4
 
 
 class _StoredPicture:
@@ -88,6 +90,8 @@ def _free_bytes():
 class PictureKeeper:
     def __init__(self):
         self.rows, self.left = [], int(_free_bytes() * _DECODED_SHARE)
+        self.waiting = 0  # decoded bytes of the rows read ahead of add()
+        self.has_large = False
 
     def __len__(self):
         return len(self.rows)
@@ -105,7 +109,8 @@ class PictureKeeper:
             return image
 
         _with_pictures(row, measure)
-        if size > self.left:
+        self.has_large = self.has_large or size >= THREADS_FROM
+        if size + self.waiting > self.left:
             row = _with_pictures(row, lambda image: getattr(image, "unsloth_stored", image))
         else:
             self.left -= size
