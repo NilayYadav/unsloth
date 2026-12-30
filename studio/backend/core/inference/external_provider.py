@@ -386,6 +386,17 @@ def _anthropic_text_is_sendable(value: Any) -> bool:
     return bool(value)
 
 
+def keep_anthropic_blocks(messages: list[dict], keep: Callable[[dict], bool]) -> list[dict]:
+    kept = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            content = [block for block in content if keep(block)]
+        if content:
+            kept.append({**message, "content": content})
+    return kept
+
+
 def _anthropic_sampling_params_removed(model: str) -> bool:
     normalized = model.strip().lower()
     if normalized == "claude-mythos-preview" or normalized.startswith("claude-mythos-preview-"):
@@ -697,6 +708,9 @@ _ANTHROPIC_THINKING_SPECS = (
         efforts = ("none", "low", "medium", "high"),
     ),
 )
+
+
+_ANTHROPIC_THINKING_BUDGETS = {"low": 1024, "medium": 2048, "high": 4096}
 
 
 def _anthropic_spec_prefix_matches(model_lc: str, prefix: str) -> bool:
@@ -2421,6 +2435,41 @@ class ExternalProviderClient:
             timeout = self._stream_bounds(read_timeout).timeout,
         )
 
+    def open_responses(self, body: dict[str, Any]):
+        return self._open_native("/responses", body)
+
+    @contextlib.asynccontextmanager
+    async def open_messages(self, body: dict[str, Any]):
+        """Resend once without thinking if Claude refuses a block from another model or a trimmed chat."""
+        async with self._open_native("/messages", body) as response:
+            refused = False
+            if response.status_code == 400:
+                _bound_error_body(response, _STREAM_STALL_TIMEOUT_S)
+                refused = _THINKING_REFUSAL.search(
+                    (await response.aread()).decode("utf-8", errors = "replace")
+                )
+            if not refused:
+                yield response
+                return
+        messages = keep_anthropic_blocks(
+            body["messages"], lambda b: b.get("type") not in ("thinking", "redacted_thinking")
+        )
+        body = {**body, "messages": messages}
+        # A thinking budget needs the thinking block back before a tool call.
+        if (body.get("thinking") or {}).get("type") == "enabled":
+            del body["thinking"]
+        async with self._open_native("/messages", body) as response:
+            yield response
+
+    def _open_native(self, endpoint: str, body: dict[str, Any]):
+        return _client().stream(
+            "POST",
+            _append_provider_path(self.base_url, endpoint),
+            json = body,
+            headers = self._auth_headers(),
+            timeout = self._stream_bounds().timeout,
+        )
+
     def _peer_reports_generation(self) -> bool:
         from core.inference.remote_unsloth import REMOTE_UNSLOTH_PROVIDER_TYPE
         return self.provider_type == REMOTE_UNSLOTH_PROVIDER_TYPE
@@ -3856,7 +3905,7 @@ class ExternalProviderClient:
                 # Effort goes under output_config.effort, not top-level (400s). Allowed: low|medium|high|xhigh|max.
                 body["output_config"] = {"effort": effort}
             elif thinking_spec and thinking_spec.kind == "manual":
-                budget_tokens = {"low": 1024, "medium": 2048, "high": 4096}[effort]
+                budget_tokens = _ANTHROPIC_THINKING_BUDGETS[effort]
                 body["thinking"] = {
                     "type": "enabled",
                     "budget_tokens": budget_tokens,

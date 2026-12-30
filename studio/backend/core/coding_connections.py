@@ -4,12 +4,21 @@
 from __future__ import annotations
 
 import asyncio
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from fastapi import HTTPException
 
 from core.inference import usage_cap
-from core.inference.external_provider import _is_openai_family_cloud
+from core.inference.external_provider import (
+    _ANTHROPIC_THINKING_BUDGETS,
+    _OPENAI_REASONING_SUMMARY_UNSUPPORTED,
+    _anthropic_model_newer_than_specs,
+    _anthropic_text_is_sendable,
+    _anthropic_thinking_spec,
+    _is_openai_family_cloud,
+    _sanitize_openai_reasoning_replay_item,
+    keep_anthropic_blocks,
+)
 from core.inference.providers import (
     answers_decisions_only,
     external_model_accepts_images,
@@ -22,31 +31,47 @@ from routes.provider_credentials import provider_config_guard, resolve_provider_
 from storage import providers_db
 
 
-def _chat_completion_models(row: dict | None) -> list[str]:
+CHAT_COMPLETIONS, MESSAGES, RESPONSES = "chat_completions", "anthropic_messages", "responses"
+_OUTPUT_LIMITS = {
+    CHAT_COMPLETIONS: ("max_completion_tokens", "max_tokens"),
+    MESSAGES: ("max_tokens",),
+    RESPONSES: ("max_output_tokens",),
+}
+
+
+def _api_format(row: dict | None) -> str | None:
     # Mimir runs tools on the Studio host, including on a resumed conversation.
     if not row or not row["is_enabled"] or providers_db.runs_tools_only_on_peer(row):
-        return []
+        return None
     kind = row["provider_type"]
     info = get_connectable_provider_info(kind)
     api_type = row.get("api_type") or "chat_completions"
     if (
         not info
         or kind == "openai_codex"
-        or (kind == "openai" and _is_openai_family_cloud(row["base_url"] or info["base_url"]))
         or api_type != "chat_completions"
         or answers_decisions_only(kind, api_type)
         or not info.get("supports_streaming")
-        or not (
-            info.get("openai_compatible", True)
-            or (kind == "gemini" and not speaks_native_gemini(row["base_url"]))
-        )
     ):
-        return []
+        return None
+    if kind == "anthropic":
+        return MESSAGES
+    base_url = row["base_url"] or info["base_url"]
+    if kind == "openai" and _is_openai_family_cloud(base_url):
+        # Azure has not been tried with Code.
+        return RESPONSES if urlparse(base_url).hostname == "api.openai.com" else None
+    if info.get("openai_compatible", True) or (
+        kind == "gemini" and not speaks_native_gemini(row["base_url"])
+    ):
+        return CHAT_COMPLETIONS
+    return None
+
+
+def _selected_models(row: dict) -> list[str]:
     if row["models"]:
         return row["models"]
     from routes.providers import cached_catalog_models
-
-    return provider_default_models(kind, cached_catalog_models())
+    return provider_default_models(row["provider_type"], cached_catalog_models())
 
 
 async def refresh_codex_catalogs(*, force: bool) -> None:
@@ -128,9 +153,23 @@ def _codex_selection(row: dict | None) -> tuple[str | None, list[dict]]:
     return account_id, models
 
 
+def _claude_efforts(model: str) -> list[str]:
+    spec = _anthropic_thinking_spec(model)
+    if spec is None and not _anthropic_model_newer_than_specs(model):
+        return []
+    efforts = list(spec.efforts) if spec else ["low", "medium", "high", "xhigh", "max"]
+    # Several models that think by default refuse to turn it off.
+    if spec and spec.thinking_default_on:
+        efforts.remove("none")
+    if model.strip().lower().startswith(("claude-opus-4-6", "claude-sonnet-4-6")):
+        efforts.remove("xhigh")
+    return efforts
+
+
 def _chat_model(row: dict, info: dict, model: str) -> dict:
     from routes.providers import cached_catalog_model_entry
 
+    api_format = _api_format(row)
     kind = row["provider_type"]
     # Local servers and gateways can reuse hosted slugs for a different deployment.
     default_url = info["base_url"].rstrip("/")
@@ -149,6 +188,11 @@ def _chat_model(row: dict, info: dict, model: str) -> dict:
     vision = hosted and external_model_accepts_images(
         kind, info.get("supports_vision", False), model, info
     )
+    efforts = None
+    if api_format == MESSAGES:
+        efforts = _claude_efforts(model)
+    elif api_format == RESPONSES:
+        efforts = entry.get("efforts")
     return {
         "id": model,
         "name": model,
@@ -158,6 +202,7 @@ def _chat_model(row: dict, info: dict, model: str) -> dict:
             if info.get("supports_tool_calling") and entry.get("tool_call") is True
             else {}
         ),
+        **({"reasoning_efforts": efforts} if efforts else {}),
         "context_length": (row.get("context_windows") or {}).get(model) or entry.get("context"),
         "max_output_tokens": min(output, 2**32 - 1) if output else None,
     }
@@ -172,13 +217,16 @@ def provider_snapshot(origin: str, token: str) -> list[dict]:
     for row in providers_db.list_providers():
         kind = row["provider_type"]
         if kind == "openai_codex":
+            api_format = RESPONSES
             _, models = _codex_selection(row)
         else:
-            selected = _chat_completion_models(row)
+            api_format = _api_format(row)
             info = get_connectable_provider_info(kind)
-            if not selected or info is None:
+            if api_format is None or info is None:
                 continue
-            models = [_chat_model(row, info, model) for model in dict.fromkeys(selected)]
+            models = [
+                _chat_model(row, info, model) for model in dict.fromkeys(_selected_models(row))
+            ]
         if not models:
             continue
         providers.append(
@@ -188,13 +236,63 @@ def provider_snapshot(origin: str, token: str) -> list[dict]:
                 "base_url": f"{origin}/api/coding/connections/{quote(row['id'], safe = '')}/v1",
                 "token": token,
                 "models": models,
-                **({"api_format": "responses"} if kind == "openai_codex" else {}),
+                **({"api_format": api_format} if api_format != CHAT_COMPLETIONS else {}),
             }
         )
     return providers
 
 
-async def connection_request(connection_id: str, payload: dict):
+def _sendable_block(block: dict) -> bool:
+    if block.get("type") == "thinking":
+        # Other models leave no signature, or an OpenAI reasoning item as JSON.
+        return bool(block.get("signature")) and not block["signature"].startswith("{")
+    return block.get("type") != "text" or _anthropic_text_is_sendable(block.get("text"))
+
+
+def _messages_body(payload: dict) -> dict:
+    body = {
+        **payload,
+        "messages": keep_anthropic_blocks(payload.get("messages") or [], _sendable_block),
+    }
+    if (payload.get("thinking") or {}).get("type") != "adaptive":
+        return body
+    spec = _anthropic_thinking_spec(payload["model"])
+    if spec is None or spec.kind == "adaptive":
+        body["thinking"] = {"type": "adaptive", "display": "summarized"}
+        return body
+    effort = (body.pop("output_config", None) or {}).get("effort")
+    budget = min(_ANTHROPIC_THINKING_BUDGETS.get(effort, 1024), (body.get("max_tokens") or 0) - 1)
+    if budget < 1024:
+        del body["thinking"]
+    else:
+        body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    return body
+
+
+def _responses_body(payload: dict) -> dict:
+    items = []
+    for item in payload.get("input") or []:
+        if item.get("type") == "reasoning":
+            item = _sanitize_openai_reasoning_replay_item(item)
+            if not item or not item.get("encrypted_content"):
+                continue
+        else:
+            # An ID makes OpenAI look for the reasoning it was saved with, which may be gone.
+            item = {key: value for key, value in item.items() if key not in ("id", "status")}
+        items.append(item)
+    body = {**payload, "input": items}
+    if "reasoning" in body and _OPENAI_REASONING_SUMMARY_UNSUPPORTED.match(
+        payload["model"].strip().lower()
+    ):
+        body["reasoning"] = {"effort": body["reasoning"]["effort"]}
+    return body
+
+
+async def connection_request(
+    connection_id: str,
+    payload: dict,
+    api_format: str = CHAT_COMPLETIONS,
+):
     from core.inference.external_provider import ExternalProviderClient
 
     model = payload["model"]
@@ -206,7 +304,8 @@ async def connection_request(connection_id: str, payload: dict):
         if (
             not row
             or shared != bool(row.get("shared_by_owner"))
-            or model not in _chat_completion_models(row)
+            or _api_format(row) != api_format
+            or model not in _selected_models(row)
         ):
             raise HTTPException(404, "This model is no longer available from this connection.")
         account_access.require_connection_model_allowed(row, model)
@@ -230,12 +329,9 @@ async def connection_request(connection_id: str, payload: dict):
         client.set_header_context(None, model)
         cap = _chat_model(row, info, model)["max_output_tokens"]
         body = payload
-        if cap and (
-            row.get("max_output_tokens")
-            or "max_tokens" in payload
-            or "max_completion_tokens" in payload
-        ):
-            field = "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
+        limits = _OUTPUT_LIMITS[api_format]
+        field = next((name for name in limits if name in payload), limits[-1])
+        if cap and (row.get("max_output_tokens") or field in payload):
             requested = payload.get(field)
             if requested is not None and (type(requested) is not int or requested <= 0):
                 raise HTTPException(400, "The output token limit must be a positive integer.")
@@ -244,8 +340,39 @@ async def connection_request(connection_id: str, payload: dict):
 
     async with provider_config_guard(connection_id, shared_by_owner = shared):
         client, body = await asyncio.to_thread(resolve)
-    meter = usage_cap.ModelCall(client.token_source(), body) if usage_cap.enabled() else None
-    return client.open_chat_completions(body), meter
+    if api_format == MESSAGES:
+        body = _messages_body(body)
+        exchange, call = client.open_messages(body), _MessagesCall
+    elif api_format == RESPONSES:
+        body = _responses_body(body)
+        exchange, call = client.open_responses(body), _ResponsesCall
+    else:
+        exchange, call = client.open_chat_completions(body), usage_cap.ModelCall
+    if not usage_cap.enabled():
+        return exchange, None
+    prompt = {**body, "messages": body["input"]} if api_format == RESPONSES else body
+    return exchange, call(client.token_source(), prompt)
+
+
+class _MessagesCall(usage_cap.ModelCall):
+    def __init__(self, source: str, payload: dict):
+        super().__init__(source, payload)
+        self._usage = {}
+
+    def read(self, event):
+        if not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        if kind in ("message_start", "message_delta"):
+            # The closing event may repeat only the counts that changed.
+            holder = event.get("message") if kind == "message_start" else event
+            self._usage |= {k: v for k, v in (holder.get("usage") or {}).items() if v is not None}
+            super().read({"usage": self._usage})
+        elif kind == "error":
+            super().read({"error": True})
+        elif kind == "content_block_delta":
+            delta = event.get("delta") or {}
+            self.hear(delta.get("text") or delta.get("thinking") or delta.get("partial_json"))
 
 
 class _ResponsesCall(usage_cap.ModelCall):
@@ -267,6 +394,13 @@ class _ResponsesCall(usage_cap.ModelCall):
             "response.function_call_arguments.delta",
         ):
             self.hear(event.get("delta"))
+
+
+async def responses_connection_request(connection_id: str, payload: dict):
+    row = await asyncio.to_thread(providers_db.get_provider, connection_id)
+    if row and row["provider_type"] == "openai":
+        return await connection_request(connection_id, payload, RESPONSES)
+    return await codex_connection_request(connection_id, payload)
 
 
 async def codex_connection_request(connection_id: str, payload: dict):

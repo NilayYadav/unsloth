@@ -4557,7 +4557,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       if (runtimeControls) {
         return {
           title: t("composerModelPicker.empty.noConnected"),
-          hint: "Add an OpenAI-compatible connection in Settings or configure a Mimir provider.",
+          hint: "Add a connection in Settings or configure a Mimir provider.",
         };
       }
       return {

@@ -187,6 +187,39 @@ def test_responses_charges_native_usage_or_estimates_deltas(
     assert len(opened) == 1
 
 
+@pytest.mark.parametrize(
+    ("wire", "charged"),
+    [
+        (
+            b'data: {"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":30,"cache_creation_input_tokens":10,"output_tokens":1}}}\n\n'
+            b'data: {"type":"message_delta","delta":{},"usage":{"output_tokens":5}}\n\n',
+            50,
+        ),
+        (
+            b'data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"abcdefgh"}}\n\n',
+            8,
+        ),
+        (b'data: {"type":"error","error":{"type":"overloaded_error"}}\n\n', 0),
+    ],
+)
+def test_messages_charges_native_usage_or_estimates_deltas(
+    accounts, caller, monkeypatch, wire, charged
+):
+    alice = accounts["alice"]
+    _create(alice, "claude", "anthropic")
+    http = httpx.AsyncClient(
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content = wire))
+    )
+    monkeypatch.setattr(external_provider, "_client", lambda: http)
+    payload = {
+        "model": "my-model",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "abcd"}],
+    }
+    assert caller.post("/claude/v1/messages", json = payload).content == wire
+    assert _used(alice) == {"cloud": charged, "local": 0}
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_disconnect_settles_only_work_started(accounts, partial):
     alice = accounts["alice"]

@@ -23,7 +23,7 @@ Studio only checks Code setup when the signed-in owner opens Code. Chat does no 
 | Component | Minimum version | Responsibility |
 | --- | --- | --- |
 | Mimir CLI | 0.2.55 | Runs sessions and enforces host-required plugins |
-| `studio.frontend` | 0.2.2 | Connects Studio to Mimir through the headless runtime protocol |
+| `studio.frontend` | 0.2.3 | Connects Studio to Mimir through the headless runtime protocol |
 | `studio.sandbox-terminal` | 0.5.2 | Applies shell and file approval policy, even on hosts without terminal execution |
 | `dev.mimir.git-workspace` | 0.4.0 | Provides optional Git comparisons and actions |
 
@@ -96,7 +96,8 @@ These routes need the running process's private key. The browser does not call t
 These routes live in `routes/coding_connections.py` and are left out of the API schema. They accept the Mimir process's connection token instead of a browser sign-in, then check that the account's sign-in is still current.
 
 - `POST /connections/{connection_id}/v1/chat/completions` forwards a Chat Completions request to a saved connection.
-- `POST /connections/{connection_id}/v1/responses` forwards a Responses request to a saved connection.
+- `POST /connections/{connection_id}/v1/messages` forwards a Messages request to a saved Anthropic connection.
+- `POST /connections/{connection_id}/v1/responses` forwards a Responses request to a ChatGPT subscription or an OpenAI API key.
 
 ### Conversations
 

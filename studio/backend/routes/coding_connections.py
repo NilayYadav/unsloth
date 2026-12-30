@@ -7,6 +7,7 @@ import asyncio
 import re
 from contextlib import asynccontextmanager, nullcontext
 from email.utils import format_datetime, parsedate_to_datetime
+from functools import partial
 
 import anyio
 import httpx
@@ -14,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from auth import storage
-from core.coding_connections import codex_connection_request, connection_request
+from core.coding_connections import MESSAGES, connection_request, responses_connection_request
 from core.inference import usage_cap
 from core.inference.openai_codex_auth import CodexAuthError
 from core.inference.openai_codex_client import CodexQuotaError, CodexTransportError
@@ -163,9 +164,16 @@ async def chat_completions(connection_id: str, request: Request):
     return await _provider_response(connection_id, request, connection_request)
 
 
+@router.post("/{connection_id}/v1/messages")
+async def messages(connection_id: str, request: Request):
+    return await _provider_response(
+        connection_id, request, partial(connection_request, api_format = MESSAGES)
+    )
+
+
 @router.post("/{connection_id}/v1/responses")
 async def responses(connection_id: str, request: Request):
-    return await _provider_response(connection_id, request, codex_connection_request)
+    return await _provider_response(connection_id, request, responses_connection_request)
 
 
 async def _provider_response(connection_id: str, request: Request, resolve):

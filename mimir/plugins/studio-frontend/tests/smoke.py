@@ -192,7 +192,11 @@ class Frontend:
 
 
 def check_studio_connections(owner, cwd, conversation, port):
-    assert owner.call("connection_formats") == ["chat_completions", "responses"]
+    assert owner.call("connection_formats") == [
+        "chat_completions",
+        "responses",
+        "anthropic_messages",
+    ]
     model = {"id": "lab/shared", "name": "Shared model", "supports_vision": True}
 
     def connection(key, name):
