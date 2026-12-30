@@ -1,0 +1,54 @@
+name: issue 28335 repro
+on:
+  push:
+    branches: [issue28335-repro]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, arch: x64 }
+          - { os: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    defaults: { run: { shell: powershell } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Install Claude Desktop
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory C:\probe | Out-Null
+          curl.exe -sSfL -o C:\probe\claude.msix https://claude.ai/api/desktop/win32/${{ matrix.arch }}/msix/latest/redirect
+          Get-AuthenticodeSignature C:\probe\claude.msix | Format-List Status, SignerCertificate
+          curl.exe -sSfL -o C:\probe\claude_desktop.py https://raw.githubusercontent.com/unslothai/unsloth/db70e221b8/studio/backend/utils/claude_desktop.py
+          Copy-Item probe.py C:\probe\
+          Add-AppxProvisionedPackage -Online -PackagePath C:\probe\claude.msix -SkipLicense | Out-Null
+          Add-AppxPackage C:\probe\claude.msix
+          Get-AppxPackage Claude | Format-List Name, Version, InstallLocation
+          Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | Format-List EnableLUA
+      - name: Admin account
+        if: always()
+        run: python C:\probe\probe.py C:\probe\claude_desktop.py
+      - name: Normal account
+        if: always()
+        run: |
+          $pw = [guid]::NewGuid().ToString() + 'aA1!'
+          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser tester -Password $sec | Out-Null
+          Add-LocalGroupMember Users tester
+          icacls C:\probe /grant 'tester:(OI)(CI)F' | Out-Null
+          $py = (Get-Command python).Source
+          @"
+          `$ErrorActionPreference = 'Continue'
+          Add-AppxPackage C:\probe\claude.msix *>&1
+          Get-AppxPackage Claude | Format-List Version, InstallLocation
+          & '$py' C:\probe\probe.py C:\probe\claude_desktop.py *>&1
+          "@ | Set-Content C:\probe\user.ps1
+          $cred = New-Object pscredential('tester', $sec)
+          $p = Start-Process powershell -Credential $cred -LoadUserProfile -WorkingDirectory C:\probe -PassThru -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File C:\probe\user.ps1' -RedirectStandardOutput C:\probe\out.txt -RedirectStandardError C:\probe\err.txt
+          if (-not $p.WaitForExit(240000)) { 'TIMED OUT'; $p.Kill() }
+          Get-Content C:\probe\out.txt, C:\probe\err.txt
