@@ -89,7 +89,7 @@ test("restoreSettings puts the record through restorableSize", () => {
   );
   assert.match(
     body,
-    /const base = hiresBaseSize\(image\) \?\? xyGridCellSize\(image\) \?\? \{ width: image\.width, height: image\.height \}/,
+    /const base = target \?\? hiresBaseSize\(image\) \?\? xyGridCellSize\(image\) \?\? \{ width: image\.width, height: image\.height \}/,
   );
   assert.doesNotMatch(
     body,

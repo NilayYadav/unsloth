@@ -6,6 +6,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { draftSettings } from "../src/features/images/lib/quality-tiers.ts";
+import { DEFAULT_SIZE_LIMITS } from "../src/features/images/image-size.ts";
+import { isWorkflowEnabled } from "../src/features/images/stores/image-workflow-store.ts";
 import * as imageDefaults from "../src/features/images/image-generation-defaults.ts";
 import { loraPresetRecipe, pickRecipe } from "../src/features/images/lib/lora-preset.ts";
 import { shouldApplyModelDefaults } from "../src/features/generation-presets/preset-policy.ts";
@@ -98,7 +101,11 @@ function images() {
     familyOverride: "auto",
     claimImageRecipe: claims.claim,
     imageFormClaimId: claims.claimId,
-    isWorkflowEnabled: () => true,
+    externalModelId: null,
+    isWorkflowEnabled,
+    showDraftFirst: (on: boolean | null) => (form.draftFirst = on ?? false),
+    setDraftFirst: () => assert.fail("restoring a recipe must not persist Draft first"),
+    formSize: { current: null },
     recipeWorkflowTab: () => "create",
     restorableSize: (width: number, height: number) => ({ width, height }),
     hiresBaseSize: () => null,
@@ -155,6 +162,7 @@ function images() {
       return values();
     },
     async loaded(status: Scope = {}) {
+      form.formSize.current = { width: form.width, height: form.height };
       form.getDiffusionStatus = async () => ({ loaded: true, ...status });
       await page.pollLoadProgress();
       form.status = { loaded: true, ...status };
@@ -204,6 +212,46 @@ test("Images: a loaded model that runs fewer steps does not shorten the restored
     await page.loaded({ repo_id: SDXL });
     page.show(null);
     assert.equal(page.form.steps, steps);
+  }
+});
+
+test("Images: restoring a Create draft applies Draft first once, even for rounded sides and few steps", () => {
+  for (const steps of [28, 4]) {
+    const { form, restore } = images();
+    form.status = { loaded: true, repo_id: SDXL };
+    form.supported = ["create", "upscale"];
+    const draft = { width: 1024, height: 800, steps };
+    const rendered = draftSettings({ ...draft, guidance: 5 }, DEFAULT_SIZE_LIMITS);
+    restore({ ...image, ...rendered, draft, seed: 42 });
+    assert.equal(form.draftFirst, true);
+    assert.deepEqual([form.width, form.height, form.steps, form.seed], [1024, 800, steps, "42"]);
+    const { width, height, guidance } = form;
+    assert.deepEqual(draftSettings({ width, height, steps: form.steps, guidance }, DEFAULT_SIZE_LIMITS), rendered);
+    restore(image);
+    assert.equal(form.draftFirst, false);
+  }
+});
+
+test("Images: a draft keeps its rendered cost until its model can draft, preserving edits during the load", async () => {
+  const draft = { width: 1024, height: 1024, steps: 28 };
+  for (const edited of [false, true]) {
+    const { form, restore, show, pick, loaded } = images();
+    form.status = { loaded: true, repo_id: FLUX };
+    form.supported = ["create"];
+    restore({ ...image, width: 768, height: 768, steps: 14, draft });
+    assert.deepEqual([form.width, form.height, form.steps], [768, 768, 14]);
+    show(6);
+    if (edited) {
+      form.steps = 4;
+      form.width = 512;
+    }
+    pick(SDXL);
+    await loaded({ repo_id: SDXL, workflows: ["txt2img", "upscale"] });
+    assert.deepEqual([form.width, form.height, form.steps], edited ? [512, 768, 4] : [1024, 1024, 28]);
+    assert.equal(form.draftFirst, true);
+    pick(FLUX);
+    await loaded({ repo_id: FLUX });
+    assert.equal(form.draftFirst, false);
   }
 });
 

@@ -481,6 +481,7 @@ import {
   type DiffusionLoraInfo,
   type DiffusionSamplerOption,
   type DiffusionStatus,
+  type DraftSpec,
   type LocalizedEditMode,
   type GalleryImage,
   type LoraSpecInput,
@@ -1898,7 +1899,7 @@ export function ImagesPage({
     pageSize.current = size;
     sizeChosen.current = false;
   }, []);
-  const restoredRecipe = useRef<RestoredRecipe<GalleryImage> | null>(null);
+  const restoredRecipe = useRef<(RestoredRecipe<GalleryImage> & { draftInputs?: DraftSpec }) | null>(null);
   const restoredFrom = useRef<GalleryImage | null>(null);
   const revertPick = useCallback((r: PickRevert) => {
     setQuant(r.prev);
@@ -2037,7 +2038,7 @@ export function ImagesPage({
   );
   const [livePreviewOff, setLivePreviewOff] = usePersistedToggle("unsloth_images_live_preview_off");
   const livePreview = !livePreviewOff;
-  const [draftFirst, setDraftFirst] = usePersistedToggle("unsloth_images_draft_first");
+  const [draftFirst, setDraftFirst, showDraftFirst] = usePersistedToggle("unsloth_images_draft_first");
   const [fastCfgOn, setFastCfgOn, showFastCfg] = usePersistedToggle(FAST_CFG_STORAGE_KEY);
   // A restored recipe's Fast CFG stop, sent until the switch is touched; null means the preset's.
   const [fastCfgEnd, setFastCfgEnd] = useState<number | null>(null);
@@ -2756,6 +2757,7 @@ export function ImagesPage({
     showFastCfg(null);
     setFastCfgEnd(null);
     showSnapback(null);
+    showDraftFirst(null);
     setDetailerOptionsState(readDetailerOptions());
     // eslint-disable-next-line react-hooks/exhaustive-deps -- residentKey stands for the status
   }, [residentKey]);
@@ -3147,8 +3149,13 @@ export function ImagesPage({
       image.guidance > 0 || hiresRecordUsedNegative(image) ? (image.negative_prompt ?? "") : "";
     setNegativePrompt(restoredNegative);
     if (restoredNegative) setNegativeOpen(true);
+    // Generate scales the full target once. Without Upscale, keep the rendered draft's cost.
+    const restoreCreate = via === "restore" && reopened === "create" && image.model_kind !== "connection";
+    const draft = restoreCreate ? image.draft : null;
+    const target = status?.loaded && isWorkflowEnabled("upscale", comesHome ? localTabs : supported) ? draft : null;
+    if (restoreCreate) showDraftFirst(Boolean(draft));
     if (!viaConnection) {
-      setSteps(image.steps);
+      setSteps(target?.steps ?? image.steps);
       setGuidance(image.guidance);
     }
     const restoredChoice = {
@@ -3171,7 +3178,7 @@ export function ImagesPage({
       });
     }
     // Hires fix records the output size; Width/Height take the base pass.
-    const base = hiresBaseSize(image) ?? xyGridCellSize(image) ?? { width: image.width, height: image.height };
+    const base = target ?? hiresBaseSize(image) ?? xyGridCellSize(image) ?? { width: image.width, height: image.height };
     const limits = connection
       ? sizeLimitsFrom(connectedConditioning(connection))
       : comesHome
@@ -3277,11 +3284,15 @@ export function ImagesPage({
     }
     const reloadModel = via === "restore" ? recipeModelToReload(image, status, ggufQuantLabel) : null;
     if (reloadModel) {
-      restoredRecipe.current = { recipe: image, step: "waiting" };
+      restoredRecipe.current = {
+        recipe: image,
+        step: "waiting",
+        draftInputs: draft ? { ...restored, steps: target?.steps ?? image.steps } : undefined,
+      };
       toast.info(`This image was made with ${reloadModel}`, { description: recipeModelReloadNote(image, "image") });
     }
     return true;
-  }, [connectedImageModels, externalModelId, handleInitChange, restoreInputs, showSnapback, setSupported, setExternalModelId, loadedConditioning, changeSamplerChoice, chooseSize, samplerOptions.length, sdCaps, setEnhanceOverride, setPromptFor, setShiftValue, showFastCfg, setWorkflow, sizeLimits, status, supported, detailerReady, cfgIntervalSupported, showPrecisionOf]);
+  }, [connectedImageModels, externalModelId, handleInitChange, restoreInputs, showDraftFirst, showSnapback, setSupported, setExternalModelId, loadedConditioning, changeSamplerChoice, chooseSize, samplerOptions.length, sdCaps, setEnhanceOverride, setPromptFor, setShiftValue, showFastCfg, setWorkflow, sizeLimits, status, supported, detailerReady, cfgIntervalSupported, showPrecisionOf]);
 
   // Like dropping an image on ComfyUI: Unsloth's recipe first, else AUTOMATIC1111 / ComfyUI metadata.
   const importFileRef = useRef<HTMLInputElement>(null);
@@ -3734,7 +3745,19 @@ export function ImagesPage({
         const restored = restoredRecipe.current;
         if (restored && restoredModelLanded(restored, loaded, ggufQuantLabel)) {
           restoredRecipe.current = null;
-          setSteps((cur) => (cur === restored.cutTo ? restored.recipe.steps : cur));
+          // Loading the original model can change both draft support and size limits.
+          // Only replace the inputs we restored, leaving subsequent edits alone.
+          const { recipe, draftInputs, cutTo } = restored;
+          const target = draftInputs && recipe.draft && loaded.workflows?.includes("upscale") ? recipe.draft : recipe;
+          setSteps((cur) => (cur === (cutTo ?? draftInputs?.steps) ? target.steps : cur));
+          if (draftInputs && sameSize(formSize.current, draftInputs)) {
+            const size = restorableSize(target.width, target.height, recipe.workflow, sizeLimitsFrom(loaded.conditioning));
+            setWidth(size.width);
+            setHeight(size.height);
+            const matched = matchAspect(size.width, size.height);
+            setAspect(matched.key);
+            setPortrait(matched.portrait);
+          }
           // Its LoRAs are this family's, so the family change must not drop them.
           prevLoraFamilyRef.current = loaded.family ?? null;
         } else if (restored?.step === "passed") restoredRecipe.current = null;
