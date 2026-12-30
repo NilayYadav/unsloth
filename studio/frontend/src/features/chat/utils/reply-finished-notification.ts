@@ -12,8 +12,10 @@ import { useChatPreferencesStore } from "../stores/chat-preferences-store.ts";
 
 export const REPLY_SETTLE_MS = 3_000;
 
+const REPLY_KEY = "chat";
+
 let sequence = 0;
-let pending: ReturnType<typeof setTimeout> | null = null;
+const pending = new Map<string, ReturnType<typeof setTimeout>>();
 
 function browserNotificationApi(): typeof Notification | null {
   if (typeof window === "undefined" || !("Notification" in window)) {
@@ -32,28 +34,43 @@ function windowIsInBackground(): boolean {
   );
 }
 
-export function cancelReplyFinishedNotification(): void {
-  if (pending !== null) {
-    clearTimeout(pending);
-    pending = null;
-  }
+export function cancelBackgroundNotification(key: string): void {
+  clearTimeout(pending.get(key));
+  pending.delete(key);
 }
 
-export function notifyReplyFinished(): void {
+export function notifyInBackground(
+  key: string,
+  message: () => { title: string; body: string },
+): void {
   if (!useChatPreferencesStore.getState().notifyWhenReplyFinishes) {
     return;
   }
-  cancelReplyFinishedNotification();
+  cancelBackgroundNotification(key);
   if (!windowIsInBackground()) {
     return;
   }
-  pending = setTimeout(() => {
-    pending = null;
-    sendReplyFinished();
-  }, REPLY_SETTLE_MS);
+  pending.set(
+    key,
+    setTimeout(() => {
+      pending.delete(key);
+      sendInBackground(message());
+    }, REPLY_SETTLE_MS),
+  );
 }
 
-function sendReplyFinished(): void {
+export function cancelReplyFinishedNotification(): void {
+  cancelBackgroundNotification(REPLY_KEY);
+}
+
+export function notifyReplyFinished(): void {
+  notifyInBackground(REPLY_KEY, () => ({
+    title: translate("notifications.replyFinished"),
+    body: translate("notifications.replyFinishedBody"),
+  }));
+}
+
+function sendInBackground({ title, body }: { title: string; body: string }): void {
   if (
     !useChatPreferencesStore.getState().notifyWhenReplyFinishes ||
     !windowIsInBackground()
@@ -61,8 +78,6 @@ function sendReplyFinished(): void {
     return;
   }
   sequence += 1;
-  const title = translate("notifications.replyFinished");
-  const body = translate("notifications.replyFinishedBody");
   if (isTauri) {
     notifyNative({
       key: `reply-finished:${sequence}`,

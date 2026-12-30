@@ -4,12 +4,21 @@
 import { create } from "zustand";
 import { codingRequest } from "../api";
 import { consumeCodingEvents } from "../events";
+import { codingSession } from "../shared-session";
 import { type Activities, applySummaryEvent } from "./activity";
+import { listedTitle } from "./model";
+import { notifyTurns } from "./turn-notifications";
 
 /** What every chat this Mimir process has open is doing, by conversation ID. */
 export const useChatSummaries = create<{ activity: Activities }>(() => ({
   activity: {},
 }));
+
+function chatTitle(id: string) {
+  const { conversations, provisionalTitles } = codingSession.getSnapshot();
+  const chat = conversations.find((listed) => listed.id === id);
+  return chat ? listedTitle(chat, provisionalTitles) : "Untitled chat";
+}
 
 const pause = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
@@ -38,12 +47,13 @@ export async function watchChatSummaries(signal: AbortSignal) {
       if (response.body)
         await consumeCodingEvents(response.body, signal, (view) => {
           delay = 1000;
-          publish(
-            applySummaryEvent(
-              useChatSummaries.getState().activity,
-              (view as { event?: unknown } | null)?.event,
-            ),
+          const before = useChatSummaries.getState().activity;
+          const after = applySummaryEvent(
+            before,
+            (view as { event?: unknown } | null)?.event,
           );
+          publish(after);
+          notifyTurns(before, after, chatTitle);
         });
     } catch {
       // Reconnects below; a stopped Code runtime refuses until it is restarted.
