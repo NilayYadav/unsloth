@@ -245,3 +245,25 @@ test("a copied reply keeps numbers that are no source marks", () => {
   );
   assert.equal(withoutSourceMarks("$$5 \\[ w[1] \\]\n", LEASE), "$$5 \\[ w[1] \\]\n");
 });
+
+test("the citation preview breaks equal matches using the answer's negation", () => {
+  const yes = "Returns are accepted.";
+  const no = "Returns are not accepted.";
+  for (const passage of [yes + " " + no, no + " " + yes]) {
+    assert.equal(supportingSentence("Sale items cannot be returned. Returns are not accepted.", passage), no);
+    assert.equal(supportingSentence(yes, passage), yes);
+    assert.equal(supportingSentence(no, passage), no);
+  }
+  assert.equal(
+    supportingSentence("Refunds are not available.", "Refunds are available on Plus. Refunds are not available on Basic."),
+    "Refunds are not available on Basic.",
+  );
+});
+
+test("negation cannot outweigh the subject, numbers or change a tie on different words", () => {
+  const passage = "Refunds are available on Plus. Refunds are not available on Basic.";
+  assert.equal(supportingSentence("Refunds are available on Basic.", passage), "Refunds are not available on Basic.");
+  assert.equal(supportingSentence("The plan costs 25.", "The plan does not cost 25. The plan costs 35."), "The plan does not cost 25.");
+  assert.equal(supportingSentence("Returns are not only accepted.", "Returns are accepted. Returns are not accepted."), "Returns are accepted.");
+  assert.equal(supportingSentence("Basic fees are not refundable.", "Basic fees apply. Fees are not refundable."), "Basic fees apply.");
+});

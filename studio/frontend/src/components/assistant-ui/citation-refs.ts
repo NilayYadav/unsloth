@@ -179,21 +179,34 @@ const indexSentences = (passage: string): IndexedSentence[] =>
 export const supportingSentence = (
   claim: string,
   passage: string,
-): string | null => bestSentence(new Set(terms(claim)), indexSentences(passage));
+): string | null => bestSentence(new Set(terms(claim)), indexSentences(passage), claim);
 
 function bestSentence(
   wanted: ReadonlySet<string>,
   sentences: readonly IndexedSentence[],
+  claim?: string,
 ): string | null {
-  let best: string | null = null;
+  let best: IndexedSentence | undefined;
   let most = 1;
-  for (const { sentence, found } of sentences) {
+  for (const candidate of sentences) {
     let shared = 0;
     for (const term of wanted)
-      if (found.has(term)) shared += HAS_NUMBER.test(term) ? 2 : 1;
-    if (shared > most) [best, most] = [sentence.trim(), shared];
+      if (candidate.found.has(term)) shared += HAS_NUMBER.test(term) ? 2 : 1;
+    if (shared > most) [best, most] = [candidate, shared];
+    // For the preview only, break ties such as "accepted" vs "not accepted".
+    // Never trade a matched subject or amount for a different one.
+    else if (
+      claim && best && shared === most &&
+      denied(best.sentence) !== denied(claim) &&
+      denied(candidate.sentence) === denied(claim) &&
+      [...wanted].every((term) => best!.found.has(term) === candidate.found.has(term))
+    ) best = candidate;
   }
-  return best;
+  return best?.sentence.trim() ?? null;
+}
+
+function denied(text: string): boolean {
+  return NEGATION.test(text.replace(/\bnot only\b/gi, ""));
 }
 
 const NEGATION =
