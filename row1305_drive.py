@@ -48,6 +48,7 @@ def files():
 
 def server(env, name):
     log = open(name + ".log", "w")
+    env = {**env, **({"LLAMA_SERVER_PAGEFILE_AHEAD_MIB": str(AHEAD)} if AHEAD and "LLAMA_SERVER_PAGEFILE_DRIVES" in env else {})}
     e = {k: v for k, v in os.environ.items() if not k.startswith(("LLAMA_SERVER_PAGEFILE", "LLAMA_SERVER_RAM"))}
     p = subprocess.Popen([EXE, "-m", MODEL, "-c", "8192", "--parallel", "1", "--cache-ram", "8192", "--port", "18077", "-lv", "4", "--ctx-checkpoints", "0"], stdout = log, stderr = log, env = {**e, **env})
     for _ in range(120):
@@ -68,10 +69,14 @@ def look(log):
                 ram = len(re.findall(r"system is short of RAM", t)), bad = len(re.findall(r"is not in the form", t)))
 
 
-def arm(name, env, seeds, left = 1200):
+AHEAD = 1024 if sys.getwindowsversion().build >= 26100 else 0
+NEAR = lambda: (AHEAD or mem()["limit"] // 10) + 180
+
+
+def arm(name, env, seeds, left = None):
     p, log = server(env, name); out = []
     try:
-        balloon(left); m0, f0 = mem(), files()
+        balloon(left or NEAR()); m0, f0 = mem(), files()
         for s in seeds: out.append(chat(s))
         time.sleep(2); m1, f1 = mem(), files()
         back = chat(seeds[-2])[1]  # the chat before the last one is cached
@@ -112,8 +117,8 @@ print(subprocess.run(["diskpart", "/s", "dp.txt"], capture_output = True, text =
 time.sleep(3); print("R: free", free("R:\\"))
 p, log = server({"LLAMA_SERVER_PAGEFILE_DRIVES": "R:\\=1024"}, "vhd"); steps = []
 try:
-    def step(name, seeds, left = 1100):
-        balloon(left); a = mem()["limit"]; b = look(log)
+    def step(name, seeds):
+        balloon(NEAR()); a = mem()["limit"]; b = look(log)
         for s in seeds: chat(s)
         c = look(log); steps.append(dict(step = name, free = free("R:\\"), growth = mem()["limit"] - a, dropped = c["dropped"] - b["dropped"], skipped = c["skipped"] - b["skipped"], states = c["states"]))
         print("VHD", json.dumps(steps[-1]), flush = True)
