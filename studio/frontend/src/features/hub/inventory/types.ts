@@ -41,7 +41,10 @@ export interface CachedInventoryRow {
   artifact: LocalArtifactKind;
   formatVariant?: string | null;
   capabilities: ModelInventoryCapabilities;
+  /** Its own repository: what Delete takes. */
   bytes: number;
+  totalBytes?: number;
+  elsewhereBytes?: number;
   cachePath?: string | null;
   loadCachePath?: string | null;
   lastModified?: number | null;
