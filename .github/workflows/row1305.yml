@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 120
     env: { PYTHONUTF8: '1' }
     steps:
@@ -29,8 +29,6 @@ jobs:
         working-directory: s
         run: |
           choco install ninja -y >nul
-          choco install llvm --version=22.1.8 -y --force >nul
-          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
           clang-cl --version
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_APP=OFF || exit /b 1
           cmake --build build --target llama-server test-server-host-ram || exit /b 1
