@@ -1,0 +1,43 @@
+diff --git a/tests/test_pp_moe_aux_gloo.py b/tests/test_pp_moe_aux_gloo.py
+index 8e9a06d265b50b1f8272c35692a2746c888d262e..ce578b90bd341e7b92612d506ea3ff47b8623cfa 100644
+--- a/tests/test_pp_moe_aux_gloo.py
++++ b/tests/test_pp_moe_aux_gloo.py
+@@ -640,7 +640,9 @@ def test_router_statistics_sum_over_stages_to_transformers_loss():
+             assert torch.allclose(a, b, rtol = 1e-5, atol = 1e-8)
+ 
+ 
+-def test_unsloth_non_reentrant_checkpoint_counts_as_non_reentrant():
++@pytest.mark.parametrize("swapped", [False, True])
++def test_unsloth_non_reentrant_checkpoint_counts_as_non_reentrant(swapped):
++    """`swapped`: offload_layers wrapped the checkpoint function of the layers it moves."""
+     import functools
+ 
+     import torch.utils.checkpoint as torch_checkpoint
+@@ -657,6 +659,13 @@ def test_unsloth_non_reentrant_checkpoint_counts_as_non_reentrant():
+         for m in model.modules():
+             if getattr(m, "gradient_checkpointing", False) is True:
+                 m._gradient_checkpointing_func = func
++                if swapped:
++                    swapper = BlockSwap.__new__(BlockSwap)
++                    assert swapper._wrap_checkpoint(m, 0)
++                    assert m._gradient_checkpointing_func is not func
++
++    if swapped:
++        from unsloth_zoo.block_swap import BlockSwap
+ 
+     model = build(aux = True)
+     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
+diff --git a/unsloth/models/pp_schedules.py b/unsloth/models/pp_schedules.py
+index a9831da1898d69872e26dc0fdf1e3aa4018bca0e..c84ee7ff547589fc1f51ff29b3d9c07f3ded889f 100644
+--- a/unsloth/models/pp_schedules.py
++++ b/unsloth/models/pp_schedules.py
+@@ -193,6 +193,9 @@ def non_reentrant_checkpointing_only(model) -> Optional[bool]:
+         if patched:
+             return False
+         func = getattr(module, "_gradient_checkpointing_func", None)
++        # offload_layers wraps the function of each layer it swaps; the one inside still does the checkpointing.
++        while getattr(func, "_unsloth_block_swap_wrapper", None) is func and func is not None:
++            func = func.__wrapped__
+         if isinstance(func, functools.partial):
+             if non_reentrant_wrapper(func.func):
+                 continue
