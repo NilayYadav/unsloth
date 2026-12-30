@@ -94,7 +94,7 @@ def free(d): return shutil.disk_usage(d).free // M
 
 print("start", mem(), files(), {d: free(d + ":\\") for d in "CD" if os.path.exists(d + ":\\")}, flush = True)
 ok = {}
-S = list(range(1, 25 if AHEAD else 13))  # Server 2025 grows the page file only at about 260 MiB left
+S = list(range(1, 33 if AHEAD else 13))  # Server 2025 grows the page file only at about 260 MiB left
 drives = ";".join(f"{d}:\\={{{d}}}" for d in (files() or {"C": 0}))
 tight = lambda: ";".join(f"{d}:\\={free(d + chr(58) + chr(92)) + 4096}" for d in (files() or {"C": 0}))
 wide = ";".join(f"{d}:\\=1024" for d in (files() or {"C": 0}))
