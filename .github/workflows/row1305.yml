@@ -43,3 +43,22 @@ jobs:
         run: |
           curl -sSL --retry 3 -o m.gguf https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
           ls -l m.gguf; python -u row1305_drive.py s/build/bin/llama-server.exe m.gguf
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: built, path: "s/build/bin/llama-server.exe", retention-days: 1 }
+  windows2025:
+    needs: windows
+    if: ${{ !cancelled() }}
+    runs-on: windows-2025
+    timeout-minutes: 100
+    env: { PYTHONUTF8: '1' }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: built, path: b }
+      - name: Page file and small drive
+        shell: bash
+        run: |
+          curl -sSL --retry 3 -o m.gguf https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
+          ls -l m.gguf; python -u row1305_drive.py b/llama-server.exe m.gguf
