@@ -28,7 +28,7 @@ jobs:
           python -m pip install -q --no-deps -e src || true
       - name: Main, new test only (must fail)
         run: |
-          cd src && git apply --include='*test_claude_desktop.py' ../probe/change.diff
+          set +o pipefail; cd src && git apply --include='*test_claude_desktop.py' ../probe/change.diff
           python -m pytest -q studio/backend/tests/test_claude_desktop.py -k alias 2>&1 | tail -25 | tee m.txt
           grep -q "2 failed" m.txt
       - name: With the fix
@@ -38,7 +38,7 @@ jobs:
       - name: Same files on main, for comparison
         if: always()
         run: |
-          cd src && git stash -q && python -m pytest -q studio/backend/tests/test_claude_desktop.py studio/backend/tests/test_api_key_expiry.py unsloth_cli/tests/test_start_app.py 2>&1 | tail -12
+          set +o pipefail; cd src && git stash -q && python -m pytest -q studio/backend/tests/test_claude_desktop.py studio/backend/tests/test_api_key_expiry.py unsloth_cli/tests/test_start_app.py 2>&1 | tail -12
   launch:
     strategy:
       fail-fast: false
@@ -46,6 +46,7 @@ jobs:
         include:
           - { os: windows-2025, arch: x64 }
           - { os: windows-11-arm, arch: arm64 }
+          - { os: windows-2022, arch: x64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults: { run: { shell: powershell } }
@@ -121,3 +122,34 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: shots, path: shots, retention-days: 1 }
+  older:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        kind: [old-installer, no-launcher]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults: { run: { shell: powershell } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: |
+          $ProgressPreference = 'SilentlyContinue'
+          python -m pip install -q psutil
+          if ('${{ matrix.kind }}' -eq 'old-installer') {
+            curl.exe -sSfL -o setup.exe https://downloads.claude.ai/releases/win32/x64/1.0.2768/Claude-21341c944a9d74880b52a77c4f1522f47f52d0da.exe
+            Get-AuthenticodeSignature setup.exe | Format-List Status
+            Start-Process .\setup.exe -ArgumentList '--silent'
+            $end = (Get-Date).AddMinutes(3)
+            while (-not (Test-Path "$env:LOCALAPPDATA\AnthropicClaude\app-*\claude.exe") -and (Get-Date) -lt $end) { Start-Sleep 2 }
+            Start-Sleep 15
+            Get-ChildItem "$env:LOCALAPPDATA\AnthropicClaude" | Format-Table Name
+            taskkill /F /IM claude.exe 2>$null | Out-Null
+            $global:LASTEXITCODE = 0
+          } else {
+            curl.exe -sSfL -o claude.msix https://downloads.claude.ai/releases/win32/x64/1.49585.0/Claude-41ad1dff5275eedc8af25989f59f33c5efe14063.msix
+            Add-AppxPackage claude.msix
+            Get-AppxPackage Claude | Format-List Version
+          }
+      - run: python older.py

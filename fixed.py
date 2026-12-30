@@ -270,6 +270,10 @@ def _run(command: list, timeout: float = 15) -> subprocess.CompletedProcess:
     )
 
 
+def _powershell(script: str) -> str:
+    return _run(["powershell", "-NoProfile", "-Command", script]).stdout.strip()
+
+
 def _windows_app() -> Optional[list[str]]:
     squirrel = _local_app_data() / "AnthropicClaude" / "Update.exe"
     if squirrel.is_file():
@@ -278,6 +282,20 @@ def _windows_app() -> Optional[list[str]]:
     alias = _local_app_data() / "Microsoft/WindowsApps/Claude_pzs8sxrjxfjjc/claude-desktop.exe"
     if os.path.lexists(alias):
         return ["cmd.exe", "/d", "/c", "start", "", str(alias)]
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        executable = _powershell(
+            """
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $pkg = Get-AppxPackage -Name Claude | Select-Object -First 1
+            if ($pkg) {
+                $apps = ($pkg | Get-AppxPackageManifest).Package.Applications.Application
+                $app = $apps | Where-Object Id -eq 'Claude' | Select-Object -First 1
+                if ($app.Executable) { Join-Path $pkg.InstallLocation $app.Executable }
+            }
+            """
+        )
+        if executable:
+            return [executable]
     return None
 
 
