@@ -76,13 +76,62 @@ def test_launch_passes_the_window_only_to_the_child(tmp_path, monkeypatch, platf
         )
 
 
-def test_windows_packaged_launch_passes_context_and_checks_result(tmp_path, monkeypatch):
+@pytest.fixture
+def packaged_alias(tmp_path, monkeypatch):
+    local = tmp_path / "Local AppData"
+    apps = local / "Microsoft/WindowsApps"
+    alias = apps / "Claude_pzs8sxrjxfjjc/claude-desktop.exe"
+    alias.parent.mkdir(parents = True)
+    alias.touch()
+    (apps / alias.name).touch()
+    monkeypatch.setattr(desktop, "_local_app_data", lambda: local)
+    monkeypatch.setattr(desktop, "_powershell", lambda script: r"C:\WindowsApps\Claude_1\app\Claude.exe")
+    return alias
+
+
+def test_packaged_claude_uses_its_own_alias_with_the_session_settings(packaged_alias, monkeypatch):
+    monkeypatch.setattr(desktop, "sys", SimpleNamespace(platform = "win32"))
+    parent = {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "200000", "LOCALAPPDATA": "unchanged"}
+    monkeypatch.setattr(desktop, "os", SimpleNamespace(name = "nt", environ = parent, path = os.path))
+    monkeypatch.setattr(desktop.subprocess, "run", lambda *a, **kw: pytest.fail("used WMI"))
+    calls = []
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda cmd, **kw: calls.append((cmd, kw)))
+
+    desktop.open_app(65536)
+
+    ((command, options),) = calls
+    assert command == [str(packaged_alias)]
+    assert options["env"] == {**parent, **desktop.CACHE_ENV, **desktop.context_env(65536)}
+    assert parent["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "200000"
+    for stream in ("stdin", "stdout", "stderr"):
+        assert options[stream] == desktop.subprocess.DEVNULL
+
+
+def test_packaged_launch_failure_rolls_back_connect(client, packaged_alias, monkeypatch):
+    http, calls = client
+
+    def denied(command, **kwargs):
+        assert command == [str(packaged_alias)]
+        raise PermissionError("Access denied")
+
+    monkeypatch.setattr(desktop.subprocess, "Popen", denied)
+    monkeypatch.setattr(desktop, "open_app", lambda w: desktop._open_windows_app(desktop.context_env(w)))
+    response = http.post("/claude-desktop/connect")
+
+    assert response.status_code == 409
+    assert "Access denied" in response.json()["detail"]
+    assert calls["revoked"] == [9]
+    assert not desktop.connected() and not desktop.state()
+
+
+def test_windows_package_without_its_alias_passes_context_and_checks_result(tmp_path, monkeypatch):
+    apps = tmp_path / "Microsoft/WindowsApps"
+    apps.mkdir(parents = True)
+    (apps / "claude-desktop.exe").touch()
     app = r"C:\Program Files\WindowsApps\Claude_1\app\Claude.exe"
     monkeypatch.setattr(desktop, "_local_app_data", lambda: tmp_path)
     monkeypatch.setattr(desktop, "sys", SimpleNamespace(platform = "win32"))
-    monkeypatch.setattr(
-        desktop, "os", SimpleNamespace(name = "nt", environ = {}, startfile = lambda app: None)
-    )
+    monkeypatch.setattr(desktop, "os", SimpleNamespace(name = "nt", environ = {}, path = os.path))
 
     def manifest(script):
         return app if "Get-AppxPackageManifest" in script else "Claude_pzs8sxrjxfjjc"

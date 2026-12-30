@@ -299,6 +299,19 @@ def _open_windows_app(settings: dict) -> None:
     command = _windows_app()
     if not command:
         raise OSError("Claude Desktop wasn't found.")
+    if len(command) == 1:  # MSIX, not the Squirrel updater
+        # WMI cannot start the packaged executable. Its app execution alias keeps
+        # the session environment and lets Claude outlive the Studio job.
+        alias = _local_app_data() / "Microsoft/WindowsApps/Claude_pzs8sxrjxfjjc/claude-desktop.exe"
+        if os.path.lexists(alias):
+            subprocess.Popen(
+                [str(alias)],
+                env = {**os.environ, **settings},
+                stdin = subprocess.DEVNULL,
+                stdout = subprocess.DEVNULL,
+                stderr = subprocess.DEVNULL,
+            )
+            return
     # Win32_Process escapes Tauri's kill-on-close job; shell activation would drop the session env.
     script = """
         $ErrorActionPreference = 'Stop'
