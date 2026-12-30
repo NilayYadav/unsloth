@@ -1468,7 +1468,11 @@ impl Runtime {
             }
             Command::ConnectionFormats => {
                 use crate::connections::ApiFormat;
-                json!([ApiFormat::ChatCompletions, ApiFormat::Responses])
+                json!([
+                    ApiFormat::ChatCompletions,
+                    ApiFormat::Responses,
+                    ApiFormat::AnthropicMessages
+                ])
             }
             Command::MaintenanceStatus => {
                 json!({"admitted":self.maintenance_admitted,"cleanup_failed":self.cleanup_failed})

@@ -18,7 +18,7 @@ GIT = "dev.mimir.git-workspace"
 # Pre-1.0 contracts can change on each minor release. Accept maintenance releases.
 HOST = "0.2.55"
 PLUGINS = {
-    FRONTEND: ("studio-frontend", "0.2.2", "runtime"),
+    FRONTEND: ("studio-frontend", "0.2.3", "runtime"),
     TERMINAL: ("studio-sandbox-terminal", "0.5.2", "session"),
     GIT: ("git-workspace", "0.4.0", "session"),
 }

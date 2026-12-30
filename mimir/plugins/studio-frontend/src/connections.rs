@@ -25,6 +25,7 @@ pub enum ApiFormat {
     #[default]
     ChatCompletions,
     Responses,
+    AnthropicMessages,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -124,8 +125,15 @@ impl Connection {
             api_format: match self.api_format {
                 ApiFormat::ChatCompletions => catalog::NativeApiFormat::OpenaiChatCompletions,
                 ApiFormat::Responses => catalog::NativeApiFormat::OpenaiResponses,
+                ApiFormat::AnthropicMessages => catalog::NativeApiFormat::AnthropicMessages,
             },
-            base_url: self.base_url.clone(),
+            base_url: match self.api_format {
+                // Mimir adds /v1/messages itself.
+                ApiFormat::AnthropicMessages => self.base_url.strip_suffix("/v1"),
+                _ => None,
+            }
+            .unwrap_or(&self.base_url)
+            .into(),
             api_key_env: None,
             headers: vec![catalog::NativeHeader {
                 name: "Authorization".into(),
@@ -260,6 +268,27 @@ mod tests {
             model.thinking_levels[2].effort,
             catalog::ReasoningEffort::XHigh
         ));
+    }
+
+    #[test]
+    fn anthropic_connections_use_messages_at_the_bridge_root() {
+        let mut input = provider();
+        input["api_format"] = json!("anthropic_messages");
+        input["models"][0]["reasoning_efforts"] = json!(["low", "max"]);
+        let native =
+            parse(json!({"providers":[input]})).unwrap()["studio-connection-one"].native_provider();
+        assert!(matches!(
+            native.api_format,
+            catalog::NativeApiFormat::AnthropicMessages
+        ));
+        assert_eq!(
+            native.base_url,
+            "http://127.0.0.1:7890/api/coding/connections/one"
+        );
+        assert_eq!(native.headers.len(), 1);
+        assert_eq!(native.headers[0].value, "Bearer scoped-example");
+        assert!(native.api_key_env.is_none());
+        assert_eq!(native.models[0].thinking_levels.len(), 2);
     }
 
     #[test]

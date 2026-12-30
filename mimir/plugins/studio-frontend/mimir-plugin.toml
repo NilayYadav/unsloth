@@ -4,7 +4,7 @@
 
 manifest_version = 1
 id = "studio.frontend"
-version = "0.2.2"
+version = "0.2.3"
 artifact = "plugin.wasm"
 lifetime = "runtime"
 frontends = ["headless"]

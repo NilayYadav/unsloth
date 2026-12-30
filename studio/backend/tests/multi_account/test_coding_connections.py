@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import json
 from dataclasses import replace
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -54,8 +56,8 @@ def test_snapshot_uses_saved_connection_visibility_and_hides_credentials(account
         return run_as(account, provider_snapshot, "http://127.0.0.1:8902", "session-bearer")
 
     rows = snapshot(alice)
-    assert {row["name"] for row in rows} == {"team", "my-gateway", "another-gateway"}
-    assert len({row["id"] for row in rows}) == 3
+    assert {row["name"] for row in rows} == {"team", "my-gateway", "another-gateway", "anthropic"}
+    assert len({row["id"] for row in rows}) == 4
     assert all(row["models"][0]["id"] == "my-model" for row in rows)
     assert all(
         row["base_url"].startswith("http://127.0.0.1:8902/api/coding/connections/") for row in rows
@@ -464,3 +466,206 @@ def test_saved_codex_login_recovers_missing_catalog_and_refuses_unselected_model
         with pytest.raises(HTTPException) as denied:
             asyncio.run(arun_as(account, codex_connection_request(connection, {"model": model})))
         assert denied.value.status_code == 404
+
+
+def _key_connection(account, provider_type, url, models):
+    run_as(
+        account,
+        providers_db.create_provider,
+        provider_type,
+        provider_type,
+        provider_type,
+        url,
+        models = models,
+    )
+    run_as(account, credential_secrets.save_provider_api_key, provider_type, "provider-secret")
+
+
+@pytest.fixture
+def bridge(accounts, monkeypatch):
+    alice = _login(accounts["alice"])
+    monkeypatch.setattr(coding_runtime, "connection_account_for", lambda app, token: alice)
+    received, replies = [], []
+
+    def upstream(request):
+        received.append(request)
+        return replies.pop(0) if replies else httpx.Response(200, text = "data: {}\n\n")
+
+    http = httpx.AsyncClient(transport = httpx.MockTransport(upstream))
+    monkeypatch.setattr(external_provider, "_client", lambda: http)
+    app = FastAPI()
+    app.include_router(coding_connections.router)
+    headers = {
+        "Authorization": "Bearer bridge-token",
+        "anthropic-beta": "token-efficient-tools-2025-02-19",
+    }
+    with TestClient(app, headers = headers) as client:
+        yield alice, client, received, replies
+
+
+def test_anthropic_key_streams_messages_without_the_bridge_token(bridge):
+    alice, client, received, _ = bridge
+    _key_connection(alice, "anthropic", "https://api.anthropic.com/v1", ["claude-opus-4-8"])
+    [row] = run_as(alice, provider_snapshot, "http://127.0.0.1:8902", "bridge-token")
+    assert row["api_format"] == "anthropic_messages"
+    assert "provider-secret" not in repr(row)
+
+    tools = [{"name": "read", "input_schema": {"type": "object"}}]
+    signed = {"type": "thinking", "thinking": "a", "signature": "c2lnbmVk"}
+    call = {"type": "tool_use", "id": "t", "name": "read", "input": {}}
+    body = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 16384,
+        "stream": True,
+        "tools": tools,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "high"},
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "local", "signature": ""},
+                    {"type": "thinking", "thinking": "", "signature": '{"type":"reasoning"}'},
+                    {"type": "text", "text": "\n"},
+                    signed,
+                    call,
+                ],
+            },
+        ],
+    }
+    reply = client.post("/anthropic/v1/messages", json = body)
+    assert reply.status_code == 200 and reply.text == "data: {}\n\n"
+    [request] = received
+    assert request.url == "https://api.anthropic.com/v1/messages"
+    assert request.headers["x-api-key"] == "provider-secret"
+    assert "bridge-token" not in repr(request.headers.raw)
+    assert "anthropic-beta" not in request.headers
+    sent = json.loads(request.content)
+    assert sent["messages"][1]["content"] == [signed, call]
+    assert sent["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert sent["output_config"] == {"effort": "high"} and sent["tools"] == tools
+
+
+def test_older_claude_models_get_a_thinking_budget(bridge):
+    alice, client, received, _ = bridge
+    _key_connection(alice, "anthropic", "https://api.anthropic.com/v1", ["claude-haiku-4-5"])
+    body = {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 16384,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "medium"},
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    client.post("/anthropic/v1/messages", json = body)
+    client.post("/anthropic/v1/messages", json = {**body, "max_tokens": 1024})
+    budgeted, small = (json.loads(request.content) for request in received)
+    assert budgeted["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert "output_config" not in budgeted
+    assert "thinking" not in small
+
+
+@pytest.mark.parametrize("model", ["claude-opus-4-8", "claude-haiku-4-5"])
+def test_refused_thinking_is_resent_once_without_it(bridge, model):
+    alice, client, received, replies = bridge
+    _key_connection(alice, "anthropic", "https://api.anthropic.com/v1", [model])
+    refusal = {
+        "error": {"message": "messages.1.content.0: Invalid `signature` in `thinking` block"}
+    }
+    replies += [httpx.Response(400, json = refusal), httpx.Response(200, text = "data: {}\n\n")]
+    call = {"type": "tool_use", "id": "t", "name": "read", "input": {}}
+    body = {
+        "model": model,
+        "max_tokens": 16384,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "low"},
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "a", "signature": "other"}, call],
+            },
+        ],
+    }
+    assert client.post("/anthropic/v1/messages", json = body).status_code == 200
+    first, second = (json.loads(request.content) for request in received)
+    assert len(first["messages"][1]["content"]) == 2
+    assert second["messages"][1]["content"] == [call]
+    assert ("thinking" in second) == (model == "claude-opus-4-8")
+
+    replies += [httpx.Response(400, json = refusal), httpx.Response(400, json = refusal)]
+    assert client.post("/anthropic/v1/messages", json = body).status_code == 400
+    assert len(received) == 4
+
+
+def test_openai_key_streams_responses_without_saved_item_ids(bridge):
+    alice, client, received, _ = bridge
+    _key_connection(alice, "openai", "https://api.openai.com/v1", ["gpt-6.1-sol"])
+    [row] = run_as(alice, provider_snapshot, "http://127.0.0.1:8902", "bridge-token")
+    assert row["api_format"] == "responses" and "provider-secret" not in repr(row)
+
+    kept = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "sealed"}
+    call = {"type": "function_call", "call_id": "c", "name": "read", "arguments": "{}"}
+    body = {
+        "model": "gpt-6.1-sol",
+        "stream": True,
+        "store": False,
+        "reasoning": {"effort": "high", "summary": "auto"},
+        "input": [
+            {"role": "user", "content": "hello"},
+            {**kept, "status": "completed"},
+            {"type": "reasoning", "id": "rs_2", "summary": []},
+            {**call, "id": "fc_1", "status": "completed"},
+        ],
+    }
+    reply = client.post("/openai/v1/responses", json = body)
+    assert reply.status_code == 200 and reply.text == "data: {}\n\n"
+    [request] = received
+    assert request.url == "https://api.openai.com/v1/responses"
+    assert request.headers["authorization"] == "Bearer provider-secret"
+    sent = json.loads(request.content)
+    assert sent["input"] == [body["input"][0], kept, call]
+    assert {k: v for k, v in sent.items() if k != "input"} == {
+        k: v for k, v in body.items() if k != "input"
+    }
+
+
+def test_key_connections_only_answer_their_own_format(bridge):
+    alice, client, received, _ = bridge
+    _key_connection(alice, "anthropic", "https://api.anthropic.com/v1", ["m"])
+    _key_connection(alice, "openai", "https://api.openai.com/v1", ["m"])
+    _create(alice, "gateway")
+    for path in (
+        "/anthropic/v1/chat/completions",
+        "/anthropic/v1/responses",
+        "/openai/v1/chat/completions",
+        "/openai/v1/messages",
+        "/gateway/v1/messages",
+        "/gateway/v1/responses",
+    ):
+        body = {"model": "my-model" if "gateway" in path else "m", "messages": [], "input": []}
+        assert client.post(path, json = body).status_code == 404, path
+    assert received == []
+
+
+def test_azure_openai_connections_stay_out_of_code(bridge):
+    alice, client, received, _ = bridge
+    _key_connection(alice, "openai", "https://example.openai.azure.com/openai/v1", ["m"])
+    assert run_as(alice, provider_snapshot, "http://127.0.0.1:8902", "bridge-token") == []
+    assert client.post("/openai/v1/responses", json = {"model": "m"}).status_code == 404
+    assert received == []
+
+
+def test_claude_effort_levels_match_what_each_model_accepts(accounts):
+    alice = accounts["alice"]
+    levels = {
+        "claude-opus-4-8": ["none", "low", "medium", "high", "xhigh", "max"],
+        "claude-sonnet-4-6": ["none", "low", "medium", "high", "max"],
+        "claude-haiku-4-5": ["none", "low", "medium", "high"],
+        "claude-opus-5-6": ["low", "medium", "high", "xhigh", "max"],
+        "claude-haiku-5-5": ["low", "medium", "high", "xhigh", "max"],
+        "other-model": None,
+    }
+    _key_connection(alice, "anthropic", "https://api.anthropic.com/v1", list(levels))
+    [row] = run_as(alice, provider_snapshot, "http://127.0.0.1:8902", "bridge-token")
+    assert {m["id"]: m.get("reasoning_efforts") for m in row["models"]} == levels
