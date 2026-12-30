@@ -1,0 +1,8 @@
+tests/test_windows_prompt_cache.py
+tests/test_windows_moe_pin.py
+tests/test_windows_vulkan_igpu_commit.py
+tests/test_user_load_mode_kept.py
+tests/test_windows_host_commit_precheck.py
+tests/test_kv_rows_old_cards.py
+tests/test_launch_plan_win_keepalive_card.py
+tests/test_win_decode_tuning.py
