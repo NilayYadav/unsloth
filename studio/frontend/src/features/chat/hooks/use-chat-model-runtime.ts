@@ -365,6 +365,22 @@ function restoreRollbackConfigForClear(run: ActiveModelLoadRun): void {
 }
 
 const approvedRemoteCodeFingerprints = new Map<string, string>();
+// By load, not name: two dropped files can share a name.
+const fileAccessByLoad = new Map<
+  string,
+  { activeNativePathToken: string; activeNativePathExpiresAtMs: number | null }
+>();
+function rememberFileAccess(
+  loadId: string | null | undefined,
+  token: string | null | undefined,
+  expiresAtMs: number | null | undefined,
+): void {
+  if (!(loadId && token)) return;
+  fileAccessByLoad.set(loadId, {
+    activeNativePathToken: token,
+    activeNativePathExpiresAtMs: expiresAtMs ?? null,
+  });
+}
 type PendingReplacementRollback = {
   checkpoint: string | null;
   config?: PerModelConfig;
@@ -1738,14 +1754,19 @@ export function useChatModelRuntime() {
                 maxSeqLength: pickedMaxSeqLength,
               });
             }
-            const previousGgufVariant =
-              useChatRuntimeStore.getState().activeGgufVariant;
+            const { activeGgufVariant: previousGgufVariant } = restored;
+            const leavesModel =
+              modelId !== selectedCheckpoint ||
+              (previousGgufVariant &&
+                previousGgufVariant !== (confirmedStatus.gguf_variant ?? null));
+            const file = fileAccessByLoad.get(confirmedStatus.native_load_id ?? "");
             useChatRuntimeStore.setState({
               activeLoadId: adoptPath === modelId ? null : adoptPath,
-              ...(modelId !== selectedCheckpoint ||
-              (previousGgufVariant &&
-                previousGgufVariant !== (confirmedStatus.gguf_variant ?? null))
-                ? { activeNativePathToken: null, activeNativePathExpiresAtMs: null }
+              ...(leavesModel
+                ? (file ?? {
+                    activeNativePathToken: null,
+                    activeNativePathExpiresAtMs: null,
+                  })
                 : {}),
             });
             useChatRuntimeStore
@@ -2831,6 +2852,7 @@ export function useChatModelRuntime() {
             rememberApprovedRemoteCode(modelId, approvedRemoteCodeFingerprint);
             // A later rollback reads the snapshot path, not the model id.
             rememberApprovedRemoteCode(loadPath, approvedRemoteCodeFingerprint);
+            rememberFileAccess(loadResponse.native_load_id, nativePathToken, nativePathExpiresAtMs);
             useChatRuntimeStore.setState({
               ...loadedModelState(loadResponse),
               modelRequiresTrustRemoteCode:
@@ -3033,6 +3055,11 @@ export function useChatModelRuntime() {
                   gpu_ids: rollbackState.loadedGpuIds ?? undefined,
                   force_cancel_active: true,
                 });
+                rememberFileAccess(
+                  rollbackResponse.native_load_id,
+                  previousActiveNativePathToken,
+                  previousActiveNativePathExpiresAtMs,
+                );
                 const rollbackSpeculativeType = normalizeSpeculativeType(
                   rollbackResponse.speculative_type,
                 );

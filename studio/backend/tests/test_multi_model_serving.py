@@ -265,6 +265,25 @@ def test_a_load_picks_its_slot(backends):
     assert _selected(alongside) is None
 
 
+def test_dropped_files_with_the_same_name_pick_their_own_slot(backends, monkeypatch):
+    primary, extra = backends
+    primary.model_identifier = "/a/model.gguf"
+    extra.llama.model_identifier = "/b/model.gguf"
+    primary._native_display_label = extra.llama._native_display_label = "model.gguf"
+
+    def verify(path, **kwargs):
+        assert kwargs["operation"] == "load-model" and not kwargs["consume"]
+        return SimpleNamespace(canonical_path = path, display_label = "model.gguf")
+
+    monkeypatch.setattr(inf, "verify_native_path_lease", verify)
+    request = LoadRequest(
+        model_path = "model.gguf", native_path_lease = "/c/model.gguf", alongside = True
+    )
+    assert _selected(request) not in (None, extra)
+    assert _selected(request.model_copy(update = {"native_path_lease": "/b/model.gguf"})) is extra
+    assert request.model_path == "model.gguf"
+
+
 def test_alongside_is_off_until_settings_turns_it_on(backends, monkeypatch, kept_saves):
     _, extra = backends
     monkeypatch.setattr(multi_model_settings, "get_multi_model_enabled", lambda: False)
@@ -2823,6 +2842,37 @@ def test_status_round_trips_local_build_keys_with_nested_variants(backends, monk
         assert _routed(key)[0] is slot
         assert _selected(LoadRequest(model_path = folder, gguf_variant = variant)) is slot
     assert _routed(f"{folder}:unknown/model-Q4_K_M")[0] is None
+
+
+@pytest.mark.parametrize("dropped_first", [True, False])
+def test_a_dropped_file_keeps_one_name_beside_another_model(backends, monkeypatch, dropped_first):
+    primary, extra = backends
+    dropped, other = (primary, extra.llama) if dropped_first else (extra.llama, primary)
+    dropped.model_identifier = "/home/bob/models/my-model.Q4_K_M.gguf"
+    dropped.hf_variant = "Q4_K_M"
+    dropped._native_grant_backed = True
+    dropped._native_display_label = "my-model.Q4_K_M.gguf"
+    dropped._native_load_id = "load-1"
+
+    async def slot_status(subject):
+        llama = inf.get_llama_cpp_backend()
+        active, identifier = inf._llama_status_model_ids(llama)
+        return InferenceStatusResponse(
+            active_model = active,
+            model_identifier = identifier,
+            native_load_id = getattr(llama, "_native_load_id", None),
+            is_gguf = True,
+            gguf_variant = llama.hf_variant,
+        )
+
+    monkeypatch.setattr(inf, "_slot_status", slot_status)
+    label = "my-model.Q4_K_M.gguf"
+    away = asyncio.run(inf.get_status("s", model = other.model_identifier))
+    back = asyncio.run(inf.get_status("s", model = label))
+    assert away.native_load_id is None
+    assert back.native_load_id == "load-1"
+    assert away.serving_checkpoints == [other.model_identifier, label]
+    assert back.serving_checkpoints == [label, other.model_identifier]
 
 
 def test_status_reads_embedding_detection_once_per_file():
