@@ -12,6 +12,18 @@ pub fn path() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
+#[must_use]
+pub fn instructions(path: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Config {
+        instructions: Option<String>,
+    }
+
+    serde_json::from_slice::<Config>(&std::fs::read(path).ok()?)
+        .ok()?
+        .instructions
+}
+
 pub(crate) fn agent_skill_directories(path: &Path) -> Result<Option<Vec<PathBuf>>, String> {
     #[derive(Deserialize)]
     struct Config {

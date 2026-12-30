@@ -29,12 +29,38 @@ use crate::subagents::definition::{
 };
 
 use super::{
-    MimirAgentBuilder, ParentAgentBuild, reasoning_options_for_connection,
+    MimirAgentBuilder, ParentAgentBuild, guideline_context_from, reasoning_options_for_connection,
     tools::{
         catalog_available_tool_names, catalog_installed_tool_names, session_tool_catalog,
         tool_view_for_agent,
     },
 };
+
+#[test]
+fn the_hosts_instructions_join_the_projects() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("AGENTS.md"), "Project rule.").unwrap();
+    let config = temp.path().join("host.json");
+    std::fs::write(
+        &config,
+        r#"{"mcpServers":{},"instructions":"Custom rule."}"#,
+    )
+    .unwrap();
+    let text = guideline_context_from(&project, Some(config.clone()));
+    let (global, local) = text.split_once("local_project").unwrap();
+    assert!(global.contains("Custom rule."), "{text}");
+    assert!(local.contains("Project rule."), "{text}");
+
+    for unused in [r#"{"mcpServers":{}}"#, r#"{"instructions":""}"#] {
+        std::fs::write(&config, unused).unwrap();
+        assert_eq!(
+            guideline_context_from(&project, Some(config.clone())),
+            guideline_context_from(&project, None)
+        );
+    }
+}
 
 fn custom_provider(
     id: &str,

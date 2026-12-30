@@ -25,8 +25,12 @@ use crate::session::SessionConfig;
 use crate::subagents::runs::{SubagentBuildRequest, SubagentRuns};
 
 use mimir_agent::profiles::{AgentMcpScope, AgentToolFilter};
+use mimir_memory::instructions::{InstructionFileInfo, InstructionScope};
 use mimir_memory::{JsonlSessionStore, UsageJournal};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[cfg(test)]
 use self::tools::session_tool_catalog;
@@ -618,6 +622,18 @@ fn workspace_cache_scope(cwd: &Path) -> String {
 }
 
 pub(crate) fn guideline_context(cwd: &Path) -> String {
-    let files = mimir_memory::instructions::load_all_instruction_files(cwd);
+    guideline_context_from(cwd, mimir_tools::host_config::path())
+}
+
+fn guideline_context_from(cwd: &Path, host_config: Option<PathBuf>) -> String {
+    let mut files = mimir_memory::instructions::load_all_instruction_files(cwd);
+    files.extend(host_config.and_then(|path| {
+        Some(InstructionFileInfo {
+            content: mimir_tools::host_config::instructions(&path)?,
+            path,
+            scope: InstructionScope::User,
+            mtime: 0,
+        })
+    }));
     mimir_memory::instructions::build_instruction_prompt(&files)
 }

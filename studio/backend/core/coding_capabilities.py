@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Literal
 
+from core.agents_md import agents_md_text
 from core.inference import mcp_client, skills
 from storage import mcp_servers_db
 from utils.paths import studio_root
@@ -51,6 +52,7 @@ def write_catalog(path: Path) -> None:
         {
             "mcpServers": servers,
             "agentSkillDirectories": [str(p) for p in skills.enabled_skill_directories()],
+            "instructions": agents_md_text(None),
         }
     ).encode()
     if path.is_file() and path.read_bytes() == content:

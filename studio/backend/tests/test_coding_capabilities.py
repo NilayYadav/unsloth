@@ -41,7 +41,24 @@ def test_host_catalog_tracks_settings_without_copying_secrets(tmp_path):
     skills.set_skill_enabled("deploy", False)
     mcp_servers_db.update_server("remote", {"is_enabled": False})
     write_catalog(path)
-    assert json.loads(path.read_bytes()) == {"mcpServers": {}, "agentSkillDirectories": []}
+    assert json.loads(path.read_bytes()) == {
+        "mcpServers": {},
+        "agentSkillDirectories": [],
+        "instructions": "",
+    }
+
+
+def test_host_catalog_carries_custom_instructions_while_they_are_on(tmp_path):
+    from core import agents_md
+
+    path = tmp_path / "host.json"
+    agents_md.write_memory("Keep answers short.")
+    write_catalog(path)
+    assert "Keep answers short." in json.loads(path.read_bytes())["instructions"]
+
+    agents_md.set_memory_enabled(False)
+    write_catalog(path)
+    assert json.loads(path.read_bytes())["instructions"] == ""
 
 
 @pytest.mark.parametrize("blocked", [{"refused": "Sign in again"}, {"pending_setup": True}])
