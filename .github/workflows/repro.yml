@@ -10,11 +10,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { ver: '19.39161.7', url: 'https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.msix' }
-          - { ver: '19.56994.1', url: 'https://downloads.claude.ai/releases/win32/x64/19.56994.1/Claude-2725f49e33ce3f892f8eaae5d66e86c1209260b5.msix' }
-          - { ver: '20.10192.0', url: 'https://downloads.claude.ai/releases/win32/x64/20.10192.0/Claude-35bae62d8dfb7e99f3f7794e6d95be862c94a78d.msix' }
-    runs-on: windows-2025
-    timeout-minutes: 12
+          - { os: windows-2025, ver: '19.39161.7', url: 'https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.msix' }
+          - { os: windows-11-arm, ver: '20.10192.0', url: 'https://claude.ai/api/desktop/win32/arm64/msix/latest/redirect' }
+          - { os: windows-2025, ver: '20.10192.0', url: 'https://downloads.claude.ai/releases/win32/x64/20.10192.0/Claude-35bae62d8dfb7e99f3f7794e6d95be862c94a78d.msix' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     defaults: { run: { shell: powershell } }
     steps:
       - uses: actions/checkout@v4
@@ -26,15 +26,15 @@ jobs:
           curl.exe -sSfL -o C:\probe\claude.msix ${{ matrix.url }}
           Get-AuthenticodeSignature C:\probe\claude.msix | Format-List Status, SignerCertificate
           curl.exe -sSfL -o C:\probe\claude_desktop.py https://raw.githubusercontent.com/unslothai/unsloth/db70e221b8/studio/backend/utils/claude_desktop.py
-          Copy-Item probe.py C:\probe\
+          Copy-Item probe2.py C:\probe\
           Add-AppxProvisionedPackage -Online -PackagePath C:\probe\claude.msix -SkipLicense | Out-Null
           Add-AppxPackage C:\probe\claude.msix
           Get-AppxPackage Claude | Format-List Name, Version, InstallLocation
-          Get-Content (Join-Path (Get-AppxPackage Claude).InstallLocation AppxManifest.xml)
+          python -m pip install -q psutil
           Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | Format-List EnableLUA
       - name: Admin account
         if: always()
-        run: python C:\probe\probe.py C:\probe\claude_desktop.py
+        run: python C:\probe\probe2.py C:\probe\claude_desktop.py
       - name: Normal account
         if: always()
         run: |
@@ -48,39 +48,9 @@ jobs:
           `$ErrorActionPreference = 'Continue'
           Add-AppxPackage C:\probe\claude.msix *>&1
           Get-AppxPackage Claude | Format-List Version, InstallLocation
-          & '$py' C:\probe\probe.py C:\probe\claude_desktop.py *>&1
+          & '$py' C:\probe\probe2.py C:\probe\claude_desktop.py *>&1
           "@ | Set-Content C:\probe\user.ps1
           $cred = New-Object pscredential('tester', $sec)
           $p = Start-Process powershell -Credential $cred -LoadUserProfile -WorkingDirectory C:\probe -PassThru -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File C:\probe\user.ps1' -RedirectStandardOutput C:\probe\out.txt -RedirectStandardError C:\probe\err.txt
-          if (-not $p.WaitForExit(240000)) { 'TIMED OUT'; $p.Kill() }
+          if (-not $p.WaitForExit(300000)) { 'TIMED OUT'; $p.Kill() }
           Get-Content C:\probe\out.txt, C:\probe\err.txt
-  cli:
-    runs-on: windows-2025
-    timeout-minutes: 25
-    defaults: { run: { shell: powershell } }
-    steps:
-      - name: Install Claude Desktop
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          curl.exe -sSfL -o claude.msix https://downloads.claude.ai/releases/win32/x64/20.10192.0/Claude-35bae62d8dfb7e99f3f7794e6d95be862c94a78d.msix
-          Add-AppxPackage claude.msix
-          Get-AppxPackage Claude | Format-List Version
-      - name: Install Unsloth
-        env: { UNSLOTH_NO_TORCH: '1', UNSLOTH_SKIP_AUTOSTART: '1' }
-        run: |
-          Invoke-WebRequest https://unsloth.ai/install.ps1 -OutFile install.ps1 -UseBasicParsing
-          powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 *>&1 | Select-Object -Last 15
-      - name: unsloth start claude --app
-        run: |
-          $venv = "$env:USERPROFILE\.unsloth\studio\unsloth_studio"
-          & "$venv\Scripts\python.exe" -c "import importlib.metadata as m; print('unsloth', m.version('unsloth'))"
-          curl.exe -sSfL -o main.py https://raw.githubusercontent.com/unslothai/unsloth/db70e221b8/studio/backend/utils/claude_desktop.py
-          $a = (Get-Content -Raw main.py) -replace "`r",''; $b = (Get-Content -Raw "$venv\Lib\site-packages\studio\backend\utils\claude_desktop.py") -replace "`r",''
-          "claude_desktop.py same as main: $($a -ceq $b)"
-          $p = Start-Process "$venv\Scripts\unsloth.exe" -PassThru -NoNewWindow -RedirectStandardOutput o.txt -RedirectStandardError e.txt -ArgumentList 'start claude --app --model unsloth/Qwen3.5-0.8B-GGUF --gguf-variant Q4_K_M --max-seq-length 65536'
-          $null = $p.Handle
-          $end = (Get-Date).AddMinutes(6)
-          while (-not $p.HasExited -and (Get-Date) -lt $end -and -not (Select-String -Quiet 'until this command exits' o.txt)) { Start-Sleep 2 }
-          "exited: $($p.HasExited) code: $($p.ExitCode)"
-          Get-Content o.txt, e.txt
-          Get-Process claude -ErrorAction SilentlyContinue | Format-Table Id, Path
