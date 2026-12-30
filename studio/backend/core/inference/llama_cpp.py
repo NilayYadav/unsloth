@@ -38038,6 +38038,24 @@ class LlamaCppBackend:
             f"{math.ceil(short_mib / 1024)} GiB, under {LlamaCppBackend._GPU_COMMIT_SETTINGS_PATH}."
         )
 
+    def _expert_lock_dropped_notice(self, more_gb: Optional[int]) -> Optional[str]:
+        """For a load that works but cannot page-lock its experts; more_gb is the free commit that brings the lock back."""
+        room = self._windows_commit_room_mib()
+        if room is None or not more_gb:
+            return None
+        pagefile = _windows_pagefile_state()
+        if pagefile is not None and pagefile.mode == "system":
+            how = "close other programs, or free space on the drive that holds the page file"
+        else:
+            how = (
+                f"let Windows manage the page file size, or make it {more_gb} GB larger, under "
+                f"{self._GPU_COMMIT_SETTINGS_PATH}"
+            )
+        return (
+            f"This model runs slower because Windows has only {max(0, room) / 1024:.1f} GB of RAM plus "
+            f"page file free. With about {more_gb} GB more it runs at full speed: {how}."
+        )
+
     @staticmethod
     def _gpu_commit_prelaunch_message(
         gpu_mib: int,
@@ -65399,6 +65417,19 @@ class LlamaCppBackend:
                             _pin_mib,
                             _pin_cram,
                         )
+                        if _pin_mib >= _MOE_PIN_SIZED_CACHE_MIN_MIB:
+                            self._record_load_warning(
+                                self._expert_lock_dropped_notice(
+                                    next(
+                                        (
+                                            gb
+                                            for gb in range(1, 65)
+                                            if _pin_cram <= _cram_beside_lock(_pin_mib - 1024 * gb)
+                                        ),
+                                        None,
+                                    )
+                                )
+                            )
                         if (
                             _mapped_commit_spare - _LLAMA_SERVER_HOST_MIB
                             < -_HOST_RAM_HEADROOM_MIB - _ckpt_host_bytes // (1024 * 1024)
