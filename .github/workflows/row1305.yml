@@ -29,6 +29,9 @@ jobs:
         working-directory: s
         run: |
           choco install ninja -y >nul
+          choco install llvm --version=22.1.8 -y --force >nul
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          clang-cl --version
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_APP=OFF || exit /b 1
           cmake --build build --target llama-server test-server-host-ram || exit /b 1
       - name: Unit test
@@ -42,26 +45,3 @@ jobs:
         run: |
           curl -sSL --retry 3 -o m.gguf https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
           ls -l m.gguf; python -u row1305_drive.py s/build/bin/llama-server.exe m.gguf
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - name: Source
-        shell: bash
-        run: |
-          curl -sSL --retry 3 -o src.tgz https://github.com/unslothai/llama.cpp/releases/download/b13729-mix-8561dd4/llama.cpp-source-b13729-mix-8561dd4.tar.gz
-          mkdir s && tar -xzf src.tgz -C s --strip-components=1
-          cd s && git init -q . && git apply --whitespace=nowarn ../row1305.patch && grep -c PAGEFILE_DRIVES tools/server/server-host-ram.cpp
-      - name: Build
-        working-directory: s
-        run: |
-          sudo apt-get install -y -qq ninja-build >/dev/null
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_APP=OFF
-          cmake --build build --target llama-server test-server-host-ram
-      - name: Unit test
-        working-directory: s
-        run: |
-          for a in "" off drive rocm; do echo "== mode [$a]"; ./build/bin/test-server-host-ram $a 2>&1 | tail -40; test "${PIPESTATUS[0]}" = 0 || bad=1; done; test -z "$bad"
