@@ -13,6 +13,7 @@ jobs:
     timeout-minutes: 120
     env: { PYTHONUTF8: '1' }
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - name: Source
@@ -45,6 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - name: Source

@@ -11,7 +11,7 @@ index 9764b4e83927f..a47231528804c 100644
      llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
  
 diff --git a/tests/test-server-host-ram.cpp b/tests/test-server-host-ram.cpp
-index b072faa880fd5..b06103b3b0d04 100644
+index b072faa880fd5..d53a7e2b686dd 100644
 --- a/tests/test-server-host-ram.cpp
 +++ b/tests/test-server-host-ram.cpp
 @@ -3,6 +3,7 @@
@@ -22,7 +22,7 @@ index b072faa880fd5..b06103b3b0d04 100644
  // test-server-host-ram rocm: the same with a ROCm device and without the variable, the check must be on only on Linux
  
  #include "testing.h"
-@@ -313,6 +314,98 @@ static void test_refused(testing & t) {
+@@ -313,6 +314,99 @@ static void test_refused(testing & t) {
      t.assert_equal("too large is refused", true, small.refused);
  }
  
@@ -48,7 +48,7 @@ index b072faa880fd5..b06103b3b0d04 100644
 +
 +static int64_t world_commit() {
 +    g_drive.n_commit++;
-+    return std::max<int64_t>(0, g_drive.left());
++    return g_drive.limit == 0 ? -1 : std::max<int64_t>(0, g_drive.left()); // the other tests know no limit
 +}
 +
 +static int64_t world_drive(const char *) {
@@ -104,6 +104,7 @@ index b072faa880fd5..b06103b3b0d04 100644
 +    t.assert_true("the oldest", has(cache, 1000) != drive_on && has(cache, 2000) && has(cache, 3000));
 +    cache.states.clear();
 +    common_state_trim();
++    g_drive = {};
 +
 +    // the free space of a real drive
 +    const int64_t all = server_host_drive_room(".=0");
@@ -121,7 +122,7 @@ index b072faa880fd5..b06103b3b0d04 100644
  static void register_rocm() {
      static ggml_backend_reg    reg = {};
      static ggml_backend_device dev = {};
-@@ -328,6 +421,10 @@ static void register_rocm() {
+@@ -328,6 +422,10 @@ static void register_rocm() {
  
  int main(int argc, char ** argv) {
      const bool rocm = argc > 1 && strcmp(argv[1], "rocm") == 0;
@@ -132,7 +133,7 @@ index b072faa880fd5..b06103b3b0d04 100644
  #ifdef __linux__
      guard_on = argc < 2 || rocm;
  #else
-@@ -341,6 +438,11 @@ int main(int argc, char ** argv) {
+@@ -341,6 +439,11 @@ int main(int argc, char ** argv) {
      } else {
          setenv("LLAMA_SERVER_RAM_GUARD", guard_on ? "1" : "0", 1);
      }
@@ -144,7 +145,7 @@ index b072faa880fd5..b06103b3b0d04 100644
  #endif
      if (rocm) {
          register_rocm();
-@@ -354,6 +456,8 @@ int main(int argc, char ** argv) {
+@@ -354,6 +457,8 @@ int main(int argc, char ** argv) {
      fprintf(stderr, "one reading takes %.1f us\n", (ggml_time_us() - t0)/200.0);
  
      server_host_ram_room_fn = world_room;
@@ -153,7 +154,7 @@ index b072faa880fd5..b06103b3b0d04 100644
  
      testing t(std::cerr);
      t.test("room",              test_room);
-@@ -364,6 +468,7 @@ int main(int argc, char ** argv) {
+@@ -364,6 +469,7 @@ int main(int argc, char ** argv) {
      t.test("margin for a chat", test_chat_margin);
      t.test("refused for RAM", test_refused);
      t.test("pool",              test_pool);
