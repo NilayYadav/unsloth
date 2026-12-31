@@ -12880,7 +12880,7 @@ class VideoBackend:
             from .diffusion_te_prequant import te_base_equivalent
 
             canonical = getattr(fam, "base_repo", None)
-            if not canonical or not base or not te_base_equivalent(canonical, base):
+            if not canonical or not base or not te_base_equivalent(canonical, base, "text_encoder"):
                 return None
             if _h3_precision_pinned_dense(text_encoder_quant):
                 return None
