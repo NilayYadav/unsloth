@@ -1,0 +1,348 @@
+diff --git a/tests/test_cpu_gguf_split_reads_every_part.py b/tests/test_cpu_gguf_split_reads_every_part.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf2caa299dccf1d62535765e2f227a4e00b6c3c1
+--- /dev/null
++++ b/tests/test_cpu_gguf_split_reads_every_part.py
+@@ -0,0 +1,168 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""A split GGUF whose first part holds no tensors, as in many Unsloth repos, loads like the same model in one file."""
++
++import importlib.util
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++gguf = pytest.importorskip("gguf")
++ROOT = Path(__file__).resolve().parents[1]
++VOCAB, WIDTH, HEADS, INNER = 320, 64, 4, 128
++
++
++def _metadata(writer, arch):
++    writer.add_uint32(f"{arch}.context_length", 128)
++    writer.add_uint32(f"{arch}.embedding_length", WIDTH)
++    writer.add_uint32(f"{arch}.feed_forward_length", INNER)
++    writer.add_uint32(f"{arch}.attention.head_count", HEADS)
++    writer.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5)
++    writer.add_uint32(f"{arch}.block_count", 2)
++    writer.add_uint32(f"{arch}.vocab_size", VOCAB)
++    writer.add_float32(f"{arch}.rope.freq_base", 10000.0)
++    if arch == "lfm2":
++        writer.add_array("lfm2.attention.head_count_kv", [0, HEADS])
++        writer.add_uint32("lfm2.shortconv.l_cache", 3)
++    else:
++        writer.add_uint32("llama.attention.head_count_kv", HEADS)
++    writer.add_string("tokenizer.ggml.model", "gpt2")
++    writer.add_string("tokenizer.ggml.pre", "llama-bpe")
++    letters = [chr(0x100 + i) for i in range(VOCAB - 5)]
++    merges = list(zip(letters[:4], letters[4:8]))
++    tokens = letters + ["".join(pair) for pair in merges] + ["<|end|>"]
++    writer.add_array("tokenizer.ggml.tokens", tokens)
++    writer.add_array("tokenizer.ggml.token_type", [1] * (VOCAB - 1) + [3])
++    writer.add_array("tokenizer.ggml.merges", [" ".join(pair) for pair in merges])
++    for name in ("bos", "eos", "padding"):
++        writer.add_uint32(f"tokenizer.ggml.{name}_token_id", VOCAB - 1)
++
++
++def _tensors(arch):
++    square, rows = (WIDTH, WIDTH), {}
++    rows["token_embd.weight"] = (VOCAB, WIDTH)
++    for i in range(2):
++        blk = f"blk.{i}."
++        rows[blk + "attn_norm.weight"] = rows[blk + "ffn_norm.weight"] = (WIDTH,)
++        rows[blk + "ffn_gate.weight"] = rows[blk + "ffn_up.weight"] = (INNER, WIDTH)
++        rows[blk + "ffn_down.weight"] = (WIDTH, INNER)
++        if arch == "lfm2" and i == 0:
++            rows[blk + "shortconv.conv.weight"] = (WIDTH, 3)
++            rows[blk + "shortconv.in_proj.weight"] = (3 * WIDTH, WIDTH)
++            rows[blk + "shortconv.out_proj.weight"] = square
++            continue
++        for name in ("q", "k", "v", "output"):
++            rows[f"{blk}attn_{name}.weight"] = square
++        if arch == "lfm2":
++            rows[blk + "attn_q_norm.weight"] = rows[blk + "attn_k_norm.weight"] = (WIDTH // HEADS,)
++    if arch == "lfm2":
++        rows["token_embd_norm.weight"] = (WIDTH,)
++    else:
++        rows["output_norm.weight"], rows["output.weight"] = (WIDTH,), (VOCAB, WIDTH)
++    rng = np.random.default_rng(0)
++    return {
++        name: np.ones(shape, np.float32)
++        if len(shape) == 1
++        else rng.normal(0, 0.05, shape).astype(np.float32)
++        for name, shape in rows.items()
++    }
++
++
++def _write(folder, arch, parts):
++    folder.mkdir()
++    tensors = list(_tensors(arch).items())
++    # The head is the last tensor, so it is in the last part.
++    held = [tensors] if parts == 1 else [[], tensors[:7], tensors[7:]]
++    for index, part in enumerate(held):
++        name = "m.gguf" if parts == 1 else f"m-{index + 1:05d}-of-{parts:05d}.gguf"
++        writer = gguf.GGUFWriter(str(folder / name), arch)
++        if index == 0:
++            _metadata(writer, arch)
++        if parts > 1:
++            writer.add_uint16("split.no", index)
++            writer.add_uint16("split.count", parts)
++            writer.add_int32("split.tensors.count", len(tensors))
++        for key, value in part:
++            matrix = value.ndim == 2 and "shortconv.conv" not in key
++            kind = gguf.GGMLQuantizationType.Q8_0
++            if matrix:
++                writer.add_tensor(key, gguf.quants.quantize(value, kind), raw_dtype = kind)
++            else:
++                writer.add_tensor(key, value)
++        writer.write_header_to_file()
++        writer.write_kv_data_to_file()
++        writer.write_tensors_to_file()
++        writer.close()
++
++
++_PROBE = r"""
++import glob, json, os, sys
++import unsloth, torch
++from unsloth import FastLanguageModel
++assert unsloth.DEVICE_TYPE == "cpu"
++ids = torch.arange(3, 30)[None]
++out = {}
++for folder in sys.argv[2:]:
++    for packed in (False, True)[: int(sys.argv[1])]:
++        try:
++            model = FastLanguageModel.from_pretrained(
++                folder, gguf_file = sorted(os.path.basename(f) for f in glob.glob(folder + "/*.gguf"))[0],
++                max_seq_length = 64, dtype = torch.float32, load_in_4bit = False, gguf_packed = packed,
++            )[0].eval()
++            with torch.no_grad():
++                loss = model(input_ids = ids, labels = ids).loss.item()
++            head, table = model.get_output_embeddings().weight, model.get_input_embeddings().weight
++            out[f"{os.path.basename(folder)} {packed}"] = [loss, head is table]
++        except Exception as error:
++            out[f"{os.path.basename(folder)} {packed}"] = [type(error).__name__, str(error)]
++print("PROBE " + json.dumps(out))
++"""
++
++
++def _cpu_backend_available():
++    try:
++        return importlib.util.find_spec("unsloth_zoo.cpu") is not None
++    except Exception:
++        return False
++
++
++@pytest.mark.skipif(not _cpu_backend_available(), reason = "this unsloth_zoo has no CPU backend")
++def test_a_split_gguf_loads_like_one_file(tmp_path):
++    from unsloth.models.gguf_packed import gguf_packed_supported
++
++    # The architectures take different readers of transformers: llama the old one, lfm2 the one of 5.18 and later.
++    archs = ["llama"] + ["lfm2"] * (gguf_packed_supported() is None)
++    folders = []
++    for arch in archs:
++        for parts in (1, 3):
++            folders.append(tmp_path / f"{arch}-{parts}")
++            _write(folders[-1], arch, parts)
++    folders.append(tmp_path / "missing")
++    _write(folders[-1], "llama", 3)
++    (folders[-1] / "m-00002-of-00003.gguf").unlink()
++    env = dict(os.environ, UNSLOTH_FORCE_CPU = "1", HF_HUB_OFFLINE = "1")
++    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(ROOT), env.get("PYTHONPATH")]))
++    modes = str(len(archs))  # the same transformers can keep the blocks packed
++    run = subprocess.run(
++        [sys.executable, "-c", _PROBE, modes, *map(str, folders)],
++        capture_output = True,
++        text = True,
++        env = env,
++        timeout = 600,
++    )
++    line = next((l for l in run.stdout.splitlines() if l.startswith("PROBE ")), None)
++    assert line, run.stderr[-3000:]
++    got = json.loads(line[len("PROBE ") :])
++    for packed in (False, True)[: len(archs)]:
++        for arch in archs:
++            one, split = (got[f"{arch}-{parts} {packed}"] for parts in (1, 3))
++            assert one[1] is (arch == "lfm2"), one  # only this lfm2 has no head of its own
++            assert split == one, (arch, packed)
++        kind, message = got[f"missing {packed}"]
++        assert kind == "FileNotFoundError" and "missing m-00002-of-00003.gguf" in message, message
+diff --git a/tests/test_gguf_fast_metadata.py b/tests/test_gguf_fast_metadata.py
+index 33fec11e10117ec4f2531886b08564314fa69a30..9f3eebd8d4ad8b0df760c42adf2ccef24cfa432a 100644
+--- a/tests/test_gguf_fast_metadata.py
++++ b/tests/test_gguf_fast_metadata.py
+@@ -93,6 +93,26 @@ def test_load_gguf_checkpoint_reads_the_vocabulary_in_bulk(tiny, monkeypatch):
+     assert len(parts) < 100
+ 
+ 
++def test_legacy_reader_sees_output_on_a_later_shard(tiny, tmp_path):
++    module, path = tiny
++    first = tmp_path / "tiny-00001-of-00002.gguf"
++    Path(path).rename(first)
++    # Reading just the tokenizer must not need the other shard.
++    with gp._gguf_metadata_memo():
++        assert len(module.load_gguf_checkpoint(str(first))["tokenizer"]["tokens"]) == VOCAB
++
++    second = tmp_path / "tiny-00002-of-00002.gguf"
++    writer = gguf.GGUFWriter(str(second), arch = "llama")
++    writer.add_tensor("output.weight", np.ones((VOCAB, 64), dtype = np.float32))
++    writer.write_header_to_file()
++    writer.write_kv_data_to_file()
++    writer.write_tensors_to_file()
++    writer.close()
++    with gp._scanning_gguf_splits(), gp._gguf_metadata_memo():
++        config = module.load_gguf_checkpoint(str(first))["config"]
++    assert config["tie_word_embeddings"] is False
++
++
+ def test_fast_reader_fields_match_the_stock_reader(tiny):
+     from unsloth.models.gguf_fast_metadata import _BULK, _fast_reader_class
+ 
+diff --git a/unsloth/_cpu_init.py b/unsloth/_cpu_init.py
+index 93df703f346483f9bca2e76da6f17d773fbf65fb..5f25925f47fa0d0f2dafe8ae7b5e52c271b1e9ae 100644
+--- a/unsloth/_cpu_init.py
++++ b/unsloth/_cpu_init.py
+@@ -866,7 +866,7 @@ def _cpu_load(
+             *args, unsloth_tiled_mlp = unsloth_tiled_mlp, **recorded
+         )
+     # As on GPU: config, model and tokenizer share one parse of the GGUF's metadata.
+-    with _gguf_packed_module()._gguf_metadata_memo():
++    with _gguf_packed_module()._scanning_gguf_splits(), _gguf_packed_module()._gguf_metadata_memo():
+         return _cpu_load_gguf(handling, *args, unsloth_tiled_mlp = unsloth_tiled_mlp, **kwargs)
+ 
+ 
+@@ -892,6 +892,7 @@ def _cpu_load_gguf(
+     if kwargs.get("gguf_packed"):
+         return _cpu_from_pretrained(*args, unsloth_tiled_mlp = unsloth_tiled_mlp, **kwargs)
+     try:
++        _gguf_packed_module().read_every_gguf_part()
+         return _cpu_from_pretrained(*args, unsloth_tiled_mlp = unsloth_tiled_mlp, **kwargs)
+     except Exception as error:
+         _raise_if_transformers_too_old(
+diff --git a/unsloth/models/gguf_fast_metadata.py b/unsloth/models/gguf_fast_metadata.py
+index 6a64905c5440343b23fa8cbf16269870353d2fbb..28e02e39bec2fa9398da96b8e5a879889038d1d9 100644
+--- a/unsloth/models/gguf_fast_metadata.py
++++ b/unsloth/models/gguf_fast_metadata.py
+@@ -305,12 +305,47 @@ def complete_gguf_config(config, notes):
+     return config
+ 
+ 
++class _TensorsOfEveryPart(list):
++    """transformers takes the weights and the tied head from the first file's list, and the first part of a split
++    GGUF may hold no tensor. The others are opened on first use, after transformers has accepted the architecture."""
++
++    def __init__(self, first, path, args, kwargs):
++        super().__init__(first)
++        self._source = path, args, kwargs
++
++    def _read_the_rest(self):
++        if self._source is None:
++            return
++        (path, args, kwargs), self._source = self._source, None
++        from .gguf_packed import gguf_split_paths
++
++        first, *rest = gguf_split_paths(path)
++        if first == str(path):
++            for part in rest:
++                self.extend(_open_reader(part, *args, **kwargs).tensors)
++
++    def __iter__(self):
++        self._read_the_rest()
++        return super().__iter__()
++
++    def __len__(self):
++        self._read_the_rest()
++        return super().__len__()
++
++
+ class _GgufWithFastReader:
+     def __getattr__(self, name):
+         import gguf
+         return getattr(gguf, name)
+ 
+-    GGUFReader = staticmethod(_open_reader)
++    @staticmethod
++    def GGUFReader(path, *args, **kwargs):
++        reader = _open_reader(path, *args, **kwargs)
++        from .gguf_packed import _SCAN_GGUF_SPLITS
++
++        if _SCAN_GGUF_SPLITS.get():
++            reader.tensors = _TensorsOfEveryPart(reader.tensors, path, args, kwargs)
++        return reader
+ 
+     @staticmethod
+     def dequantize(data, qtype):
+diff --git a/unsloth/models/gguf_packed.py b/unsloth/models/gguf_packed.py
+index 9e1a6228e7f82ea19b43a4f50fb71fd3d31a67fd..b3bd2e3bfeff57e0001e645eed62f4f0c1dffbaa 100644
+--- a/unsloth/models/gguf_packed.py
++++ b/unsloth/models/gguf_packed.py
+@@ -3587,6 +3587,7 @@ def gguf_packed_config_scope(fn):
+                 try:
+                     # A dense load builds its tokenizer from the same GGUF metadata: same pre-tokenizer splits.
+                     with _extra_gguf_tokenizer_overrides(), _gguf_metadata_memo():
++                        read_every_gguf_part()
+                         loaded = fn(*args, **kwargs)
+                     flush_gguf_dense_notes()
+                 except Exception as error:
+@@ -4458,6 +4459,11 @@ def _split_aware_gguf_metadata():
+             return metadata, names
+         if len(paths) < 2 or paths[0] != os.fspath(gguf_path):
+             return metadata, names
++        # Only native config builders consume these names. The fallback reopens
++        # the file with gguf.GGUFReader, which now sees every shard itself.
++        archs = getattr(package, "GGUF_CONFIG_ARCHS", None)
++        if archs is not None and metadata.get("general.architecture") not in archs:
++            return metadata, names
+         seen = set(names)
+         extra = [
+             entry[0]
+@@ -6611,6 +6617,44 @@ def gguf_packed_load(gguf_path = None):
+         yield
+ 
+ 
++def read_every_gguf_part():
++    """A dense load of a split GGUF reads all parts. transformers' own readers stop at the first one, which
++    llama.cpp's --no-tensor-first-split leaves without a tensor. Acts only within `_scanning_gguf_splits`."""
++    try:
++        import transformers.quantizers.quantizer_gguf as quantizer_module
++        from transformers.integrations.gguf.reader import GgufHeader  # noqa: F401
++
++        quantizer_cls = quantizer_module.GgufHfQuantizer
++        read_header, get_state_dict = quantizer_cls.read_header, quantizer_cls.get_state_dict
++    except Exception:
++        return  # an older transformers has the legacy reader alone (gguf_fast_metadata.py)
++    # Already here, or a packed load is open, whose own patches read all parts: theirs are taken back later.
++    if read_header.__module__ != quantizer_module.__name__:
++        return
++
++    @functools.wraps(read_header)
++    def read_every_header(self, gguf_file):
++        dense = self.quantization_config.dequantize
++        result = read_header(self, gguf_file)
++        if dense and _SCAN_GGUF_SPLITS.get() and getattr(self, "header", None) is not None:
++            if len(gguf_split_paths(gguf_file)) > 1:
++                self.header, self._unsloth_part_owner = _merged_header(gguf_file)
++        return result
++
++    @functools.wraps(get_state_dict)
++    def read_every_tensor(self, checkpoint_file, model):
++        owners = getattr(self, "_unsloth_part_owner", None)
++        if owners and getattr(self, "supported", False):
++            return _split_state_dict(owners, self.header)
++        return get_state_dict(self, checkpoint_file, model)
++
++    for wrapper in (read_every_header, read_every_tensor):
++        wrapper.__module__ = __name__
++    quantizer_cls.read_header = read_every_header
++    quantizer_cls.get_state_dict = read_every_tensor
++    _split_aware_gguf_metadata()
++
++
+ @_shared_patches
+ @contextlib.contextmanager
+ def _gguf_packed_patches():
