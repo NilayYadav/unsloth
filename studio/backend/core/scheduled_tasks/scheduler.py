@@ -317,7 +317,10 @@ def _connection_reads_pictures(config: dict, model: str) -> bool:
     return inputs is None or "image" in inputs
 
 
+# Studio stores Max separately from a finite limit so it follows the loaded window.
+_MAX_TOKENS_AUTO = 2**31 - 1
 _CHAT_SAMPLING_FIELDS = {
+    "maxTokens": "max_tokens",
     "temperature": "temperature",
     "topP": "top_p",
     "topK": "top_k",
@@ -333,6 +336,13 @@ def _chat_setting_readable(key: str, value: Any) -> bool:
         return isinstance(value, str)
     if key not in _CHAT_SAMPLING_FIELDS:
         return False
+    if key == "maxTokens":
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and 0 < value <= _MAX_TOKENS_AUTO
+            and int(value) == value
+        )
     if key == "seed":
         return value is None or (isinstance(value, int) and not isinstance(value, bool))
     return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -357,6 +367,19 @@ def _remembered_model_entry(by_model: Any, model: Optional[str]) -> Any:
     return by_model.get(_without_quant(model))
 
 
+def _chat_owns_max_tokens(compare: Any) -> bool:
+    # Only Compare pins a separate limit to a chat. Mirror adoptChatMaxTokens.
+    if not isinstance(compare, dict):
+        return False
+    changed = compare.get("changed", [])
+    recommended = compare.get("recommended", [])
+    return (
+        isinstance(changed, list)
+        and isinstance(recommended, list)
+        and ("maxTokens" in changed or "maxTokens" not in recommended)
+    )
+
+
 def _chat_settings(task: dict, model: Optional[str]) -> dict:
     from storage import studio_db
 
@@ -371,7 +394,12 @@ def _chat_settings(task: dict, model: Optional[str]) -> dict:
         sources[0] = {key: sources[0].get(key) for key in ("systemPrompt", "systemVariables")}
         entry = _remembered_model_entry(saved.get("inferenceParamsByModel"), model)
         sources.append(entry if isinstance(entry, dict) else {})
-    sources.append(thread.get("settings") if isinstance(thread.get("settings"), dict) else {})
+    scoped = thread.get("settings")
+    if isinstance(scoped, dict):
+        scoped = scoped.copy()
+        if not _chat_owns_max_tokens(scoped.get("compare")):
+            scoped.pop("maxTokens", None)
+        sources.append(scoped)
     settings: dict = {}
     for source in sources:
         settings.update(
@@ -384,7 +412,9 @@ def _chat_sampling(settings: dict) -> dict:
     return {
         field: settings[key]
         for key, field in _CHAT_SAMPLING_FIELDS.items()
-        if key != "seed" and settings.get(key) is not None
+        if key != "seed"
+        and settings.get(key) is not None
+        and not (key == "maxTokens" and settings[key] == _MAX_TOKENS_AUTO)
     }
 
 

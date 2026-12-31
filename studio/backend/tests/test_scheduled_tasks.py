@@ -4566,6 +4566,56 @@ def test_a_run_in_a_chat_samples_with_that_chats_settings(monkeypatch):
     assert payload.seed is None and payload._scheduled_seed == 7
 
 
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [
+        (128.0, 128),
+        (64, 64),
+        (2**31 - 1, None),
+        (None, None),
+        (0, None),
+        (-1, None),
+        (True, None),
+        (3.5, None),
+        ("128", None),
+    ],
+)
+def test_a_scheduled_reply_uses_the_models_saved_output_limit(monkeypatch, limit, expected):
+    _chat_snapshot({})
+    studio_db.upsert_chat_settings_merge(
+        {
+            "inferenceParams": {"maxTokens": 40960},
+            "inferenceParamsByModel": {"m": {"temperature": 0.2, "maxTokens": limit}},
+        }
+    )
+    monkeypatch.setattr(inference_routes, "_loaded_slot_ident", lambda: "m")
+    producer = FakeProducer(completion("Done."))
+
+    generate(monkeypatch, producer, task = make_task(threadId = "chat-1"))
+
+    assert producer.payload.temperature == 0.2
+    assert producer.payload.max_tokens == expected
+    assert ("max_tokens" in producer.payload.model_fields_set) == (expected is not None)
+
+
+@pytest.mark.parametrize(
+    ("scoped", "expected"),
+    [
+        ({"maxTokens": 64}, 128),
+        ({"maxTokens": 64, "compare": {"changed": ["maxTokens"]}}, 64),
+        ({"maxTokens": 64, "compare": {"recommended": ["maxTokens"]}}, 128),
+        ({"maxTokens": 2**31 - 1, "compare": {"changed": ["maxTokens"]}}, None),
+    ],
+)
+def test_a_scheduled_reply_only_uses_a_thread_limit_held_by_compare(scoped, expected):
+    _chat_snapshot(scoped)
+    studio_db.upsert_chat_settings_merge(
+        {"rememberParamsPerModel": False, "inferenceParams": {"maxTokens": 128}}
+    )
+    settings = scheduler_module._chat_settings(make_task(threadId = "chat-1"), "m")
+    assert scheduler_module._chat_sampling(settings).get("max_tokens") == expected
+
+
 def test_a_run_in_a_chat_samples_with_what_chat_remembers_for_the_model(monkeypatch):
     _chat_snapshot({"topP": 0.5, "seed": None})
     studio_db.upsert_chat_settings_merge(
@@ -4718,13 +4768,20 @@ def test_a_run_in_a_chat_samples_with_the_shared_settings_when_not_remembered_pe
 ):
     _chat_snapshot({})
     studio_db.upsert_chat_settings_merge(
-        {"rememberParamsPerModel": False, "inferenceParams": {"temperature": 0.2, "topK": 5.0}}
+        {
+            "rememberParamsPerModel": False,
+            "inferenceParams": {"temperature": 0.2, "topK": 5.0, "maxTokens": 256},
+        }
     )
     producer = FakeProducer(completion("Done."))
 
     generate(monkeypatch, producer, task = make_task(threadId = "chat-1"))
 
     assert (producer.payload.temperature, producer.payload.top_k) == (0.2, 5)
+    assert producer.payload.max_tokens == 256
+
+    generate(monkeypatch, producer, task = make_task(id = "task-2"))
+    assert "max_tokens" not in producer.payload.model_fields_set
 
 
 def test_runs_with_no_saved_sampling_leave_it_to_the_model(monkeypatch):
@@ -4738,7 +4795,7 @@ def test_runs_with_no_saved_sampling_leave_it_to_the_model(monkeypatch):
 
         generate(monkeypatch, producer, task = task)
 
-        sampling = {"temperature", "top_p", "top_k", "min_p", "repetition_penalty", "seed"}
+        sampling = {"temperature", "top_p", "top_k", "min_p", "repetition_penalty", "seed", "max_tokens"}
         assert sampling.isdisjoint(producer.payload.model_fields_set)
     assert producer.payload.messages[0].content.startswith("Always answer in Spanish.")
     generate(monkeypatch, producer, task = make_task(id = "task-3"))
