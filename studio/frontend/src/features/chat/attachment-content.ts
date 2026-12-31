@@ -113,6 +113,7 @@ const AUDIO_EXTENSION_MIMES: Record<string, string> = {
 // For where DOM globals are missing.
 const TEXT_NODE = 3;
 const ELEMENT_NODE = 1;
+const HTML_HIDDEN_IGNORED = new Set("body colgroup head html optgroup rb rp rt rtc".split(" "));
 const HTML_BLOCK_TAGS = new Set([
   "address",
   "article",
@@ -1291,6 +1292,13 @@ function strictDecode(
 
 export function extractHtmlAttachmentText(html: string): string {
   const doc = new DOMParser().parseFromString(html, "text/html");
+  // Match indexed HTML before counting list items or laying out table cells.
+  for (const el of doc.querySelectorAll("[hidden]")) {
+    if (HTML_HIDDEN_IGNORED.has(el.tagName.toLowerCase())) continue;
+    if (el.getAttribute("hidden")?.toLowerCase() === "until-found") continue;
+    if (el.getAttribute("role")?.toLowerCase().split(/\s+/).includes("tabpanel")) continue;
+    el.remove();
+  }
   for (const el of doc.querySelectorAll("script, style, noscript, template")) {
     el.remove();
   }

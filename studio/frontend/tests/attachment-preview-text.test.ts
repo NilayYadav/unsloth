@@ -39,6 +39,7 @@ type StubNode = {
   nodeType: number;
   nodeValue?: string;
   tagName?: string;
+  getAttribute?: (name: string) => string | null;
   childNodes: StubNode[];
   parent?: StubNode;
   remove?: () => void;
@@ -77,7 +78,8 @@ async function withStubDom<T>(
         querySelectorAll: (selector: string) => {
           const tags = new Set(selector.split(",").map((part) => part.trim()));
           return descendants(body).filter(
-            (node) => node.tagName && tags.has(node.tagName),
+            (node) => node.tagName && (tags.has(node.tagName) ||
+              (tags.has("[hidden]") && node.getAttribute?.("hidden") != null)),
           );
         },
       };
@@ -263,6 +265,43 @@ test("readAttachmentText previews an html file as its markup", async () => {
     text: markup,
     truncated: false,
   });
+});
+
+const hiddenElement = (node: StubNode, value = "", role = "") => ({
+  ...node,
+  getAttribute: (name: string) => name === "hidden" ? value : name === "role" ? role : null,
+});
+
+test("an attached HTML schedule includes only the selected events", async () => {
+  const schedule = (first: boolean) => withStubDom(
+    () => {
+      const morning = element("li", textNode("Bird Walk"));
+      const evening = element("li", textNode("Stargazing"));
+      return element(
+        "body",
+        element("ul", first ? morning : hiddenElement(morning), first ? hiddenElement(evening) : evening),
+        hiddenElement(element("section", element("p", textNode("Cancelled"))), "hidden"),
+        element("p", textNode("Meet at reception")),
+      );
+    },
+    () => extractHtmlAttachmentText("<html/>"),
+  );
+  assert.equal(await schedule(true), "Bird Walk\n\nMeet at reception");
+  assert.equal(await schedule(false), "Stargazing\n\nMeet at reception");
+});
+
+test("HTML extraction keeps searchable hidden content and skips a panel inside a hidden section", async () => {
+  const extracted = await withStubDom(
+    () => element(
+      "body",
+      hiddenElement(element("p", textNode("Searchable")), "Until-Found"),
+      hiddenElement(element("p", textNode("Second tab")), "", "region TabPanel"),
+      hiddenElement(element("div", hiddenElement(element("p", textNode("Old tab")), "", "tabpanel"))),
+      hiddenElement(element("p", textNode("Dialog")), "", "dialog"),
+    ),
+    () => extractHtmlAttachmentText("<html/>"),
+  );
+  assert.equal(extracted, "Searchable\n\nSecond tab");
 });
 
 test("extractHtmlAttachmentText keeps the line structure of the page", async () => {
