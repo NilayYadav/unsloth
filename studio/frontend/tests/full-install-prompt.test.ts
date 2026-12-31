@@ -33,6 +33,30 @@ test("the button is offered only where this window can add PyTorch", () => {
   closeFullInstall();
 });
 
+test("where only training is blocked, the button is for media and its window stays open", () => {
+  useFullInstallPrompt.setState({ offerable: false, offerableForMedia: true, open: false });
+  assert.equal(upgradeAction(), undefined);
+  upgradeAction(undefined, false)?.onClick();
+  const { open, forTraining } = useFullInstallPrompt.getState();
+  assert.deepEqual({ open, forTraining }, { open: true, forTraining: false });
+  useFullInstallPrompt.setState({ offerableForMedia: false });
+  closeFullInstall();
+});
+
+test("only a question about training stops at what blocks training alone", () => {
+  const asks: [Parameters<typeof openFullInstall>, boolean][] = [
+    [["/studio"], true],
+    [["/images", {}], false],
+    [["/video", undefined, false], false],
+    [["/video"], true],
+  ];
+  for (const [args, forTraining] of asks) {
+    openFullInstall(...args);
+    assert.equal(useFullInstallPrompt.getState().forTraining, forTraining);
+  }
+  closeFullInstall();
+});
+
 test("every refusal the server has for a missing PyTorch is recognised", () => {
   const python = readFileSync(
     new URL("../../backend/core/inference/torch_free.py", import.meta.url),
@@ -53,7 +77,7 @@ test("an error toast about a missing PyTorch brings the button, others stay as t
   const toast = readSrc("lib/toast.ts");
   assert.match(
     toast,
-    /!options\?\.action && \[message, options\?\.description\]\.some\(saysPyTorchIsMissing\)\s*\? \{ \.\.\.options, action: upgradeAction\(\) \}\s*: options,/,
+    /!options\?\.action && \[message, options\?\.description\]\.some\(saysPyTorchIsMissing\)\s*\? \{ \.\.\.options, action: upgradeAction\(undefined, false\) \}\s*: options,/,
   );
 });
 
