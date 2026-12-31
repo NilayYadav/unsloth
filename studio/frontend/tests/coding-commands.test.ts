@@ -517,6 +517,19 @@ for (const key of ["Enter", "Tab"]) {
   });
 }
 
+test("a message over the size limit is refused in plain words before it is sent", async () => {
+  const h = harness();
+  await h.start();
+  const long = "é".repeat(32_769);
+  await runRuntime.submitCodingDraft(h.run, long);
+  assert.match(h.run.getSnapshot().error ?? "", /longer than 64 KB/);
+  assert.equal(h.run.getSnapshot().rejectedSubmission?.text, long);
+  assert.deepEqual(h.prompts, []);
+  await runRuntime.submitCodingDraft(h.run, long.slice(1));
+  assert.equal(h.prompts.length, 1);
+  h.run.detach();
+});
+
 test("failed native discovery cannot replace a typed /plan with a description match", async () => {
   const h = harness();
   await h.start();

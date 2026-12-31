@@ -19,6 +19,8 @@ import {
   transcriptWindow,
 } from "./transcript-model.ts";
 
+const MAX_PROMPT_BYTES = 65_536;
+
 /** Consume only the submitted draft before yielding. Slash commands leave
  * images attached for the next prompt, including when sent from the busy toolbar. */
 export async function submitCodingDraft(
@@ -29,6 +31,11 @@ export async function submitCodingDraft(
   if (command) draft?.syncText("");
   else draft?.clear();
   try {
+    if (!command && new TextEncoder().encode(text).length > MAX_PROMPT_BYTES) {
+      throw new Error(
+        "This message is longer than 64 KB. Save the long part as a file in the project and mention it with @.",
+      );
+    }
     if (command && LOCAL_COMMANDS.some((local) => local.name === command.name)) {
       if (!run.getSnapshot().commands && !(await run.discoverCommands())) {
         throw new Error("Could not confirm the available commands.");
