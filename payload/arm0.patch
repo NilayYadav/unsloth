@@ -1,0 +1,897 @@
+diff --git a/tests/_cp_tp_rl_runs.py b/tests/_cp_tp_rl_runs.py
+index 210fa37e0d03ce596cbe6927c2cd8ba311378c76..ee3dc95f4771b1cfd778d0792c0f52d9e95f6d83 100644
+--- a/tests/_cp_tp_rl_runs.py
++++ b/tests/_cp_tp_rl_runs.py
+@@ -145,11 +145,12 @@ def same_adapter(tmp, world, near_zero):
+     from safetensors.torch import load_file
+ 
+     want, got = (
+-        load_file(str(tmp / f"adapter_{n}" / "adapter_model.safetensors")) for n in (1, world)
++        {k: v for f in (tmp / f"adapter_{n}").glob("*.safetensors") for k, v in load_file(str(f)).items()}
++        for n in (1, world)
+     )
+     assert want and set(got) == set(want), set(got) ^ set(want)
+     for key, value in got.items():
+-        assert value.shape == want[key].shape and value.any(), (key, value.shape, want[key].shape)
++        assert value.shape == want[key].shape and (value.any() or not want[key].any()), (key, value.shape, want[key].shape)
+         if near_zero:
+             assert float((value - want[key]).norm() / want[key].norm()) < 5e-2, key
+         else:
+@@ -199,7 +200,8 @@ def check(reference, kind, arch, world, layout, cp, tp, dp, **run):
+     assert max(one["seen"]) > 0 and one["cp_group"] is None and one["exchanges"] == 0
+     alone, split = COMPILED.get(arch, (LAYERS, LAYERS))
+     if arch in _MOE:
+-        assert one["ran"]["expert_lora"] != bool(run.get("attention_only")), one["ran"]
++        lora_on_experts = not run.get("attention_only") and not run.get("full")
++        assert one["ran"]["expert_lora"] == lora_on_experts, one["ran"]
+     if compiled and alone is not None:
+         _, single = reference(kind, arch, rows, compile = True, **alone_run)
+         assert single["blocks_compiled"] == alone and single["compile"]["unique_graphs"] > 0
+@@ -375,6 +377,35 @@ def check_unless_refused(reference, kind, arch, world, layout, dp, needs, **run)
+     check(reference, kind, arch, world, layout, 2, 1, dp, **run)
+ 
+ 
++def check_pp_run(reference, arch, kind, axes, world, replicas, **run):
++    """Two stages with replicas (or expert parallel over them) against one process, saved adapter included."""
++    run = dict(run, gc = "unsloth", save = True)
++    # The router loss is a mean per replica: one process takes each replica's rows as a micro-batch.
++    alone, rows = run, 4
++    if replicas > 1 and kind == "grpo":
++        rows = 4 * replicas
++    elif replicas > 1:
++        alone = dict(run, args = dict(run["args"], gradient_accumulation_steps = replicas))
++    tmp, one = reference(kind, arch, rows, **alone)
++    ranks = run_worker(tmp, kind, 4, arch, world, axes, **run)
++    whole, owned = dict(ranks[-1], grads = {}, state = {}), {0: set(), 1: set()}
++    for res in ranks:
++        stage = int("stage 1" in res["stage"])
++        assert f"stage {stage}" in res["stage"] and res["is_ep"] == ("ep=" in axes), res["stage"]
++        assert res["ran"] == one["ran"] and res["ran"]["expert_lora"] != bool(run.get("full")), (res["ran"], one["ran"])
++        owned[stage] |= set(res["grads"])
++        for name, grad in res["grads"].items():
++            if name in whole["grads"]:
++                torch.testing.assert_close(grad, whole["grads"][name], rtol = 1e-4, atol = 1e-7)
++            whole["grads"][name], whole["state"][name] = grad, res["state"][name]
++        assert res["losses"] == pytest.approx(whole["losses"], rel = 1e-6, abs = 1e-7)
++        assert res["norms"][0] == pytest.approx(one["norms"][0], rel = 1e-3), res["stage"]
++    assert owned[0] and owned[1] and not owned[0] & owned[1], "both stages train their own layers"
++    close(whole, one, (axes, arch, kind), near_zero = arch == "deepseek_v41")
++    same_adapter(tmp, world, near_zero = arch == "deepseek_v41")
++
++
++# cp with replicas (dp), with expert parallel over the cp ranks, and with both.
+ LAYOUTS = {
+     "dp2_cp2": ("dp=2,cp=2", 4, 2),
+     "dp2_ep2_cp2": ("ep=2,cp=2", 4, 2),
+diff --git a/tests/_cp_tp_rl_worker.py b/tests/_cp_tp_rl_worker.py
+index fc9b5be454e6d7ff57cedf61397e69d2fab04358..9d8ba1575f8e1983f6bb9722a3d6d5700827b5fd 100644
+--- a/tests/_cp_tp_rl_worker.py
++++ b/tests/_cp_tp_rl_worker.py
+@@ -255,6 +255,16 @@ if not compiled:  # A counter in a compiled layer adds a guard.
+ 
+         setattr(module, name, counted_mixer)
+ grpo = kind in ("grpo", "server")
++
++
++def trl_classes(name):
++    """(config, trainer): TRL 1.x keeps KTO and ORPO in trl.experimental."""
++    import trl
++    if not hasattr(trl, f"{name}Trainer"):
++        trl = importlib.import_module(f"trl.experimental.{name.lower()}")
++    return getattr(trl, f"{name}Config"), getattr(trl, f"{name}Trainer")
++
++
+ if kind == "sft":
+     from trl import SFTConfig, SFTTrainer
+     class Trainer(SFTTrainer):
+@@ -275,9 +285,30 @@ if kind == "sft":
+         ),
+         processing_class = tok,
+     )
+-elif kind == "dpo":
+-    from trl import DPOConfig, DPOTrainer
++elif kind == "kto":
++    KTOConfig, KTOTrainer = trl_classes("KTO")
++    # Rows by length: KTO's own sampler would differ between one process and replicas.
++    rows = [
++        {
++            "prompt": " ".join(f"w{100 + 7 * k + j}" for j in range(3 + k % 4)),
++            "completion": " " + " ".join(f"w{200 + 5 * k + j}" for j in range(4 + k % 5)),
++            "label": k % 2 == 0,
++        }
++        for k in range(16)
++    ]
+ 
++    class Trainer(KTOTrainer):
++        def _get_train_sampler(self, *args, **kwargs):
++            return torch.utils.data.SequentialSampler(self.train_dataset)
++
++    trainer = Trainer(
++        model = model,
++        args = KTOConfig(**common, max_length = 64),
++        train_dataset = Dataset.from_list(rows),
++        processing_class = tok,
++    )
++elif kind in ("dpo", "orpo"):
++    DPOConfig, DPOTrainer = trl_classes(kind.upper())
+     rows = [
+         {
+             "prompt": " ".join(f"w{100 + 7 * k + j}" for j in range(3 + k % 4)),
+@@ -293,7 +324,7 @@ elif kind == "dpo":
+ 
+     trainer = Trainer(
+         model = model,
+-        ref_model = None,
++        **({"ref_model": None} if kind == "dpo" else {}),
+         args = DPOConfig(**common, beta = 0.5, max_length = 64),
+         train_dataset = Dataset.from_list(rows),
+         processing_class = tok,
+diff --git a/tests/test_xcomp_mm_qwen4_exp_dpo_gloo.py b/tests/test_xcomp_mm_qwen4_exp_dpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1f717a4a9e8bc82e9ed9500eab0fbaea1df2abc
+--- /dev/null
++++ b/tests/test_xcomp_mm_qwen4_exp_dpo_gloo.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++@pytest.mark.parametrize("nth", range(8))
++@pytest.mark.parametrize("run", ["block-qlora", "block-qlora-router_loss"])
++def test_p(reference, run, nth):
++    pytest.importorskip("bitsandbytes")
++    _, needs = needs_transformers('mm:qwen4_exp')
++    check_unless_refused(reference, "dpo", 'mm:qwen4_exp', 2, "cp=2", 1, needs, **DEFAULTS[run])
+diff --git a/tests/test_xcomp_mm_qwen4_moe_dpo_gloo.py b/tests/test_xcomp_mm_qwen4_moe_dpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7de7b59204d2139c08b2632431614752f14d43a9
+--- /dev/null
++++ b/tests/test_xcomp_mm_qwen4_moe_dpo_gloo.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++@pytest.mark.parametrize("nth", range(8))
++@pytest.mark.parametrize("run", ["block-qlora", "block-qlora-router_loss"])
++def test_p(reference, run, nth):
++    pytest.importorskip("bitsandbytes")
++    _, needs = needs_transformers('mm:qwen4_moe')
++    check_unless_refused(reference, "dpo", 'mm:qwen4_moe', 2, "cp=2", 1, needs, **DEFAULTS[run])
+diff --git a/tests/test_xfull_Qwen3Moe_dpo_gloo.py b/tests/test_xfull_Qwen3Moe_dpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bb574195e784d5b14d614754a3d1a40f525f6c9
+--- /dev/null
++++ b/tests/test_xfull_Qwen3Moe_dpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'Qwen3Moe', 'dpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_Qwen3Moe_grpo_gloo.py b/tests/test_xfull_Qwen3Moe_grpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..529ccce00117d7b776bad96c3d8de1ac487c68bd
+--- /dev/null
++++ b/tests/test_xfull_Qwen3Moe_grpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'Qwen3Moe', 'grpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_Qwen3Moe_sft_gloo.py b/tests/test_xfull_Qwen3Moe_sft_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4134689f9643ab239618eb67eab79c29da922d7
+--- /dev/null
++++ b/tests/test_xfull_Qwen3Moe_sft_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'Qwen3Moe', 'sft'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_deepseek_v41_dpo_gloo.py b/tests/test_xfull_deepseek_v41_dpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8d8c610d59644b9b5b1212fa12b822a29400c05
+--- /dev/null
++++ b/tests/test_xfull_deepseek_v41_dpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'deepseek_v41', 'dpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_deepseek_v41_grpo_gloo.py b/tests/test_xfull_deepseek_v41_grpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..504d4fa25641f12a367253b771abad678fde621e
+--- /dev/null
++++ b/tests/test_xfull_deepseek_v41_grpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'deepseek_v41', 'grpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_deepseek_v41_sft_gloo.py b/tests/test_xfull_deepseek_v41_sft_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0c422b30666d670b94c18581c722c1c4b6846ce
+--- /dev/null
++++ b/tests/test_xfull_deepseek_v41_sft_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'deepseek_v41', 'sft'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_gemma4_moe_dpo_gloo.py b/tests/test_xfull_mm_gemma4_moe_dpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b94e79fba1c28efee5f40deec4f1dd209f2e221
+--- /dev/null
++++ b/tests/test_xfull_mm_gemma4_moe_dpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:gemma4_moe', 'dpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_gemma4_moe_grpo_gloo.py b/tests/test_xfull_mm_gemma4_moe_grpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..876eecaa80f24e186e2b69b2df8e8ca10f0f98c3
+--- /dev/null
++++ b/tests/test_xfull_mm_gemma4_moe_grpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:gemma4_moe', 'grpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_gemma4_moe_sft_gloo.py b/tests/test_xfull_mm_gemma4_moe_sft_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2082ec1e9a7374a24a68254de2d5dfb683a5210
+--- /dev/null
++++ b/tests/test_xfull_mm_gemma4_moe_sft_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:gemma4_moe', 'sft'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_qwen3_5_moe_dpo_gloo.py b/tests/test_xfull_mm_qwen3_5_moe_dpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc7263fe808d9a63b2e88f194edc853f0f83f328
+--- /dev/null
++++ b/tests/test_xfull_mm_qwen3_5_moe_dpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:qwen3_5_moe', 'dpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_qwen3_5_moe_grpo_gloo.py b/tests/test_xfull_mm_qwen3_5_moe_grpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..92454ed9bd784c1c709d016d3a79bff5200280f2
+--- /dev/null
++++ b/tests/test_xfull_mm_qwen3_5_moe_grpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:qwen3_5_moe', 'grpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_qwen3_5_moe_sft_gloo.py b/tests/test_xfull_mm_qwen3_5_moe_sft_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4a1dfb36109fb0cada1f476e05a5313cfb46357
+--- /dev/null
++++ b/tests/test_xfull_mm_qwen3_5_moe_sft_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:qwen3_5_moe', 'sft'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_qwen4_exp_dpo_gloo.py b/tests/test_xfull_mm_qwen4_exp_dpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac082a20f1b511c933c912cf9f5badcbf05ce2e8
+--- /dev/null
++++ b/tests/test_xfull_mm_qwen4_exp_dpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:qwen4_exp', 'dpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_qwen4_exp_grpo_gloo.py b/tests/test_xfull_mm_qwen4_exp_grpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c187a282313c10ce858d18b2d670d355e8046b6
+--- /dev/null
++++ b/tests/test_xfull_mm_qwen4_exp_grpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:qwen4_exp', 'grpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_qwen4_exp_sft_gloo.py b/tests/test_xfull_mm_qwen4_exp_sft_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b561ca4fddec16d3dcb6956db6924be7aefded6
+--- /dev/null
++++ b/tests/test_xfull_mm_qwen4_exp_sft_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:qwen4_exp', 'sft'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_qwen4_moe_dpo_gloo.py b/tests/test_xfull_mm_qwen4_moe_dpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..357f0fea039a5f9595f7cbed761d194f279906c3
+--- /dev/null
++++ b/tests/test_xfull_mm_qwen4_moe_dpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:qwen4_moe', 'dpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_qwen4_moe_grpo_gloo.py b/tests/test_xfull_mm_qwen4_moe_grpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9de5a7b43e58a25c5095f0290c4407f1414dacd
+--- /dev/null
++++ b/tests/test_xfull_mm_qwen4_moe_grpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:qwen4_moe', 'grpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_mm_qwen4_moe_sft_gloo.py b/tests/test_xfull_mm_qwen4_moe_sft_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bfdcd7bcce045c88aae89afa6591f8ec95c6ead
+--- /dev/null
++++ b/tests/test_xfull_mm_qwen4_moe_sft_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'mm:qwen4_moe', 'sft'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_nemochonk_dpo_gloo.py b/tests/test_xfull_nemochonk_dpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b39e2714f9067d905ecf49fcfb72faa54556ce5
+--- /dev/null
++++ b/tests/test_xfull_nemochonk_dpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'nemochonk', 'dpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_nemochonk_grpo_gloo.py b/tests/test_xfull_nemochonk_grpo_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d643830d6a592eeab2aeecb2e60b671d03753e9
+--- /dev/null
++++ b/tests/test_xfull_nemochonk_grpo_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'nemochonk', 'grpo'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/tests/test_xfull_nemochonk_sft_gloo.py b/tests/test_xfull_nemochonk_sft_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..26bd5c0948f04aacc2f0720fd68a408599bbe6cc
+--- /dev/null
++++ b/tests/test_xfull_nemochonk_sft_gloo.py
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import pytest
++from tests._cp_tp_rl_runs import DEFAULTS, _ROUTER_LOSS, check_pp_run, check_unless_refused, needs_transformers, reference  # noqa
++pytestmark = pytest.mark.timeout(900)
++ARCH, KIND = 'nemochonk', 'sft'
++@pytest.mark.parametrize("layout", ["pp2", "cp2-eager", "cp2-block"])
++@pytest.mark.parametrize("aux", [True, False], ids = ["aux", "plain"])
++def test_p(reference, aux, layout):
++    _, needs = needs_transformers(ARCH)
++    trl = pytest.importorskip("trl")
++    if ARCH == "deepseek_v41" and layout == "pp2": pytest.skip("refused")
++    if aux and (ARCH not in _ROUTER_LOSS or KIND == "grpo"): pytest.skip("no router loss")
++    if KIND == "grpo" and not hasattr(trl.GRPOTrainer, "_generate_single_turn"): pytest.skip("the worker records the rollouts of a newer TRL")
++    args = dict(router_aux_loss_coef = 0.5) if aux else {}
++    if KIND == "dpo" and "precompute_ref_log_probs" in trl.DPOConfig.__dataclass_fields__: args["precompute_ref_log_probs"] = True
++    run = dict(full = True, args = args)
++    if layout == "pp2": check_pp_run(reference, ARCH, KIND, "pp=2", 2, 1, **run)
++    else: check_unless_refused(reference, KIND, ARCH, 2, "cp=2", 1, needs, compile = "block" in layout, gc = "unsloth", save = True, **run)
+diff --git a/unsloth/models/pp_env.py b/unsloth/models/pp_env.py
+index 69acbdb4e6d5345b56a729855c07bfdb541b85ce..e689b24d5bd525177f856d2e1f88bfab5fe6f818 100644
+--- a/unsloth/models/pp_env.py
++++ b/unsloth/models/pp_env.py
+@@ -970,7 +970,7 @@ def _refuse_uncarried_router_aux_at_init(trainer_cls, args, model):
+     """TRL >= 1.x sets the router aux loss later in __init__, so the stage forward re-checks."""
+     if not isinstance(model, nn.Module):
+         return
+-    from ..parallel_capabilities import _trainer_kind
++    from ..parallel_capabilities import RL_TRAINERS, _trainer_kind
+     from .pp_native import (
+         _router_aux_coef_of,
+         _text_config,
+@@ -988,7 +988,7 @@ def _refuse_uncarried_router_aux_at_init(trainer_cls, args, model):
+     on = bool(getattr(text, "output_router_logits", False))
+     trl = (
+         args is not None
+-        and _trainer_kind(trainer_cls) in ("sft", "dpo", "grpo", "other_rl")
++        and _trainer_kind(trainer_cls) in ("sft", *RL_TRAINERS)
+         and hasattr(args, "router_aux_loss_coef")
+         and hasattr(text, "router_aux_loss_coef")
+     )
+@@ -1014,7 +1014,7 @@ def _refuse_uncarried_router_aux_at_init(trainer_cls, args, model):
+ 
+ def _router_aux_coef_at_init(trainer_cls, args, model):
+     """TRL rewrites the router aux config in its __init__, after this check, from args.router_aux_loss_coef."""
+-    from ..parallel_capabilities import _trainer_kind
++    from ..parallel_capabilities import RL_TRAINERS, _trainer_kind
+     from .pp_native import _PP_MOE_AUX_FAMILIES
+ 
+     if not isinstance(model, nn.Module):
+@@ -1027,7 +1027,7 @@ def _router_aux_coef_at_init(trainer_cls, args, model):
+     coef = getattr(owner, "router_aux_loss_coef", getattr(text, "router_aux_loss_coef", 0)) or 0
+     on = bool(getattr(text, "output_router_logits", False))
+     if (
+-        _trainer_kind(trainer_cls) in ("sft", "dpo", "grpo", "other_rl")
++        _trainer_kind(trainer_cls) in ("sft", *RL_TRAINERS)
+         and args is not None
+         and hasattr(args, "router_aux_loss_coef")
+         and hasattr(text, "router_aux_loss_coef")
+diff --git a/unsloth/parallel_capabilities.py b/unsloth/parallel_capabilities.py
+index dd0095d58fb5583c19d65e3fe92c5eda75553a34..93c11adaa6c8c0782592ab81d73b236cc4393840 100644
+--- a/unsloth/parallel_capabilities.py
++++ b/unsloth/parallel_capabilities.py
+@@ -34,7 +34,7 @@ __all__ = [
+ 
+ @dataclasses.dataclass(frozen = True)
+ class Query:
+-    trainer: str = "trainer"  # trainer, sft, dpo, grpo, other_rl, other
++    trainer: str = "trainer"  # trainer, sft, dpo, grpo, kto, orpo, other_rl, other
+     family: str = ""  # config.model_type
+     hybrid: bool = False  # linear attention / state space layers beside attention
+     multimodal: bool = False
+@@ -94,8 +94,19 @@ class Rule:
+     alternative: str
+ 
+ 
++RL_TRAINERS = ("dpo", "grpo", "kto", "orpo", "other_rl")
++
++
+ def _rl(q):
+-    return q.trainer in ("dpo", "grpo", "other_rl")
++    return q.trainer in RL_TRAINERS
++
++
++def _meets(query: Query, field: str, values) -> bool:
++    """A cell for "other_rl" covers KTO and ORPO too."""
++    value = getattr(query, field)
++    return value in values or (
++        field == "trainer" and value in ("kto", "orpo") and "other_rl" in values
++    )
+ 
+ 
+ def _vllm_tp_shared(q):
+@@ -740,7 +751,7 @@ class Cell:
+     def covers(self, query: Query) -> bool:
+         if self.min_torch is not None and tuple(query.torch) < self.min_torch:
+             return False
+-        return all(getattr(query, k) in v for k, v in self.match.items())
++        return all(_meets(query, k, v) for k, v in self.match.items())
+ 
+     def missing(self) -> list:
+         return [k for k in ("parity", "engagement", "compile") if not getattr(self, k)]
+@@ -2252,7 +2263,7 @@ _CP_MOE_DEFAULTS = (
+ _CP_MOE_ROUTER_LOSS = ("qwen3_moe", "qwen3_5_moe", "qwen4_moe", "qwen4_exp")
+ _CP_MOE_FAMILIES = (*_CP_MOE_ROUTER_LOSS, "gemma4", "nemochonk", "deepseek_v41")
+ # Compiled Qwen4 DPO hit CheckpointError under cp on one CPU setup: 4-bit DPO runs it eager only.
+-_CP_MOE_BLOCK_DPO = tuple(f for f in _CP_MOE_FAMILIES if not f.startswith("qwen4"))
++_CP_MOE_BLOCK_DPO = _CP_MOE_FAMILIES
+ _CP_MOE_CELLS = tuple(
+     Cell(
+         f"cp on MoE models, {'4-bit, ' if mode == 'qlora' else ''}{'/'.join(trainers)}{', packed rows' if packed else ''}"
+@@ -2358,7 +2369,7 @@ _CP_MOE_CELLS = tuple(
+         (
+             "qlora",
+             ("dpo",),
+-            ("qwen3_moe", "qwen3_5_moe"),
++            _CP_MOE_ROUTER_LOSS,
+             False,
+             True,
+             {"block": "*-block-qlora-router_loss"},
+@@ -2439,6 +2450,56 @@ _PP_MOE_CELLS = tuple(
+         ("qlora", ("dpo",), _CP_MOE_ROUTER_LOSS, True, "*-dpo-qlora-router_loss"),
+     )
+ )
++_PP_MOE_LAYOUT_CELLS = tuple(
++    Cell(
++        f"DRAFT {axis}",
++        {
++            **_MOE_COMMON,
++            **_MOE_MODES["pp"],
++            "trainer": ("sft", "dpo", "grpo", "kto", "orpo"),
++            "family": _CP_MOE_FAMILIES,
++            "multimodal": (False, True),
++            "mode": ("lora", "qlora"),
++            "expert_lora": (False, True),
++            "router_aux_loss": (False, True),
++            "memory": (*_WITH_UNSLOTH_GC, "unsloth_gc"),
++            "loss": ("standard", "fused_rl"),
++            "block_swap": (False,),
++            "compile": ("eager",),
++            "pp": (2,),
++            "dp": dp,
++            "ep": ep,
++        },
++        parity = "x",
++        engagement = "x",
++        compile = "eager: no compiled region",
++    )
++    for axis, dp, ep in (("pp", _ONE, _ONE), ("dp", (2,), _ONE), ("ep", (2,), (2,)))
++)
++_FULL_DRAFT = tuple(
++    Cell(
++        f"DRAFT full {axis} {compiled}",
++        {
++            **_MOE_COMMON,
++            **_MOE_MODES[axis],
++            "trainer": ("sft", "dpo", "grpo"),
++            "family": _CP_MOE_FAMILIES,
++            "multimodal": (False, True),
++            "mode": ("full",),
++            "expert_lora": (False, True),
++            "router_aux_loss": (False, True),
++            "memory": (*_WITH_UNSLOTH_GC, "unsloth_gc"),
++            "loss": ("standard", "fused_rl"),
++            "compile": (compiled,),
++            axis: (2,),
++            "dp": (1,),
++        },
++        parity = "x",
++        engagement = "x",
++        compile = "x",
++    )
++    for axis, compiled in (("pp", "eager"), ("cp", "eager"), ("cp", "block"))
++)
+ _PP_MOE_SHARED = "tests/test_moe_pp_composed_trainers_gloo.py::test_pp2_shared_with_tp_or_fsdp2_matches_one_process"
+ _PP_MOE_SHARED_CELLS = tuple(
+     Cell(
+@@ -2490,6 +2551,8 @@ CELLS = (
+     CELLS
+     + _CP_MOE_CELLS
+     + _CP_MOE_LAYOUT_CELLS
++    + _PP_MOE_LAYOUT_CELLS
++    + _FULL_DRAFT
+     + _PP_MOE_CELLS
+     + _PP_MOE_SHARED_CELLS
+     + _moe_cells()
+@@ -2659,7 +2722,7 @@ def cell_status(query: Query) -> tuple:
+     uncompiled = dataclasses.replace(query, compile = "eager")
+     for cell in CELLS:
+         if cell.min_torch is not None and all(
+-            getattr(query, k) in v for k, v in cell.match.items()
++            _meets(query, k, v) for k, v in cell.match.items()
+         ):
+             have, need = ".".join(map(str, query.torch)), ".".join(map(str, cell.min_torch))
+             eager = (
+@@ -2677,7 +2740,7 @@ def cell_status(query: Query) -> tuple:
+     for cell in CELLS:
+         if cell.missing():
+             continue
+-        off = {k: v for k, v in cell.match.items() if getattr(query, k) not in v}
++        off = {k: v for k, v in cell.match.items() if not _meets(query, k, v)}
+         if cell.min_torch is not None and tuple(query.torch) < cell.min_torch:
+             off["torch"] = (".".join(map(str, cell.min_torch)) + "+",)
+         rank = ("moe" in off, sum(k in layout for k in off), "family" in off, len(off))
+@@ -2861,13 +2924,13 @@ def _trainer_kind(trainer_cls) -> str:
+     for kind, markers in (
+         ("grpo", ("GRPOTrainer",)),
+         ("dpo", ("DPOTrainer",)),
++        ("kto", ("KTOTrainer",)),
++        ("orpo", ("ORPOTrainer",)),
+         ("sft", ("SFTTrainer",)),
+     ):
+         if any(n in markers or n == "Unsloth" + markers[0] for n in names):
+             return kind
+     rl = (
+-        "ORPOTrainer",
+-        "KTOTrainer",
+         "PPOTrainer",
+         "RLOOTrainer",
+         "CPOTrainer",
+@@ -3213,7 +3276,7 @@ def _aux_loss_on(model, args, trainer_kind) -> bool:
+     config = getattr(model, "config", None)
+     text = getattr(config, "text_config", None) or config
+     trl_args = (
+-        trainer_kind in ("sft", "dpo", "grpo", "other_rl")
++        trainer_kind in ("sft", *RL_TRAINERS)
+         and args is not None
+         and hasattr(args, "router_aux_loss_coef")
+     )
