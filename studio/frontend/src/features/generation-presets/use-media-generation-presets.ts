@@ -287,9 +287,16 @@ export function useMediaGenerationPresets<Params extends object>({
     }
     const timer = window.setTimeout(() => {
       queueWrite(() =>
-        saveMediaGenerationPresetSettings(kind, settings).catch(() => {
-          toast.error(`Could not save ${kind} presets`);
-        }),
+        saveMediaGenerationPresetSettings(kind, settings)
+          .then(({ saved }) => {
+            // A clean tab must not overwrite another tab's changes when it closes.
+            if (saved && latestSettingsRef.current === settings) {
+              latestSettingsRef.current = null;
+            }
+          })
+          .catch(() => {
+            toast.error(`Could not save ${kind} presets`);
+          }),
       );
     }, 400);
     return () => window.clearTimeout(timer);
