@@ -65,7 +65,8 @@ fn commit_and_amend_record_every_change_in_the_log() {
     let path = dir.path();
     assert_eq!(
         act(path, json!({"op":"capabilities"})),
-        json!({"ok":true,"commit":false,"amend":true,"push":false,"pull_request":false})
+        json!({"ok":true,"commit":false,"amend":true,"push":false,"pull_request":false,
+            "unpushed":false,"open_pull_request":false,"blocked":null})
     );
     assert_eq!(
         act(path, json!({"op":"commit","title":"Empty"}))["code"],
@@ -130,7 +131,8 @@ fn commits_need_a_branch_a_title_and_no_conflicts() {
     git(path, &["checkout", "-q", "--detach"]);
     assert_eq!(
         act(path, json!({"op":"capabilities"})),
-        json!({"ok":true,"commit":false,"amend":false,"push":false,"pull_request":false})
+        json!({"ok":true,"commit":false,"amend":false,"push":false,"pull_request":false,
+            "unpushed":false,"open_pull_request":false,"blocked":commit_detached()})
     );
     assert_eq!(
         act(path, json!({"op":"commit","title":"Detached"}))["code"],
@@ -251,7 +253,8 @@ fn conflicts_and_operations_in_progress_say_what_blocks_a_commit() {
     );
     assert_eq!(
         act(path, json!({"op":"capabilities"})),
-        json!({"ok":true,"commit":false,"amend":false,"push":false,"pull_request":false})
+        json!({"ok":true,"commit":false,"amend":false,"push":false,"pull_request":false,
+            "unpushed":false,"open_pull_request":false,"blocked":CONFLICTED})
     );
     assert_eq!(
         act(path, json!({"op":"commit","title":"Merge"}))["code"],
@@ -426,6 +429,34 @@ fn pull_requests_need_a_github_cli_remote() {
             .contains("on the base branch `main`"),
         "{on_base}"
     );
+}
+
+#[test]
+fn an_existing_commit_can_still_be_pushed_and_proposed() {
+    let dir = repo();
+    let path = dir.path();
+    let remote = TempDir::new().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    let mirror = format!("url.{}.insteadOf", remote.path().to_str().unwrap());
+    git(path, &["config", &mirror, "https://github.com/owner/repo"]);
+    git(
+        path,
+        &["remote", "add", "origin", "https://github.com/owner/repo"],
+    );
+    git(path, &["push", "-q", "origin", "main"]);
+    git(path, &["remote", "set-head", "origin", "main"]);
+    git(path, &["checkout", "-q", "-b", "feature"]);
+    let offered = || {
+        let can = act(path, json!({"op":"capabilities"}));
+        (can["unpushed"] == true, can["open_pull_request"] == true)
+    };
+    assert_eq!(offered(), (false, false), "nothing new to send");
+
+    fs::write(path.join("tracked"), "two\n").unwrap();
+    assert_eq!(act(path, json!({"op":"commit","title":"Two"}))["ok"], true);
+    assert_eq!(offered(), (true, true), "committed, not pushed");
+    assert_eq!(act(path, json!({"op":"push"}))["ok"], true);
+    assert_eq!(offered(), (false, true), "pushed, no pull request yet");
 }
 
 #[test]

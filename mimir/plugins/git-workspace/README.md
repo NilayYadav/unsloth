@@ -32,7 +32,7 @@ Commit, amend, push and pull request act on the invoking checkout. Remove acts o
 
 | Request | Result |
 | --- | --- |
-| `{"op":"capabilities"}` | Booleans for actions available from the local checkout, including `commit` (on a branch, with changes and no conflicts), `amend` (no other branch, tag, remote branch or workspace base holds the last commit, so no force-push is needed, and no merge or cherry-pick is in progress), `push` (on a branch with a push remote) and `pull_request` (see below). |
+| `{"op":"capabilities"}` | Booleans for actions available from the local checkout, including `commit` (on a branch, with changes and no conflicts), `amend` (no other branch, tag, remote branch or workspace base holds the last commit, so no force-push is needed, and no merge or cherry-pick is in progress), `push` (on a branch with a push remote) and `pull_request` (see below). `unpushed` and `open_pull_request` say that commits already made can still be pushed or proposed. `blocked` says why the changes cannot be committed, or is null. |
 | `{"op":"commit","title":"...","body":"..."}` | Checks the committer identity, stages every change including untracked files, and commits. Returns `branch` and the new `head`. |
 | `{"op":"amend","title":"...","body":"..."}` | Checks the committer identity, stages every change and replaces the last commit and its message. |
 | `{"op":"push"}` | Pushes the branch to the same branch name on its push remote and sets the upstream when there is none. Returns `branch` and `remote`. It never forces: a remote with newer commits returns `push_rejected`. Any other refusal, such as a remote hook or a protected branch, returns `push_failed` with the remote's own message. |

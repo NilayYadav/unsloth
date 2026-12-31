@@ -17,8 +17,10 @@ const push: Step = (client) => client.push();
 const pullRequest: Step = (client, message) => client.pullRequest(message);
 
 export interface CommitAction {
-  id: "commit" | "commit_push" | "commit_pull_request" | "amend";
+  id: "commit" | "commit_push" | "commit_pull_request" | "push" | "pull_request" | "amend";
   label: string;
+  /** Needs no summary line. */
+  untitled?: true;
   done: string;
   steps: readonly Step[];
   allowed: (can: GitCapabilities) => boolean;
@@ -46,6 +48,21 @@ const commitActions: readonly CommitAction[] = [
     done: "Committed and opened a pull request.",
     steps: [commit, push, pullRequest],
     allowed: (can) => can.commit && can.pull_request,
+  },
+  {
+    id: "push",
+    label: "Push",
+    untitled: true,
+    done: "Pushed.",
+    steps: [push],
+    allowed: (can) => !can.commit && can.push && Boolean(can.unpushed),
+  },
+  {
+    id: "pull_request",
+    label: "Open PR",
+    done: "Opened a pull request.",
+    steps: [push, pullRequest],
+    allowed: (can) => !can.commit && can.pull_request && Boolean(can.open_pull_request),
   },
   {
     id: "amend",

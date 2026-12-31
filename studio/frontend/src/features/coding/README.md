@@ -771,7 +771,9 @@ rows, `filesBeingWritten`); the harness sends no path for anything else.
 Changes shows "branch into base branch", the file count and `+/−` totals, one
 row per file and the unified diff of the open row, which takes the same line
 picking. The commit box offers only the actions `capabilities` admits:
-Commit, Commit and push, Commit and open PR, Amend last commit. The first is the
+Commit, Commit and push, Commit and open PR, then for commits already made Push and
+Open PR, and Amend last commit. A result stays until the next action, also when no
+action is left. Changes that cannot be committed show the plugin's reason. The first is the
 primary button (Cmd or Ctrl+Enter), the rest sit in its menu, and a flow stops at
 the first refusal and shows the plugin's message. The workspace reads
 `capabilities` with each Git listing and hands them to the panel and the status card,

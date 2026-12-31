@@ -61,6 +61,7 @@ impl Git<'_> {
                 | ["config", "--get", _]
                 | ["config", "-z", "--get-regexp", review::PLAIN_SETTINGS]
                 | ["worktree", "list", ..]
+                | ["rev-list", "--count", "HEAD", "--not", _]
                 | ["hash-object", "-t", "tree", "--stdin"]
                 | ["ls-files", "--others", ..]
         ) {

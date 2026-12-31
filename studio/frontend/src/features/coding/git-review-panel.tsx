@@ -492,6 +492,7 @@ export function GitReviewPanel({
       <CommitBox
         api={api}
         can={can}
+        branch={workspace.branch}
         first={git.commit}
         writeFromDiff={writeFromDiff}
         comparison={comparison}

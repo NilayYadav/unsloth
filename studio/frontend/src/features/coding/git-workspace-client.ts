@@ -59,6 +59,12 @@ export interface GitCapabilities {
   amend: boolean;
   push: boolean;
   pull_request: boolean;
+  /** Commits the push remote does not have yet. */
+  unpushed?: boolean;
+  /** The branch holds commits a pull request could propose now. */
+  open_pull_request?: boolean;
+  /** Why the changes cannot be committed now. */
+  blocked?: string | null;
 }
 
 /** A write action's result. `message` is a plain sentence for the user. */

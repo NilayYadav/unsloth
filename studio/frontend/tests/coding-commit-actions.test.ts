@@ -38,6 +38,18 @@ test("the commit menu offers only what Git says would succeed", () => {
   assert.deepEqual(labels(null), []);
 });
 
+test("commits that are already made can still be pushed and proposed", () => {
+  const made = { commit: false, amend: true, unpushed: true, open_pull_request: true };
+  assert.deepEqual(labels(can(made)), ["Push", "Open PR", "Amend last commit"]);
+  assert.deepEqual(labels(can({ ...made, amend: false, unpushed: false })), ["Open PR"]);
+  assert.deepEqual(labels(can({ ...made, open_pull_request: false })), ["Push", "Amend last commit"]);
+  assert.deepEqual(
+    labels(can({ ...made, commit: true })),
+    ["Commit", "Commit and push", "Commit and open PR", "Amend last commit"],
+    "new changes are committed first",
+  );
+});
+
 test("commit and open PR stops at the first refusal and returns its message", async () => {
   const calls: string[] = [];
   const client = {

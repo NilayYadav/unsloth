@@ -312,20 +312,39 @@ async fn pull_request_target(
     }))
 }
 
+/// Whether HEAD has commits that `known`, a revision or `--remotes=<name>`, does not.
+async fn ahead_of(git: Git<'_>, cwd: &str, known: &str) -> Result<bool, Failure> {
+    let out = git
+        .run(cwd, &["rev-list", "--count", "HEAD", "--not", known], 1024)
+        .await?;
+    Ok(out.code == 0 && out.stdout.trim_ascii() != b"0")
+}
+
 async fn capabilities(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
     let status = status(git, cwd).await?;
     let branch = status.branch.as_deref().filter(|_| !status.conflicted);
-    let (amend, push, pull_request) = match branch {
-        Some(branch) if status.has_commit => {
-            let amend = not_amendable(git, cwd, &status, branch).await?.is_none();
-            let remote = push_remote(git, cwd, branch).await?;
-            let push = remote.is_some();
-            let target =
-                pull_request_target(git, cwd, branch, status.base_branch.as_deref(), remote)
-                    .await?;
-            (amend, push, target.is_ok())
+    let (mut amend, mut push, mut pull_request) = (false, false, false);
+    let (mut unpushed, mut open_pull_request) = (false, false);
+    if let Some(branch) = branch.filter(|_| status.has_commit) {
+        amend = not_amendable(git, cwd, &status, branch).await?.is_none();
+        let remote = push_remote(git, cwd, branch).await?;
+        if let Some(remote) = &remote {
+            push = true;
+            unpushed = ahead_of(git, cwd, &format!("--remotes={remote}")).await?;
         }
-        _ => (false, false, false),
+        if let Ok(target) =
+            pull_request_target(git, cwd, branch, status.base_branch.as_deref(), remote).await?
+        {
+            pull_request = true;
+            let base = format!("refs/remotes/{}/{}", target.remote, target.base);
+            open_pull_request = ahead_of(git, cwd, &base).await?;
+        }
+    }
+    let blocked = match &status {
+        status if !status.changed => None,
+        status if status.conflicted => Some(CONFLICTED.to_owned()),
+        Status { branch: None, .. } => Some(commit_detached()),
+        _ => None,
     };
     let commit = branch.is_some() && committable(git, cwd, &status).await?;
     Ok(json!({
@@ -333,6 +352,9 @@ async fn capabilities(git: Git<'_>, cwd: &str) -> Result<Value, Failure> {
         "amend": amend,
         "push": push,
         "pull_request": pull_request,
+        "unpushed": unpushed,
+        "open_pull_request": open_pull_request,
+        "blocked": blocked,
     }))
 }
 
@@ -351,17 +373,12 @@ async fn commit(
 ) -> Result<Value, Failure> {
     check_title(title)?;
     let status = status(git, cwd).await?;
-    let branch = status.branch.clone().ok_or_else(|| {
-        Failure::new(
-            "detached_head",
-            format!("{DETACHED} Finish it or switch to a branch before committing."),
-        )
-    })?;
+    let branch = status
+        .branch
+        .clone()
+        .ok_or_else(|| Failure::new("detached_head", commit_detached()))?;
     if status.conflicted {
-        return Err(Failure::new(
-            "conflicts",
-            "Resolve the conflicted files before committing.",
-        ));
+        return Err(Failure::new("conflicts", CONFLICTED));
     }
     if amend && let Some(reason) = not_amendable(git, cwd, &status, &branch).await? {
         return Err(Failure::new("not_amendable", reason));
@@ -401,6 +418,12 @@ async fn commit(
     }
     let head = workspace::rev(git, cwd, "HEAD").await?;
     Ok(json!({"branch": branch, "head": head}))
+}
+
+const CONFLICTED: &str = "Resolve the conflicted files before committing.";
+
+fn commit_detached() -> String {
+    format!("{DETACHED} Finish it or switch to a branch before committing.")
 }
 
 const DETACHED: &str = "This checkout is not on a branch, as during a rebase or bisect or after checking out a commit.";

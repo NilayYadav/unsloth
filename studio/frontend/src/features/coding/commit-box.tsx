@@ -66,6 +66,7 @@ export function CommitMenu({
 export function CommitBox({
   api,
   can,
+  branch,
   first,
   writeFromDiff,
   comparison,
@@ -73,6 +74,7 @@ export function CommitBox({
 }: {
   api: GitWorkspaceClient;
   can: GitCapabilities | null;
+  branch: string | null;
   /** The action another surface picked; it leads and the summary takes focus. */
   first: CommitAction["id"] | null;
   writeFromDiff: WriteFromDiff | null;
@@ -84,7 +86,10 @@ export function CommitBox({
   const [written, setWritten] = useState(false);
   const [writing, setWriting] = useState<AbortController | null>(null);
   const [running, setRunning] = useState(false);
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [last, setLast] = useState<{ branch: string | null; outcome: Outcome } | null>(null);
+  // A result says nothing about a branch checked out since.
+  const outcome = last?.branch === branch ? last.outcome : null;
+  const setOutcome = (outcome: Outcome | null) => setLast(outcome && { branch, outcome });
   const titleInput = useRef<HTMLInputElement>(null);
   const feedback = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
@@ -95,12 +100,15 @@ export function CommitBox({
     // After the panel has shown its tab, which takes focus as it opens.
     if (first) requestAnimationFrame(() => titleInput.current?.focus());
   }, [first]);
-  const actions = availableCommitActions(can);
+  const actions = availableCommitActions(can).filter(
+    (action) => !outcome?.url || action.id !== "pull_request",
+  );
   const picked = actions.find((action) => action.id === first);
   const [primary, ...more] = picked
     ? [picked, ...actions.filter((action) => action !== picked)]
     : actions;
-  if (!primary) return null;
+  const blocked = can?.blocked && can.blocked !== outcome?.text ? can.blocked : null;
+  if (!primary && !outcome && !blocked) return null;
   const mod = isMacPlatform() ? "⌘" : "Ctrl+";
 
   async function write() {
@@ -145,7 +153,7 @@ export function CommitBox({
   async function run(action: CommitAction) {
     if (running) return;
     const message = { title: title.trim(), body: body.trim() };
-    if (!message.title) {
+    if (!message.title && !action.untitled) {
       titleInput.current?.focus();
       setOutcome({ ok: false, text: "Add a summary line first." });
       return;
@@ -170,6 +178,39 @@ export function CommitBox({
       onDone();
     }
   }
+
+  const result = outcome && (
+    <p
+      ref={feedback}
+      role={outcome.ok ? "status" : "alert"}
+      className={cn(
+        "max-h-24 scroll-mb-14 overflow-y-auto pr-1.5 text-ui-12 [overflow-wrap:anywhere]",
+        outcome.ok ? "text-coding-green-text" : "text-destructive",
+      )}
+    >
+      {outcome.text}
+      {outcome.url && (
+        <>
+          {" "}
+          <a
+            href={outcome.url}
+            target="_blank"
+            rel="noreferrer"
+            className="underline"
+          >
+            Open pull request
+          </a>
+        </>
+      )}
+    </p>
+  );
+  if (!primary)
+    return (
+      <div className="shrink-0 px-4 pt-2 pb-3.5">
+        {result}
+        {blocked && <p className="text-ui-12 text-muted-foreground">{blocked}</p>}
+      </div>
+    );
 
   return (
     <div className="shrink-0 px-3 pt-2 pb-3.5">
@@ -215,31 +256,7 @@ export function CommitBox({
           }}
           className="field-sizing-content max-h-40 min-h-9.5 resize-none bg-transparent pr-1.5 font-sans text-ui-13 leading-ui-19 text-[#5f5f5f] outline-none placeholder:text-muted-foreground dark:text-muted-foreground"
         />
-        {outcome && (
-          <p
-            ref={feedback}
-            role={outcome.ok ? "status" : "alert"}
-            className={cn(
-              "max-h-24 scroll-mb-14 overflow-y-auto pr-1.5 text-ui-12 [overflow-wrap:anywhere]",
-              outcome.ok ? "text-coding-green-text" : "text-destructive",
-            )}
-          >
-            {outcome.text}
-            {outcome.url && (
-              <>
-                {" "}
-                <a
-                  href={outcome.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="underline"
-                >
-                  Open pull request
-                </a>
-              </>
-            )}
-          </p>
-        )}
+        {result}
         <div className="flex items-center gap-1.5 pt-1">
           {writeFromDiff && (
             <IconButton
