@@ -312,7 +312,7 @@ import { isCloudRun } from "./lib/connection-run";
 import { ExtendPreview, type ExtendSides } from "./tool-stage";
 import { imageSourceUrl, listImageVersions, readImageSources } from "./image-sources-api";
 import { CompareSlider } from "./compare-slider";
-import { restorableSlots } from "./lib/edit-history";
+import { explainedEdit, restorableSlots } from "./lib/edit-history";
 import {
   currentMediaCatalog,
   type DownloadOffer,
@@ -1837,8 +1837,7 @@ type GenerateForm = {
   pickedBatchSize: number;
   count: number;
   loras: LoraSpecInput[];
-  initImage: string | null;
-  initSourceId: string | null;
+  input: ToolSource | null;
   maskImage: PaintedLayer | null;
   referenceImages: string[];
   strength: number;
@@ -2096,11 +2095,13 @@ export function ImagesPage({
   const autoPickWorkflow = useImageWorkflowStore((s) => s.autoPickWorkflow);
   const supported = useImageWorkflowStore((s) => s.supported);
   const setSupported = useImageWorkflowStore((s) => s.setSupported);
-  const [initImage, setInitImage] = useState<string | null>(null);
+  const [input, setInput] = useState<ToolSource | null>(null);
+  const viewerEdit = explainedEdit(input?.viewerEdit, prompt, workflow);
+  const initImage = viewerEdit?.marked ?? input?.image ?? null;
+  const initSourceId = input?.galleryId ?? null;
   const [strength, setStrength] = useState(0.6);
   const [inpaintStrength, setInpaintStrength] = useState(INPAINT_STRENGTH);
   const [maskImage, setMaskImage] = useState<PaintedLayer | null>(null);
-  const [initSourceId, setInitSourceId] = useState<string | null>(null);
   const inpaintPaint = useRef<PaintMemory | null>(null);
   const editPaint = useRef<PaintMemory | null>(null);
   const leftPaint = useRef(new Map<object, PaintMemory | null>());
@@ -2394,7 +2395,7 @@ export function ImagesPage({
     (picked: LocalizedEditMode | null) => (picked && conditioning?.localized_edit_modes?.includes(picked) ? picked : null),
     [conditioning],
   );
-  const localizedMode = localizedModeFor(pickedLocalizedMode);
+  const localizedMode = viewerEdit ? null : localizedModeFor(pickedLocalizedMode);
   const multiImageEdit = !unifiedEdit && Boolean(conditioning?.multi_image_edit);
   const referenceResolutions = conditioning?.reference_resolutions ?? [];
   const maxExtras = maxAdditionalImages(conditioning, workflow === "edit" && unifiedEdit ? localizedMode : null);
@@ -3307,11 +3308,11 @@ export function ImagesPage({
   // Counts source changes, so inputs still being read back never land on a source picked meanwhile.
   const sourceEpoch = useRef(0);
   const [paintRound, setPaintRound] = useState(0);
-  const showInit = useCallback((dataUrl: string | null, galleryId?: string) => {
+  const showInit = useCallback((source: ToolSource | null) => {
     sourceEpoch.current += 1;
-    setInitImage(dataUrl);
-    setInitSourceId(dataUrl ? (galleryId ?? null) : null);
-    setUploadOnStage(Boolean(dataUrl) && !galleryId);
+    setInput(source);
+    const dataUrl = source?.image ?? null;
+    setUploadOnStage(Boolean(source && (!source.galleryId || source.viewerEdit)));
     uploadAside.current = false;
     setMaskImage(null);
     for (const paint of [inpaintPaint, editPaint]) {
@@ -3323,10 +3324,11 @@ export function ImagesPage({
     setStageView("paint");
   }, []);
   const changeInit = useCallback(
-    (dataUrl: string | null, galleryId: string | undefined, picked: boolean) => {
+    (dataUrl: string | null, galleryId: string | undefined, picked: boolean, viewerEdit?: ToolSource["viewerEdit"]) => {
       const { workflow: tool } = useImageWorkflowStore.getState();
-      sources.put(tool, dataUrl ? { image: dataUrl, galleryId: galleryId ?? null } : null, picked);
-      showInit(dataUrl, galleryId);
+      const source = dataUrl ? { image: dataUrl, galleryId: galleryId ?? null, viewerEdit } : null;
+      sources.put(tool, source, picked);
+      showInit(source);
     },
     [showInit, sources],
   );
@@ -3341,11 +3343,14 @@ export function ImagesPage({
       try {
         const kept = await readImageSources(image.id, slots);
         if (epoch !== sourceEpoch.current) return;
+        const notes = image.sources?.viewer_marked && kept.marks
+          ? { marked: kept.marks, instruction: image.enhanced_prompt ?? image.prompt, title: image.prompt }
+          : undefined;
         flushSync(() => {
-          handleInitChange(kept.init, image.sources?.init?.id);
+          changeInit(kept.init, image.sources?.init?.id, true, notes);
           if (kept.references.length > 0) setReferenceImages(kept.references);
         });
-        const paint = kept.mask ?? kept.marks;
+        const paint = notes ? null : kept.mask ?? kept.marks;
         if (kept.init && paint) {
           setPendingMask({ image: kept.init, dataUrl: paint, additive: false, marks: layer === "annotate" });
         }
@@ -3362,7 +3367,7 @@ export function ImagesPage({
         });
       }
     },
-    [handleInitChange],
+    [changeInit],
   );
 
   const restoreSettings = useCallback((image: GalleryImage, exactCaption = false, via: "restore" | "import" | "vary" = "restore"): boolean => {
@@ -5612,7 +5617,7 @@ export function ImagesPage({
   const generateForm = useMemo<GenerateForm>(
     () => ({
       workflow, prompt, negativeChoice, width, height, steps, guidance, seed, pickedBatchSize, count, loras,
-      initImage, initSourceId, maskImage, referenceImages, strength, inpaintStrength,
+      input, maskImage, referenceImages, strength, inpaintStrength,
       extendPct, extendSides, upscaleFactor, upscaleStrength, editSizing,
       upscaleModel, matchResolution, referenceResolution, pickedLocalizedMode, localizedLayer,
       maskBlur, inpaintOnlyMasked, inpaintPadding, hires, detailerOn, detailerOptions, sdChoice,
@@ -5620,7 +5625,7 @@ export function ImagesPage({
     }),
     [
       workflow, prompt, negativeChoice, width, height, steps, guidance, seed, pickedBatchSize, count, loras,
-      initImage, initSourceId, maskImage, referenceImages, strength, inpaintStrength,
+      input, maskImage, referenceImages, strength, inpaintStrength,
       extendPct, extendSides, upscaleFactor, upscaleStrength, editSizing,
       upscaleModel, matchResolution, referenceResolution, pickedLocalizedMode, localizedLayer,
       maskBlur, inpaintOnlyMasked, inpaintPadding, hires, detailerOn, detailerOptions, sdChoice,
@@ -6444,7 +6449,7 @@ export function ImagesPage({
     const form = submitted ?? generateForm;
     const {
       workflow, prompt, negativeChoice, width, height, guidance, seed, pickedBatchSize, count, loras,
-      initImage, initSourceId, maskImage, referenceImages, strength, inpaintStrength,
+      input, maskImage, referenceImages, strength, inpaintStrength,
       extendPct, extendSides, upscaleFactor, upscaleStrength, editSizing,
       upscaleModel, matchResolution, referenceResolution, pickedLocalizedMode, localizedLayer,
       maskBlur, inpaintOnlyMasked, inpaintPadding, hires, detailerOn, detailerOptions, sdChoice,
@@ -6452,7 +6457,9 @@ export function ImagesPage({
     } = form;
     const effectiveSteps = maxSteps === null ? form.steps : Math.min(form.steps, maxSteps);
     const batchSize = Math.min(pickedBatchSize, maxBatch);
-    const localizedMode = localizedModeFor(pickedLocalizedMode);
+    const viewerEdit = explainedEdit(input?.viewerEdit, prompt, workflow);
+    const initImage = viewerEdit?.marked ?? input?.image ?? null;
+    const localizedMode = viewerEdit ? null : localizedModeFor(pickedLocalizedMode);
     const cfg = guidanceFixed ? effectiveGuidance : guidance;
     const negativeEngaged = negativeEngagedFor(cfg, form);
     const controlnetEngaged = controlnetRuns(form);
@@ -6673,7 +6680,12 @@ export function ImagesPage({
         seed: runBaseSeed,
         seed_is_random: seedPicked || compare ? undefined : true,
         batch_size: batchSize,
-        source_image_id: usesInit ? (initSourceId ?? undefined) : undefined,
+        source_image_id: usesInit ? (input?.galleryId ?? undefined) : undefined,
+        ...(viewerEdit && {
+          init_has_marks: true,
+          source_image: input?.galleryId ? undefined : input?.image,
+          saved_prompt: prompt.trim() === viewerEdit.instruction.trim() ? viewerEdit.title : undefined,
+        }),
         snapback: isEdit ? snapbackRequest(snapback, snapbackDefault, modelSnapback) : undefined,
         init_image: condInit,
         mask_image: condMask,
@@ -7284,7 +7296,7 @@ export function ImagesPage({
     if (externalModelId !== null) return;
     const asked = submittedForm(pending.form, generateForm);
     const offered = offeredWorkflows(null, status.workflows ?? []) ?? [];
-    const tool = asked.initImage ? toolForPicture(asked.workflow, offered) : offered.find((id) => id === asked.workflow);
+    const tool = asked.input ? toolForPicture(asked.workflow, offered) : offered.find((id) => id === asked.workflow);
     const submitted = tool && { ...asked, workflow: tool };
     if (!submitted) {
       toast.info(
@@ -7645,7 +7657,7 @@ export function ImagesPage({
   const wallShown = !stageShown || (!initImage && !selected && busy !== "generating");
   const showWall = () => setWorkflow("create");
   // It also comes back when the picture shown in its place is archived or deleted.
-  const stageUpload = uploadOnStage || (initSourceId === null && selected?.id !== selectedId) ? initImage : null;
+  const stageUpload = uploadOnStage || (initSourceId === null && selected?.id !== selectedId) || (viewerEdit && initSourceId === selected?.id) ? initImage : null;
   const sourceOnStage =
     !stagePreviewShown && (stageUpload !== null || (initSourceId !== null && initSourceId === selected?.id));
   const withImage = (item: LibraryItem, use: (image: GalleryImage) => unknown) =>
@@ -7823,13 +7835,13 @@ export function ImagesPage({
   });
   const putBack = useCallback(
     (own: ToolSource, tool: WorkflowId) => {
-      if (own.image !== initImage) showInit(own.image, own.galleryId ?? undefined);
+      if (own !== input) showInit(own);
       // Reference goes on showing its results. The other tools show the picture that they are about to change.
       if (tool === "reference" || busy === "generating") return;
       if (own.galleryId) showSource(own.galleryId);
       else setUploadOnStage(true);
     },
-    [busy, initImage, showInit, showSource],
+    [busy, input, showInit, showSource],
   );
   const watched = `${initSourceId} ${olderVersion?.id}`;
   const lastWatched = useRef({ watched, shelved });
@@ -8202,7 +8214,7 @@ export function ImagesPage({
     const queues = pressed.toQueue && canQueue && (busy === "generating" ? compareRun === null : queueWaiting);
     if (busy !== null && !(queues && busy === "generating")) return;
     dropPress();
-    const form = { ...pressed.form, workflow, initImage, initSourceId, maskImage, localizedLayer, referenceImages, controlImage };
+    const form = { ...pressed.form, workflow, input, maskImage, localizedLayer, referenceImages, controlImage };
     if (queues) void handleQueue(form);
     else startGenerate(form);
   });
@@ -9212,7 +9224,7 @@ export function ImagesPage({
                     stage={stagePicture}
                     value={initImage}
                     onChange={handleInitChange}
-                    cropSubject={unifiedEdit ? `${imageWord} 1` : "Reference image"}
+                    cropSubject={viewerEdit ? undefined : unifiedEdit ? `${imageWord} 1` : "Reference image"}
                   />
                   {renderAdditionalImages(
                     (i) => i + 2,
@@ -9231,7 +9243,7 @@ export function ImagesPage({
                     stage={stagePicture}
                     value={initImage}
                     onChange={handleInitChange}
-                    cropSubject={multiImageEdit ? "Image 1" : "Source image"}
+                    cropSubject={viewerEdit ? undefined : multiImageEdit ? "Image 1" : "Source image"}
                   />
                   {multiImageEdit &&
                     renderAdditionalImages(
@@ -9288,16 +9300,19 @@ export function ImagesPage({
                       stage={stagePicture}
                       value={initImage}
                       onChange={handleInitChange}
-                      cropSubject={`${imageWord} 1`}
+                      cropSubject={viewerEdit ? undefined : `${imageWord} 1`}
                     />
                   )}
                   {conditioning?.localized_edit_modes?.length ? (
                     <PanelField
                       label="Localize"
-                      hint="Point the edit at a region. It guides a generative edit: the model redraws the whole image and is asked to change the marked area, so pixels outside it are not guaranteed to stay identical."
+                      hint={viewerEdit
+                        ? "The restored notes already mark where to edit. Replace the text to use this instead."
+                        : "Point the edit at a region. It guides a generative edit: the model redraws the whole image and is asked to change the marked area, so pixels outside it are not guaranteed to stay identical."}
                     >
                       <Select
                         value={localizedMode ?? "off"}
+                        disabled={!!viewerEdit}
                         onValueChange={(v) => {
                           setLocalizedMode(v === "off" ? null : (v as LocalizedEditMode));
                           setStageView("paint");
