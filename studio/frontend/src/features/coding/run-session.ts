@@ -1460,6 +1460,11 @@ export function createCodingRun(
       });
     }
   }
+  /** A refused command stays restorable until the next one, but never replaces an unsent message. */
+  function keepRefused(command: CodingInput | null) {
+    const kept = state.rejectedSubmission;
+    if (!kept || parseCodingCommand(kept.text)) update({ rejectedSubmission: command });
+  }
   async function reconcileCommand() {
     const pending = state.uncertainCommand;
     if (
@@ -1552,6 +1557,7 @@ export function createCodingRun(
       if (lifetime !== attachment) return; // Detached views cannot resurrect a watcher.
       verifyCommandOutcome(result, operation);
       settleCommand(operation, result, null);
+      keepRefused(null);
       if (isPermissionCommand(name)) await terminal.refresh();
     } catch (reason) {
       if (lifetime !== attachment) return;
@@ -1559,8 +1565,10 @@ export function createCodingRun(
         reason instanceof Error &&
         "admissionRejected" in reason &&
         reason.admissionRejected === true;
-      if (rejected) settleCommand(operation, null, errorText(reason));
-      else {
+      if (rejected) {
+        settleCommand(operation, null, errorText(reason));
+        keepRefused({ text: `/${name} ${tail}`.trimEnd() });
+      } else {
         update({
           commandError: `${errorText(reason)} Checking whether the command ran. Studio won't run it again.`,
         });

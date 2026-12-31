@@ -539,6 +539,48 @@ test("failed native discovery cannot replace a typed /plan with a description ma
   }
 });
 
+test("a message that starts with a path is a message, not a command", async () => {
+  for (const text of [
+    "/home/me/app/server.py crashes on start",
+    "/api/users returns 500",
+    "/ is slow, why?",
+  ]) {
+    assert.equal(parseCodingCommand(text), null, text);
+    const h = harness();
+    await h.start();
+    await h.run.send(text);
+    assert.deepEqual(h.invocations, [], text);
+    assert.deepEqual(h.prompts.length, 1, text);
+    h.run.detach();
+  }
+});
+
+test("a refused command keeps what was typed so it can be restored", async () => {
+  const h = harness();
+  await h.start();
+  h.setFailure(new CodingHttpError(400, "Not supported by this frontend"));
+  await h.run.send("/home is full, clean it up");
+  assert.equal(h.run.getSnapshot().rejectedSubmission?.text, "/home is full, clean it up");
+  h.setFailure(null);
+  await h.run.send("/inspect home");
+  assert.equal(h.run.getSnapshot().rejectedSubmission, null, "the next command replaces it");
+  h.run.detach();
+});
+
+test("a refused command never replaces a message that was not sent", async () => {
+  const h = harness();
+  await h.start();
+  h.api.submit = async () => {
+    throw new CodingHttpError(400, "Refused");
+  };
+  await h.run.send("a long message");
+  h.setFailure(new CodingHttpError(400, "Not supported by this frontend"));
+  await h.run.send("/compact");
+  assert.equal(h.invocations.length, 1);
+  assert.equal(h.run.getSnapshot().rejectedSubmission?.text, "a long message");
+  h.run.detach();
+});
+
 test("all leading slash attempts parse for native dispatch, not model input", () => {
   assert.deepEqual(
     parseCodingCommand("  /project:inspect   path with spaces  "),

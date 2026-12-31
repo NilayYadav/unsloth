@@ -264,6 +264,30 @@ async def test_slash_prompt_bypass_and_invalid_commands_never_reach_native_execu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["/home/me/app.py crashes", "  /api/users returns 500", "/ is slow"])
+async def test_a_message_that_starts_with_a_path_reaches_the_model(coding_app, text):
+    app, headers = coding_app
+    sent = []
+
+    class Runtime(RuntimeDouble):
+        async def command(self, method, params, **_):
+            sent.append((method, params["text"]))
+            return {}
+
+    app.state.coding_runtime = Runtime()
+    async with httpx.AsyncClient(
+        transport = httpx.ASGITransport(app = app), base_url = "http://test", headers = headers
+    ) as client:
+        response = await client.post(
+            "/api/coding/conversations/exact-id/prompts",
+            headers = {"X-Mimir-Runtime-Generation": "1"},
+            json = {"submission_key": "key", "text": text},
+        )
+    assert response.status_code == 202, response.text
+    assert sent == [("prompt", text)]
+
+
+@pytest.mark.asyncio
 async def test_permissions_go_through_the_terminal_plugins_permissions_command(
     coding_app, monkeypatch
 ):

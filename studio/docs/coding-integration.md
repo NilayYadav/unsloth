@@ -23,7 +23,7 @@ Studio only checks Code setup when the signed-in owner opens Code. Chat does no 
 | Component | Minimum version | Responsibility |
 | --- | --- | --- |
 | Mimir CLI | 0.2.55 | Runs sessions and enforces host-required plugins |
-| `studio.frontend` | 0.2.2 | Connects Studio to Mimir through the headless runtime protocol |
+| `studio.frontend` | 0.2.3 | Connects Studio to Mimir through the headless runtime protocol |
 | `studio.sandbox-terminal` | 0.5.3 | Applies shell and file approval policy, even on hosts without terminal execution |
 | `dev.mimir.git-workspace` | 0.4.0 | Provides optional Git comparisons and actions |
 

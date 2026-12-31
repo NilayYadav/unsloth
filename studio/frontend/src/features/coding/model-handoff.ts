@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import { parseCodingCommand } from "./command-types.ts";
 import { codingSendBlockedReason, type CodingRunState } from "./run-session.ts";
 
 export function handoffBlockedReason(state: CodingRunState, project = false): string | null {
@@ -18,7 +19,7 @@ export const MAX_HANDOFF_BYTES = 65_536;
 
 export function handoffContextError(context: string): string | null {
   if (!context.trim()) return "Write the context to share.";
-  if (context.trimStart().startsWith("/"))
+  if (parseCodingCommand(context))
     return "Begin the message with a description. Code treats a leading slash as a command.";
   if (utf8.encode(context).length > MAX_HANDOFF_BYTES)
     return "Shorten the context to 64 KiB or less.";

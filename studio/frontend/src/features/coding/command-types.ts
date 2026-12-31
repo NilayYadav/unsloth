@@ -76,14 +76,15 @@ export function onBrowserClock<T extends { usage?: SessionUsage | null }>(
   };
 }
 
-/** Any leading slash is a command attempt, including unknown/terminal-only names. */
+/** A leading `/word` is a command attempt, including unknown/terminal-only names.
+ * A path (`/home/me/app.py crashes`) or a lone slash before other text is a message. */
 export function parseCodingCommand(text: string) {
   const input = text.trimStart();
   if (!input.startsWith("/")) return null;
   const split = input.slice(1).search(/\s/);
-  return split < 0
-    ? { name: input.slice(1), tail: "" }
-    : { name: input.slice(1, split + 1), tail: input.slice(split + 2).trim() };
+  const name = split < 0 ? input.slice(1) : input.slice(1, split + 1);
+  const tail = split < 0 ? "" : input.slice(split + 2).trim();
+  return name.includes("/") || (!name && tail) ? null : { name, tail };
 }
 
 /** Browser-side commands, run only when the native registry lacks them. */

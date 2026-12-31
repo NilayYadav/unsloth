@@ -643,6 +643,14 @@ fn checked_route(route: Option<ExpectedRoute>) -> Result<Option<ExpectedRoute>, 
     Ok(route)
 }
 
+/// A path such as `/home/me/app.py`, or a lone slash before other text, is part of a message.
+fn is_command(text: &str) -> bool {
+    text.trim_start().strip_prefix('/').is_some_and(|rest| {
+        let name = rest.split(char::is_whitespace).next().unwrap_or_default();
+        !name.contains('/') && (!name.is_empty() || rest.trim().is_empty())
+    })
+}
+
 fn prompt(params: Value) -> Result<Command, Error> {
     let params: Prompt = decode(params)?;
     bounded(&params.conversation_id, MAX_ID)?;
@@ -651,7 +659,7 @@ fn prompt(params: Value) -> Result<Command, Error> {
     if params.text.trim().is_empty() {
         return Err(Error::invalid());
     }
-    if params.text.trim_start().starts_with('/') {
+    if is_command(&params.text) {
         return Err(Error::new(
             "command_required",
             "Slash commands must use native command dispatch, not model prompts.",
@@ -1353,6 +1361,17 @@ mod tests {
         for text in ["/unknown", "  /quit", "\n/compress"] {
             let request: Request = serde_json::from_value(json!({"id":1,"method":"prompt","params":{"conversation_id":"c","submission_key":"k","text":text}})).unwrap();
             assert_eq!(request.command().unwrap_err().1.code, "command_required");
+        }
+        for text in [
+            "/home/me/app.py crashes",
+            "  /api/users returns 500",
+            "/ is slow",
+        ] {
+            let request: Request = serde_json::from_value(json!({"id":1,"method":"prompt","params":{"conversation_id":"c","submission_key":"k","text":text}})).unwrap();
+            assert!(matches!(
+                request.command().unwrap().1,
+                Command::Prompt { .. }
+            ));
         }
     }
     #[test]

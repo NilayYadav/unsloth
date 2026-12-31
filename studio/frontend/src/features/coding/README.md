@@ -698,8 +698,9 @@ The design's commands (`/goal /plan /review /agents /explore /research /compact 
 matched by name or alias) lead in that order; the rest follow in registry order, because
 the catalog does not say which plugin contributed a command. An idle-only command is not
 offered while the agent works.
-Unsupported/terminal-only attempts never become model prompts; prompt HTTP also
-refuses slash input; native busy/admission guards remain final. There is no
+Unsupported/terminal-only attempts never become model prompts, and what was typed stays
+restorable; prompt HTTP also refuses `/word` input. Text that starts with a path
+(`/home/me/app.py crashes`) is a message; native busy/admission guards remain final. There is no
 Commands dialog and no diagnostics dialog.
 
 `POST /conversations/{id}/commands` accepts `{operation_id,name,tail}`. A transient

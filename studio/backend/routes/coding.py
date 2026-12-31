@@ -9,6 +9,7 @@ import base64
 import binascii
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -1591,11 +1592,15 @@ async def conversation_files(
     )
 
 
+# A path such as `/home/me/app.py`, or a lone slash before other text, is part of a message.
+_SLASH_COMMAND = re.compile(r"\s*/(?:[^\s/]+(?:\s|$)|\s*$)")
+
+
 @_interactive.post("/conversations/{conversation_id}/prompts", status_code = 202)
 async def submit_prompt(
     conversation_id: str, body: PromptSubmission, request: Request, generation: Generation
 ):
-    if body.text.lstrip().startswith("/"):
+    if _SLASH_COMMAND.match(body.text):
         raise HTTPException(400, "Run slash commands from the command menu.")
     return await _command(
         request,
