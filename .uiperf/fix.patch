@@ -1,0 +1,694 @@
+diff --git a/studio/frontend/src/features/export/lib/log-style.ts b/studio/frontend/src/features/export/lib/log-style.ts
+index 909ab57f38..feb335b766 100644
+--- a/studio/frontend/src/features/export/lib/log-style.ts
++++ b/studio/frontend/src/features/export/lib/log-style.ts
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
++import { LOG_GROUP_SIZE, groupLogLines } from "../../../lib/log-lines.ts";
+ import type { ExportLogEntry } from "../api/export-api";
+ 
+ type ExportLogTone = "stdout" | "stderr" | "status" | "warning";
+@@ -39,31 +40,5 @@ export function getExportLogLineClass(entry: ExportLogEntry): string {
+   return "";
+ }
+ 
+-export const EXPORT_LOG_GROUP_SIZE = 100;
+-
+-export interface ExportLogGroup {
+-  key: number;
+-  start: number;
+-  entries: ExportLogEntry[];
+-}
+-
+-/** Fixed absolute blocks: a trim touches only the first, an append only the last. */
+-export function groupExportLogLines(
+-  lines: readonly ExportLogEntry[],
+-  base: number,
+-  size: number = EXPORT_LOG_GROUP_SIZE,
+-): ExportLogGroup[] {
+-  const groups: ExportLogGroup[] = [];
+-  let i = 0;
+-  while (i < lines.length) {
+-    const start = base + i;
+-    const end = Math.min(lines.length, i + size - (start % size));
+-    groups.push({
+-      key: Math.floor(start / size),
+-      start,
+-      entries: lines.slice(i, end),
+-    });
+-    i = end;
+-  }
+-  return groups;
+-}
++export const EXPORT_LOG_GROUP_SIZE = LOG_GROUP_SIZE;
++export const groupExportLogLines = groupLogLines<ExportLogEntry>;
+diff --git a/studio/frontend/src/features/recipe-studio/components/executions/execution-overview-tab.tsx b/studio/frontend/src/features/recipe-studio/components/executions/execution-overview-tab.tsx
+index ddff87a7ba..ebf4f49eb0 100644
+--- a/studio/frontend/src/features/recipe-studio/components/executions/execution-overview-tab.tsx
++++ b/studio/frontend/src/features/recipe-studio/components/executions/execution-overview-tab.tsx
+@@ -1,7 +1,14 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-import type { ReactElement, RefObject, UIEvent } from "react";
++import {
++  type ReactElement,
++  type RefObject,
++  type UIEvent,
++  memo,
++  useMemo,
++  useState,
++} from "react";
+ import {
+   Database01Icon,
+   Database02Icon,
+@@ -18,6 +25,7 @@ import {
+   TableHeader,
+   TableRow,
+ } from "@/components/ui/table";
++import { createLogBase, groupLogLines } from "@/lib/log-lines";
+ import { isExecutionInProgress } from "../../executions/execution-helpers";
+ import type { RecipeExecutionRecord } from "../../execution-types";
+ import type { ModelUsageRow } from "./executions-view-helpers";
+@@ -45,6 +53,30 @@ function formatSourceMessage(execution: RecipeExecutionRecord): string {
+   return source.message ?? "Crawling GitHub source.";
+ }
+ 
++const TerminalBlock = memo(
++  function TerminalBlock({ start, lines }: { start: number; lines: string[] }) {
++    return (
++      <div>
++        {lines.map((line, index) => {
++          const number = start + index;
++          return (
++            <p
++              key={number}
++              className="whitespace-pre-wrap break-words leading-relaxed"
++            >
++              {line}
++            </p>
++          );
++        })}
++      </div>
++    );
++  },
++  (a, b) =>
++    a.start === b.start &&
++    a.lines.length === b.lines.length &&
++    a.lines.every((line, index) => line === b.lines[index]),
++);
++
+ type ExecutionOverviewTabProps = {
+   execution: RecipeExecutionRecord;
+   showSummaryCards: boolean;
+@@ -79,6 +111,11 @@ export function ExecutionOverviewTab({
+   onTerminalScroll,
+ }: ExecutionOverviewTabProps): ReactElement {
+   const sourceProgress = execution.source_progress;
++  const [logBase] = useState(createLogBase);
++  const terminalBase = useMemo(
++    () => logBase(terminalLines),
++    [logBase, terminalLines],
++  );
+ 
+   return (
+     <div className="mt-3 space-y-3">
+@@ -261,6 +298,8 @@ export function ExecutionOverviewTab({
+           ref={terminalRef}
+           className="max-h-72 overflow-auto bg-zinc-900/80 px-3 py-2 font-mono text-xs text-zinc-200"
+           onScroll={onTerminalScroll}
++          // The lines stay now when old ones are cut: scroll anchoring must not move the view.
++          style={terminalBase > 0 ? { overflowAnchor: "none" } : undefined}
+         >
+           {terminalLines.length === 0 ? (
+             <p className="text-zinc-400">
+@@ -269,13 +308,12 @@ export function ExecutionOverviewTab({
+                 : "No logs captured."}
+             </p>
+           ) : (
+-            terminalLines.map((line, index) => (
+-              <p
+-                key={`${index}-${line.slice(0, 24)}`}
+-                className="whitespace-pre-wrap break-words leading-relaxed"
+-              >
+-                {line}
+-              </p>
++            groupLogLines(terminalLines, terminalBase).map((group) => (
++              <TerminalBlock
++                key={group.key}
++                start={group.start}
++                lines={group.entries}
++              />
+             ))
+           )}
+         </div>
+diff --git a/studio/frontend/src/features/recipe-studio/executions/execution-helpers.ts b/studio/frontend/src/features/recipe-studio/executions/execution-helpers.ts
+index 2880a38526..42dd5e432b 100644
+--- a/studio/frontend/src/features/recipe-studio/executions/execution-helpers.ts
++++ b/studio/frontend/src/features/recipe-studio/executions/execution-helpers.ts
+@@ -149,12 +149,19 @@ export function hasCompleteLocalDataset(execution: RecipeExecutionRecord): boole
+   );
+ }
+ 
++/** A clean list keeps its reference, so the open terminal knows that nothing changed. */
++function onlyStrings(lines: string[]): string[] {
++  return lines.every((line) => typeof line === "string")
++    ? lines
++    : lines.filter((line) => typeof line === "string");
++}
++
+ export function withExecutionDefaults(
+   record: RecipeExecutionRecord,
+ ): RecipeExecutionRecord {
+   const dataset = Array.isArray(record.dataset) ? record.dataset : [];
+   const logLines = Array.isArray(record.log_lines)
+-    ? record.log_lines.filter((line): line is string => typeof line === "string")
++    ? onlyStrings(record.log_lines)
+     : [];
+   const datasetPageSize =
+     typeof record.datasetPageSize === "number" && record.datasetPageSize > 0
+diff --git a/studio/frontend/src/features/recipe-studio/executions/runtime.ts b/studio/frontend/src/features/recipe-studio/executions/runtime.ts
+index 46a4041494..d7f80ffe5f 100644
+--- a/studio/frontend/src/features/recipe-studio/executions/runtime.ts
++++ b/studio/frontend/src/features/recipe-studio/executions/runtime.ts
+@@ -120,8 +120,7 @@ export function applyExecutionStatusSnapshot(
+         total: typeof batchRaw.total === "number" ? batchRaw.total : null,
+       }
+     : null;
+-  return {
+-    ...execution,
++  const snapshot: Partial<RecipeExecutionRecord> = {
+     status: mappedStatus,
+     rows: status.rows ?? execution.rows,
+     stage: status.stage ?? execution.stage,
+@@ -142,6 +141,13 @@ export function applyExecutionStatusSnapshot(
+     error: status.error ?? null,
+     finishedAt: terminalFinishedAt(execution, status, mappedStatus),
+   };
++  // The same answer keeps the record, or the whole page draws again at every poll.
++  const unchanged = Object.entries(snapshot).every(
++    ([key, value]) =>
++      JSON.stringify(value) ===
++      JSON.stringify(execution[key as keyof RecipeExecutionRecord]),
++  );
++  return unchanged ? execution : { ...execution, ...snapshot };
+ }
+ 
+ export function createBaseExecutionRecord(input: {
+diff --git a/studio/frontend/src/features/recipe-studio/executions/tracker.ts b/studio/frontend/src/features/recipe-studio/executions/tracker.ts
+index aeb0943708..e07c167e71 100644
+--- a/studio/frontend/src/features/recipe-studio/executions/tracker.ts
++++ b/studio/frontend/src/features/recipe-studio/executions/tracker.ts
+@@ -249,8 +249,11 @@ async function followRecipeJob({
+       }
+       const mappedStatus = mapJobStatus(status.status);
+       lastStatus = mappedStatus;
+-      latestExecution = applyExecutionStatusSnapshot(latestExecution, status);
+-      onUpsert(latestExecution);
++      const updated = applyExecutionStatusSnapshot(latestExecution, status);
++      if (updated !== latestExecution) {
++        latestExecution = updated;
++        onUpsert(latestExecution);
++      }
+ 
+       done = isTerminalStatus(mappedStatus);
+       if (!done && Date.now() - lastDatasetPollAt >= 2500) {
+diff --git a/studio/frontend/src/features/studio/historical-training-view.tsx b/studio/frontend/src/features/studio/historical-training-view.tsx
+index 4c59aa4369..8a8ea47ae4 100644
+--- a/studio/frontend/src/features/studio/historical-training-view.tsx
++++ b/studio/frontend/src/features/studio/historical-training-view.tsx
+@@ -15,7 +15,7 @@ import {
+ import { normalizeRunParallel } from "@/features/training/lib/parallel-plan";
+ import { translate, useT } from "@/i18n";
+ import { HugeiconsIcon } from "@hugeicons/react";
+-import { type ReactElement, useEffect, useState } from "react";
++import { type ReactElement, useEffect, useMemo, useState } from "react";
+ import { ChartsSection } from "./sections/charts-section";
+ import { ProgressSection } from "./sections/progress-section";
+ import { historicalSessionStartStep } from "./sections/progress-section-lib";
+@@ -191,6 +191,17 @@ export function HistoricalTrainingView({
+     return offUpdated;
+   }, [runId]);
+ 
++  // The page draws again for another run's messages: the charts keep their points.
++  const view = useMemo(
++    () =>
++      detail && {
++        viewData: mapToViewData(detail, t),
++        rlHistory: parseRlHistory(detail.metrics.rl_history),
++        configOverride: mapRunConfigToOverride(detail.config),
++      },
++    [detail, t],
++  );
++
+   if (loading) {
+     return (
+       <div className="rounded-2xl border bg-card p-8 text-sm text-muted-foreground">
+@@ -199,7 +210,7 @@ export function HistoricalTrainingView({
+     );
+   }
+ 
+-  if (error || !detail) {
++  if (error || !(detail && view)) {
+     return (
+       <div className="rounded-2xl border border-destructive/30 bg-destructive/5 p-8 text-sm text-red-500">
+         {error ?? t("studio.history.runNotFound")}
+@@ -207,9 +218,7 @@ export function HistoricalTrainingView({
+     );
+   }
+ 
+-  const viewData = mapToViewData(detail, t);
+-  const rlHistory = parseRlHistory(detail.metrics.rl_history);
+-  const configOverride = mapRunConfigToOverride(detail.config);
++  const { viewData, rlHistory, configOverride } = view;
+ 
+   return (
+     <div className="flex flex-col gap-6">
+diff --git a/studio/frontend/src/features/studio/history-card-grid.tsx b/studio/frontend/src/features/studio/history-card-grid.tsx
+index 1845b5a933..565d9a4ca6 100644
+--- a/studio/frontend/src/features/studio/history-card-grid.tsx
++++ b/studio/frontend/src/features/studio/history-card-grid.tsx
+@@ -23,6 +23,7 @@ import {
+   emitTrainingRunDeleted,
+   getTrainingRunDisplayTitle,
+   getTrainingRunModelSubtitle,
++  listNewestTrainingRuns,
+   listTrainingRuns,
+   onTrainingRunDeleted,
+   onTrainingRunUpdated,
+@@ -276,7 +277,9 @@ export function HistoryCardGrid({
+       setLoading(true);
+       setError(null);
+       try {
+-        const result = await listTrainingRuns(limit, offset, controller.signal);
++        const result = append
++          ? await listTrainingRuns(limit, offset, controller.signal)
++          : await listNewestTrainingRuns(limit, controller.signal);
+         if (fetchIdRef.current !== id) return;
+         setRuns((prev) => (append ? [...prev, ...result.runs] : result.runs));
+         setTotal(result.total);
+@@ -339,7 +342,7 @@ export function HistoryCardGrid({
+       const pid = ++pollIdRef.current;
+       try {
+         const limit = Math.max(PAGE_SIZE, visibleCount);
+-        const result = await listTrainingRuns(limit, 0, controller.signal);
++        const result = await listNewestTrainingRuns(limit, controller.signal);
+         if (pollIdRef.current !== pid) return;
+         setRuns(result.runs);
+         setTotal(result.total);
+diff --git a/studio/frontend/src/features/studio/live-training-view.tsx b/studio/frontend/src/features/studio/live-training-view.tsx
+index e80dbafa75..3dfccd3f6b 100644
+--- a/studio/frontend/src/features/studio/live-training-view.tsx
++++ b/studio/frontend/src/features/studio/live-training-view.tsx
+@@ -102,7 +102,7 @@ export function LiveTrainingView(): ReactElement {
+     const attempts = fetchAttempt?.jobId === jobId ? fetchAttempt.count : 0;
+     const controller = new AbortController();
+     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+-    getTrainingRun(jobId, controller.signal)
++    getTrainingRun(jobId, controller.signal, { metrics: false })
+       .then((detail) => {
+         setFetchedRunConfig({
+           jobId,
+diff --git a/studio/frontend/src/features/studio/sections/charts-content.tsx b/studio/frontend/src/features/studio/sections/charts-content.tsx
+index 8c0867a340..ac37f376f9 100644
+--- a/studio/frontend/src/features/studio/sections/charts-content.tsx
++++ b/studio/frontend/src/features/studio/sections/charts-content.tsx
+@@ -20,7 +20,7 @@ import {
+   buildYDomain,
+   clamp,
+   compressSeries,
+-  ema,
++  compressedEma,
+   toLog1p,
+ } from "./charts/utils";
+ 
+@@ -150,15 +150,9 @@ export function ChartsContent({
+     })),
+   );
+ 
+-  const smoothedData = useMemo(
+-    () =>
+-      metrics.lossHistory.length > 0 ? ema(metrics.lossHistory, smoothing) : [],
+-    [metrics.lossHistory, smoothing],
+-  );
+-
+   const reducedLossData = useMemo(
+-    () => compressSeries(smoothedData, MAX_RENDER_POINTS),
+-    [smoothedData],
++    () => compressedEma(metrics.lossHistory, smoothing, MAX_RENDER_POINTS),
++    [metrics.lossHistory, smoothing],
+   );
+   const reducedGradNormData = useMemo(
+     () => compressSeries(metrics.gradNormHistory, MAX_RENDER_POINTS),
+diff --git a/studio/frontend/src/features/studio/sections/charts/utils.ts b/studio/frontend/src/features/studio/sections/charts/utils.ts
+index 1974e0455a..03b95d40b0 100644
+--- a/studio/frontend/src/features/studio/sections/charts/utils.ts
++++ b/studio/frontend/src/features/studio/sections/charts/utils.ts
+@@ -241,30 +241,43 @@ export function applyOutlierCap(values: number[], mode: OutlierMode): number[] {
+   return values.map((value) => Math.min(value, cap));
+ }
+ 
+-export function ema(
++/** compressSeries(ema(data, alpha), maxPoints), with new objects only for the points kept. */
++export function compressedEma(
+   data: LossHistoryItem[],
+   alpha: number,
++  maxPoints: number,
+ ): SmoothedLossItem[] {
+   if (data.length === 0) {
+     return [];
+   }
+ 
+-  const values = data.map((point) => point.loss);
+-  const isConstant = values.every((value) => value === values[0]);
++  const first = data[0].loss;
++  const isConstant = data.every((point) => point.loss === first);
++  const stride = Math.max(1, Math.ceil(data.length / maxPoints));
++  const kept: SmoothedLossItem[] = [];
+ 
+   let last = 0;
+   let count = 0;
+ 
+-  return data.map((point) => {
++  for (let index = 0; index < data.length; index += 1) {
++    const point = data[index];
+     const next = point.loss;
+-    if (!Number.isFinite(next) || isConstant) {
+-      return { ...point, smoothed: next };
++    const smooths = Number.isFinite(next) && !isConstant;
++    if (smooths) {
++      last = last * alpha + (1 - alpha) * next;
++      count += 1;
+     }
++    if (index % stride === 0 || index === data.length - 1) {
++      const debias = alpha === 1 ? 1 : 1 - alpha ** count;
++      kept.push({ ...point, smoothed: smooths ? last / debias : next });
++    }
++  }
++  return kept;
++}
+ 
+-    last = last * alpha + (1 - alpha) * next;
+-    count += 1;
+-
+-    const debias = alpha === 1 ? 1 : 1 - alpha ** count;
+-    return { ...point, smoothed: last / debias };
+-  });
++export function ema(
++  data: LossHistoryItem[],
++  alpha: number,
++): SmoothedLossItem[] {
++  return compressedEma(data, alpha, data.length);
+ }
+diff --git a/studio/frontend/src/features/studio/sections/offload-panel.tsx b/studio/frontend/src/features/studio/sections/offload-panel.tsx
+index 21291f30bc..16d8e0d547 100644
+--- a/studio/frontend/src/features/studio/sections/offload-panel.tsx
++++ b/studio/frontend/src/features/studio/sections/offload-panel.tsx
+@@ -94,14 +94,24 @@ function useSweep(count: number): number {
+   const [pos, setPos] = useState(0);
+   useEffect(() => {
+     if (count <= 0) return;
+-    let frame = 0;
++    const step = SWEEP_MS / count;
+     const start = performance.now();
+-    const tick = (now: number) => {
+-      setPos(Math.floor(((now - start) % SWEEP_MS) / (SWEEP_MS / count)));
+-      frame = requestAnimationFrame(tick);
++    // One timer per position, not one per frame: nothing moves in between.
++    let timer = window.setTimeout(() => tick(), step);
++    const tick = () => {
++      window.clearTimeout(timer);
++      if (document.hidden) {
++        return;
++      }
++      const passed = performance.now() - start;
++      setPos(Math.floor((passed % SWEEP_MS) / step));
++      timer = window.setTimeout(tick, step - (passed % step) + 1);
++    };
++    document.addEventListener("visibilitychange", tick);
++    return () => {
++      window.clearTimeout(timer);
++      document.removeEventListener("visibilitychange", tick);
+     };
+-    frame = requestAnimationFrame(tick);
+-    return () => cancelAnimationFrame(frame);
+   }, [count]);
+   return pos;
+ }
+diff --git a/studio/frontend/src/features/training/api/history-api.ts b/studio/frontend/src/features/training/api/history-api.ts
+index 3eeb7deff4..ca5e6807d4 100644
+--- a/studio/frontend/src/features/training/api/history-api.ts
++++ b/studio/frontend/src/features/training/api/history-api.ts
+@@ -76,12 +76,53 @@ export async function listTrainingRuns(
+   return parseJson<TrainingRunListResponse>(response);
+ }
+ 
++const MAX_REQUEST_LIMIT = 200;
++
++/** The newest `wanted` runs, in as many requests as the server's page limit needs. */
++export async function listNewestTrainingRuns(
++  wanted: number,
++  signal?: AbortSignal,
++): Promise<TrainingRunListResponse> {
++  let runs: TrainingRunSummary[] = [];
++  let total = 0;
++  for (let attempt = 0; attempt < 3; attempt++) {
++    runs = [];
++    let offset = 0;
++    let firstTotal: number | null = null;
++    let shifted = false;
++    while (offset < wanted) {
++      const result = await listTrainingRuns(
++        Math.min(MAX_REQUEST_LIMIT, wanted - offset),
++        offset,
++        signal,
++      );
++      offset += result.runs.length;
++      firstTotal ??= result.total;
++      const seen = new Set(runs.map((run) => run.id));
++      const fresh = result.runs.filter((run) => !seen.has(run.id));
++      shifted ||=
++        result.total !== firstTotal || fresh.length < result.runs.length;
++      runs.push(...fresh);
++      total = result.total;
++      if (result.runs.length === 0 || offset >= result.total) {
++        break;
++      }
++    }
++    if (!shifted) {
++      break;
++    }
++  }
++  return { runs, total };
++}
++
+ export async function getTrainingRun(
+   runId: string,
+   signal?: AbortSignal,
++  options?: { metrics?: boolean },
+ ): Promise<TrainingRunDetailResponse> {
++  const query = options?.metrics === false ? "?include_metrics=false" : "";
+   const response = await authFetch(
+-    `/api/train/runs/${encodeURIComponent(runId)}`,
++    `/api/train/runs/${encodeURIComponent(runId)}${query}`,
+     { signal },
+   );
+   return parseJson<TrainingRunDetailResponse>(response);
+diff --git a/studio/frontend/src/features/training/hooks/use-duplicate-training-run.ts b/studio/frontend/src/features/training/hooks/use-duplicate-training-run.ts
+index f56a8b4b40..2796cea62f 100644
+--- a/studio/frontend/src/features/training/hooks/use-duplicate-training-run.ts
++++ b/studio/frontend/src/features/training/hooks/use-duplicate-training-run.ts
+@@ -30,7 +30,7 @@ export function useDuplicateTrainingRun() {
+     setPending(true);
+     const revision = useTrainingConfigStore.getState().userEditRevision;
+     try {
+-      const detail = await getTrainingRun(runId);
++      const detail = await getTrainingRun(runId, undefined, { metrics: false });
+       if (isTrainingStartPending(useTrainingRuntimeStore.getState())) {
+         return;
+       }
+diff --git a/studio/frontend/src/features/training/hooks/use-training-history-sidebar.ts b/studio/frontend/src/features/training/hooks/use-training-history-sidebar.ts
+index d67aadb7c4..bdec82b073 100644
+--- a/studio/frontend/src/features/training/hooks/use-training-history-sidebar.ts
++++ b/studio/frontend/src/features/training/hooks/use-training-history-sidebar.ts
+@@ -3,7 +3,7 @@
+ 
+ import { useCallback, useEffect, useRef, useState } from "react";
+ import { toast } from "@/lib/toast";
+-import { listTrainingRuns } from "../api/history-api";
++import { listNewestTrainingRuns, listTrainingRuns } from "../api/history-api";
+ import {
+   onTrainingRunDeleted,
+   onTrainingRunsChanged,
+@@ -12,7 +12,6 @@ import {
+ import type { TrainingRunSummary } from "../types/history";
+ 
+ const SIDEBAR_LIMIT = 20;
+-const MAX_REQUEST_LIMIT = 200;
+ const RUNNING_POLL_MS = 5000;
+ const INITIAL_RETRY_DELAYS_MS = [500, 1500, 3500];
+ const LOAD_FAILURE_TOAST_ID = "training-history-load-failure";
+@@ -39,30 +38,10 @@ export function useTrainingHistorySidebarItems(enabled: boolean) {
+     controllerRef.current = controller;
+     try {
+       const wanted = Math.max(SIDEBAR_LIMIT, loadedCountRef.current);
+-      let runs: TrainingRunSummary[] = [];
+-      let runTotal = 0;
+-      for (let attempt = 0; attempt < 3; attempt++) {
+-        runs = [];
+-        let offset = 0;
+-        let firstTotal: number | null = null;
+-        let shifted = false;
+-        while (offset < wanted) {
+-          const result = await listTrainingRuns(
+-            Math.min(MAX_REQUEST_LIMIT, wanted - offset),
+-            offset,
+-            controller.signal,
+-          );
+-          offset += result.runs.length;
+-          firstTotal ??= result.total;
+-          const seen = new Set(runs.map((run) => run.id));
+-          const fresh = result.runs.filter((run) => !seen.has(run.id));
+-          shifted ||= result.total !== firstTotal || fresh.length < result.runs.length;
+-          runs.push(...fresh);
+-          runTotal = result.total;
+-          if (result.runs.length === 0 || offset >= result.total) break;
+-        }
+-        if (!shifted) break;
+-      }
++      const { runs, total: runTotal } = await listNewestTrainingRuns(
++        wanted,
++        controller.signal,
++      );
+       if (controller.signal.aborted) {
+         return;
+       }
+diff --git a/studio/frontend/src/features/training/hooks/use-training-runtime-lifecycle.ts b/studio/frontend/src/features/training/hooks/use-training-runtime-lifecycle.ts
+index 508e0e23e4..f79d240da4 100644
+--- a/studio/frontend/src/features/training/hooks/use-training-runtime-lifecycle.ts
++++ b/studio/frontend/src/features/training/hooks/use-training-runtime-lifecycle.ts
+@@ -41,6 +41,17 @@ function shouldUseLiveSync(state: TrainingRuntimeStore): boolean {
+   return state.isTrainingRunning || state.phase === "training";
+ }
+ 
++/** Where the stream goes on: /status already brought the older steps, the last one again for its clock. */
++function streamResumeStep({
++  lastEventId,
++  historyPolledTo,
++}: TrainingRuntimeStore): number | null {
++  if (lastEventId === null || historyPolledTo === null) {
++    return lastEventId;
++  }
++  return Math.max(lastEventId, historyPolledTo - 1);
++}
++
+ function getTrainingErrorBody(state: TrainingRuntimeStore): string {
+   return sanitizeNotificationBody(
+     state.error ?? state.message,
+@@ -241,7 +252,7 @@ export function useTrainingRuntimeLifecycle(): void {
+         await streamTrainingProgress({
+           signal: controller.signal,
+           expectedJobId: scope.jobId,
+-          lastEventId: state.lastEventId,
++          lastEventId: streamResumeStep(state),
+           onOpen: () => {
+             if (!isCurrentStream()) {
+               controller.abort();
+@@ -358,9 +369,8 @@ export function useTrainingRuntimeLifecycle(): void {
+ 
+     let lastMetricsPollAt = 0;
+     const pollMetricsIfActive = () => {
+-      if (isIdle()) return;
+-      const s = runtimeStore.getState();
+-      if (shouldUseLiveSync(s) || s.currentStep > 0) {
++      // A finished run gets no new points; what is left of it comes with /status.
++      if (shouldUseLiveSync(runtimeStore.getState())) {
+         lastMetricsPollAt = Date.now();
+         void pollMetrics();
+       }
+diff --git a/studio/frontend/src/features/training/index.ts b/studio/frontend/src/features/training/index.ts
+index 9d1f70b0e0..80e7403f74 100644
+--- a/studio/frontend/src/features/training/index.ts
++++ b/studio/frontend/src/features/training/index.ts
+@@ -97,6 +97,7 @@ export type {
+   TrainingRunDeleteResponse,
+ } from "./types/history";
+ export {
++  listNewestTrainingRuns,
+   listTrainingRuns,
+   getTrainingRun,
+   deleteTrainingRun,
+diff --git a/studio/frontend/src/features/training/lib/resume-training-run.ts b/studio/frontend/src/features/training/lib/resume-training-run.ts
+index 66a1513616..ed5acfcea5 100644
+--- a/studio/frontend/src/features/training/lib/resume-training-run.ts
++++ b/studio/frontend/src/features/training/lib/resume-training-run.ts
+@@ -217,7 +217,7 @@ async function loadResumePayload(
+   runId: string,
+   attempt: ResumeTrainingStartAttempt,
+ ): Promise<TrainingStartRequest | null> {
+-  const detail = await getTrainingRun(runId);
++  const detail = await getTrainingRun(runId, undefined, { metrics: false });
+   if (!attempt.isPreflightActive()) {
+     return null;
+   }
+diff --git a/studio/frontend/src/lib/log-lines.ts b/studio/frontend/src/lib/log-lines.ts
+new file mode 100644
+index 0000000000..623e23d464
+--- /dev/null
++++ b/studio/frontend/src/lib/log-lines.ts
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++export const LOG_GROUP_SIZE = 100;
++
++export interface LogGroup<T> {
++  key: number;
++  start: number;
++  entries: T[];
++}
++
++/** Fixed absolute blocks: a trim touches only the first, an append only the last. */
++export function groupLogLines<T>(
++  lines: readonly T[],
++  base: number,
++  size: number = LOG_GROUP_SIZE,
++): LogGroup<T>[] {
++  const groups: LogGroup<T>[] = [];
++  let i = 0;
++  while (i < lines.length) {
++    const start = base + i;
++    const end = Math.min(lines.length, i + size - (start % size));
++    groups.push({
++      key: Math.floor(start / size),
++      start,
++      entries: lines.slice(i, end),
++    });
++    i = end;
++  }
++  return groups;
++}
++
++/** Number of the first line of a capped log: a line keeps its number when older ones are cut. */
++export function createLogBase(): (lines: readonly string[]) => number {
++  let seen: readonly string[] = [];
++  let base = 0;
++  return (lines) => {
++    let cut = 0;
++    while (
++      cut < seen.length &&
++      !(
++        seen.length - cut <= lines.length &&
++        lines[0] === seen[cut] &&
++        seen.every((line, i) => i < cut || line === lines[i - cut])
++      )
++    ) {
++      cut += 1;
++    }
++    base = cut < seen.length ? base + cut : 0;
++    seen = lines;
++    return base;
++  };
++}
