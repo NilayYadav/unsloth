@@ -1,0 +1,893 @@
+diff --git a/studio/frontend/src/features/library/components/library-cards.tsx b/studio/frontend/src/features/library/components/library-cards.tsx
+index 1b111fe6e6..783cfe07b4 100644
+--- a/studio/frontend/src/features/library/components/library-cards.tsx
++++ b/studio/frontend/src/features/library/components/library-cards.tsx
+@@ -236,9 +236,13 @@ interface ItemCardProps {
+   square?: boolean;
+ }
+ 
+-export function ItemCard({ order = 0, ...card }: ItemCardProps & { order?: number }) {
++export function ItemCard({
++  order = 0,
++  day = currentDay(),
++  ...card
++}: ItemCardProps & { order?: number; /** A card drawn yesterday is dated again. */ day?: string }) {
+   const placeholder = useRef<HTMLDivElement>(null);
+-  if (useBuilt(placeholder, order) === "built") return <BuiltItemCard {...card} day={currentDay()} />;
++  if (useBuilt(placeholder, order) === "built") return <BuiltItemCard {...card} day={day} />;
+   return <div ref={placeholder} className="aspect-square" style={{ minHeight: CARD_MIN_HEIGHT }} />;
+ }
+ 
+@@ -246,7 +250,7 @@ const BuiltItemCard = memo(function BuiltItemCard({
+   item,
+   menu = true,
+   square: squareOverride,
+-}: ItemCardProps & { /** A card drawn yesterday is dated again. */ day: string }) {
++}: ItemCardProps & { day: string }) {
+   const t = useT();
+   const locale = useLocale();
+   useTimeFormat();
+diff --git a/studio/frontend/src/features/library/components/library-list.tsx b/studio/frontend/src/features/library/components/library-list.tsx
+index 98151e49a2..8df87d4918 100644
+--- a/studio/frontend/src/features/library/components/library-list.tsx
++++ b/studio/frontend/src/features/library/components/library-list.tsx
+@@ -186,15 +186,18 @@ interface ItemRowProps {
+   favoriteMarks: boolean;
+ }
+ 
+-function ItemRow({ order, ...row }: ItemRowProps & { order: number }) {
++const ItemRow = memo(function ItemRow({
++  order,
++  ...row
++}: ItemRowProps & { order: number; /** A row drawn yesterday is dated again. */ day: string }) {
+   const placeholder = useRef<HTMLDivElement>(null);
+-  if (useBuilt(placeholder, order) === "built") return <BuiltItemRow {...row} day={currentDay()} />;
++  if (useBuilt(placeholder, order) === "built") return <BuiltItemRow {...row} />;
+   return (
+     <div ref={placeholder} className="py-2">
+       <div className="size-9" />
+     </div>
+   );
+-}
++});
+ 
+ const BuiltItemRow = memo(function BuiltItemRow({
+   item,
+@@ -203,7 +206,7 @@ const BuiltItemRow = memo(function BuiltItemRow({
+   onToggle,
+   activity,
+   favoriteMarks,
+-}: ItemRowProps & { /** A row drawn yesterday is dated again. */ day: string }) {
++}: ItemRowProps & { day: string }) {
+   const t = useT();
+   const actions = useLibraryActions();
+   const target = useMemo<LibraryTarget>(() => ({ kind: "item", item }), [item]);
+@@ -307,6 +310,7 @@ export function LibraryList({
+   ];
+   const allSelected = targets.length > 0 && targets.every((t) => selection.has(targetKey(t)));
+   const selecting = selection.size > 0;
++  const day = currentDay();
+ 
+   return (
+     <div>
+@@ -379,6 +383,7 @@ export function LibraryList({
+             activity={lastUsed(item.updatedAt, item.openedAt)}
+             favoriteMarks={favoriteMarks}
+             order={index}
++            day={day}
+           />
+         ))}
+       </div>
+diff --git a/studio/frontend/src/features/library/components/library-preview.tsx b/studio/frontend/src/features/library/components/library-preview.tsx
+index 336ff68d8d..dc6ba0fab3 100644
+--- a/studio/frontend/src/features/library/components/library-preview.tsx
++++ b/studio/frontend/src/features/library/components/library-preview.tsx
+@@ -297,7 +297,11 @@ function PreviewBody({
+     !mediaFailed && (body === "image" || body === "video") ? body : null;
+   const { url, error: urlError, retry } = useLibraryPreviewUrl(item, embedded);
+   const doc = useLibraryDocument(item, body === "document");
+-  const draftFile = useMemo(() => (draft === null ? null : new Blob([draft])), [draft]);
++  const documentDraft = body === "document" ? draft : null;
++  const draftFile = useMemo(
++    () => (documentDraft === null ? null : new Blob([documentDraft])),
++    [documentDraft],
++  );
+   const handleMediaError = () => {
+     if (!retry()) onMediaError();
+   };
+diff --git a/studio/frontend/src/features/library/favorites-store.ts b/studio/frontend/src/features/library/favorites-store.ts
+index cb9fa95686..f1e7e7a6fa 100644
+--- a/studio/frontend/src/features/library/favorites-store.ts
++++ b/studio/frontend/src/features/library/favorites-store.ts
+@@ -44,6 +44,9 @@ export const useLibraryFavoritesStore = create<FavoritesState>((set, get) => {
+   }
+ 
+   function apply(id: string, favorite: boolean): void {
++    if (get().ids.has(id) === favorite) {
++      return;
++    }
+     const ids = new Set(get().ids);
+     if (favorite) ids.add(id);
+     else ids.delete(id);
+diff --git a/studio/frontend/src/features/library/library-page.tsx b/studio/frontend/src/features/library/library-page.tsx
+index 7665fa5b62..29e5208112 100644
+--- a/studio/frontend/src/features/library/library-page.tsx
++++ b/studio/frontend/src/features/library/library-page.tsx
+@@ -42,6 +42,7 @@ import { AiSpeechIcon, MessageCircleIcon, StarPointedIcon, TestTubeOutlineIcon,
+ import { HugeiconsIcon } from "@hugeicons/react";
+ import { useNavigate, useRouter, useSearch } from "@tanstack/react-router";
+ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
++import { useShallow } from "zustand/shallow";
+ import {
+   chatAboutItems,
+   chatWithModel,
+@@ -82,6 +83,7 @@ import {
+   type NewAction,
+ } from "./components/library-toolbar";
+ import { audioWorkflowOptions } from "./audio-items";
++import { currentDay } from "./format";
+ import { EMPTY_FILTERS, type LibraryFilters, filtersActive, matchesFilters } from "./filters";
+ import { LIBRARY_TABS, type LibrarySearch, type LibraryTab } from "./search";
+ import { searchNames, shownName } from "./shown-name";
+@@ -250,12 +252,20 @@ function LibraryView({
+ }) {
+   const t = useT();
+   const navigate = useNavigate();
+-  const { items: allItems, folders, status, error, refresh, patchItem, removeItem, upload, addFolder, patchFolder, removeFolder, markOpened } =
++  const { items: allItems, folders, status, error, refresh, patchItem, patchItems, removeItems, upload, addFolder, patchFolder, removeFolder, markOpened } =
+     useLibraryStore();
+-  const settings = useLibrarySettingsStore();
+-  const items = useMemo(
+-    () => allItems.filter((item) => includedBySettings(item.id, settings, Boolean(item.threadId || item.projectId))),
+-    [allItems, settings],
++  // Opening a tab stores it as lastTab, which must not draw the page a second time.
++  const settings = useLibrarySettingsStore(useShallow((s) => ({ ...s, lastTab: null })));
++  const { showChatAttachments, showChatToolFiles, showGeneratedMedia, showFineTunes } = settings;
++  const items = useMemo(() => {
++    const sources = { showChatAttachments, showChatToolFiles, showGeneratedMedia, showFineTunes };
++    return allItems.filter((item) =>
++      includedBySettings(item.id, sources, Boolean(item.threadId || item.projectId)),
++    );
++  }, [allItems, showChatAttachments, showChatToolFiles, showGeneratedMedia, showFineTunes]);
++  const tabsWithItems = useMemo(
++    () => new Set(LIBRARY_TABS.filter((entry) => items.some(KIND_TABS[entry] ?? (() => true)))),
++    [items],
+   );
+   const view = useLibraryViewStore((s) => s.view);
+   const setView = useLibraryViewStore((s) => s.setView);
+@@ -281,10 +291,10 @@ function LibraryView({
+   const tabVisible = (entry: LibraryTab) => {
+     const visibility = settings.tabs[entry] ?? "always";
+     if (visibility === "hidden" || (entry === "models" && !settings.showFineTunes)) return false;
+-    return visibility === "always" || !loaded || items.some(KIND_TABS[entry] ?? (() => true));
++    return visibility === "always" || !loaded || tabsWithItems.has(entry);
+   };
+   const [preferred] = useState(() =>
+-    settings.startTab === "last" ? settings.lastTab : settings.startTab,
++    settings.startTab === "last" ? useLibrarySettingsStore.getState().lastTab : settings.startTab,
+   );
+   // Decided once on load so the tab does not jump when a file lands later.
+   const [emptyOnLoad, setEmptyOnLoad] = useState<boolean | null>(null);
+@@ -493,7 +503,7 @@ function LibraryView({
+   const fail = (message: string) => (err: unknown) =>
+     toast.error(message, { description: errorMessage(err) });
+ 
+-  const filesInFolder = (id: string) => {
++  const filesInFolder = useCallback((id: string) => {
+     const inside = new Set([id]);
+     for (let grew = true; grew; ) {
+       grew = false;
+@@ -507,7 +517,7 @@ function LibraryView({
+     return items.filter(
+       (item) => item.folderId !== null && inside.has(item.folderId) && isFileItem(item),
+     );
+-  };
++  }, [folders, items]);
+ 
+   const chatAbout = (item: LibraryItem) =>
+     void (item.model ? chatWithModel(navigate, item) : chatAboutItems(navigate, [item]));
+@@ -548,10 +558,12 @@ function LibraryView({
+       }
+       return true;
+     });
++    const files = roots.flatMap((target) => (target.kind === "item" ? [target.item.id] : []));
++    const moved = files.length > 0 ? patchItems(files, { folderId: destination }) : [];
+     const results = await Promise.allSettled(
+       roots.map((target) =>
+         target.kind === "item"
+-          ? patchItem(target.item.id, { folderId: destination })
++          ? moved.shift()
+           : patchFolder(target.folder.id, { parentId: destination }),
+       ),
+     );
+@@ -694,13 +706,14 @@ function LibraryView({
+     if (targets.some((t) => t.kind === "item" && t.item.id === search.item)) closePreview();
+     void removeExamples(examplesToDelete.current);
+     examplesToDelete.current = [];
+-    const results = await Promise.allSettled(
+-      targets.map((target) =>
+-        target.kind === "item"
+-          ? removeItem(target.item.id, target.item.fingerprint)
+-          : removeFolder(target.folder.id),
+-      ),
++    // Folders first: their files move out before a file that fails to go is put back.
++    const folderEdits = targets.map((target) =>
++      target.kind === "folder" ? removeFolder(target.folder.id) : null,
++    );
++    const itemEdits = removeItems(
++      targets.flatMap((target) => (target.kind === "item" ? [target.item] : [])),
+     );
++    const results = await Promise.allSettled(folderEdits.map((edit) => edit ?? itemEdits.shift()));
+     const failed = failureOf(targets, results, epoch);
+     if (failed) fail(t("library.toast.deleteFailed"))(failed);
+     if (folderId && targets.some((t) => t.kind === "folder" && t.folder.id === folderId)) {
+@@ -783,14 +796,28 @@ function LibraryView({
+     return () => window.removeEventListener("keydown", onKey);
+   }, [showsChats, selecting, orderedKeys, setSelection]);
+ 
+-  const selectedTargets = (): LibraryTarget[] => {
++  const selectedTargets = useMemo(() => {
+     const out: LibraryTarget[] = [];
++    if (selection.size === 0) {
++      return out;
++    }
+     for (const folder of visibleFolders)
+       if (selection.has(`folder:${folder.id}`)) out.push({ kind: "folder", folder });
+     for (const item of visibleItems)
+       if (selection.has(`item:${item.id}`)) out.push({ kind: "item", item });
+     return out;
+-  };
++  }, [selection, visibleFolders, visibleItems]);
++  const selectedFiles = useMemo(() => {
++    const out = new Map<string, LibraryItem>();
++    for (const target of selectedTargets) {
++      const files =
++        target.kind === "item"
++          ? [target.item].filter(isFileItem)
++          : filesInFolder(target.folder.id);
++      for (const file of files) out.set(file.id, file);
++    }
++    return [...out.values()];
++  }, [selectedTargets, filesInFolder]);
+ 
+   const bulkDestinations = () =>
+     folders.filter((folder) => {
+@@ -840,6 +867,32 @@ function LibraryView({
+   );
+ 
+ 
++  // The same elements while cards are ticked, so only the ticked ones redraw. A new day dates all again.
++  const day = currentDay();
++  const pictureGrid = tab === "images" && !folderId;
++  const itemsGrid = useMemo(
++    () =>
++      visibleItems.length > 0 && (
++        <Masonry
++          items={visibleItems}
++          getKey={(item) => item.id}
++          render={(item, index) => <ItemCard item={item} order={index} day={day} />}
++          ratio={cardRatio}
++          pictures={pictureGrid}
++        />
++      ),
++    [visibleItems, pictureGrid, day],
++  );
++  const favoriteCards = useMemo(
++    () =>
++      visibleItems.map((item, index) => ({
++        key: item.id,
++        node: <ItemCard item={item} order={index} day={day} />,
++        file: item,
++      })),
++    [visibleItems, day],
++  );
++
+   const uploadButton = (
+     <Button variant="muted" className="rounded-full" onClick={() => fileInput.current?.click()}>
+       {t("library.empty.uploadFiles")}
+@@ -847,15 +900,6 @@ function LibraryView({
+   );
+ 
+   function renderCards() {
+-    const itemsGrid = visibleItems.length > 0 && (
+-      <Masonry
+-        items={visibleItems}
+-        getKey={(item) => item.id}
+-        render={(item, index) => <ItemCard item={item} order={index} />}
+-        ratio={cardRatio}
+-        pictures={tab === "images" && !folderId}
+-      />
+-    );
+     if (folderId || tab === "all") {
+       const sectioned = !folderId;
+       return (
+@@ -952,15 +996,11 @@ function LibraryView({
+                   <Masonry
+                     items={[
+                       ...entries.cards,
+-                      ...visibleItems.map((item, index) => ({
+-                        key: item.id,
+-                        node: <ItemCard item={item} order={index} />,
+-                        ratio: cardRatio(item),
+-                      })),
++                      ...favoriteCards,
+                     ]}
+                     getKey={(entry) => entry.key}
+                     render={(entry) => entry.node}
+-                    ratio={(entry) => ("ratio" in entry ? entry.ratio : 1)}
++                    ratio={(entry) => ("file" in entry ? cardRatio(entry.file) : 1)}
+                   />
+                 </CardSelectionProvider>
+               </div>
+@@ -1066,44 +1106,32 @@ function LibraryView({
+         };
+ 
+   const selectedCount = selection.size;
+-  const selectedFiles = () => {
+-    const out = new Map<string, LibraryItem>();
+-    for (const target of selectedTargets()) {
+-      const files =
+-        target.kind === "item"
+-          ? [target.item].filter(isFileItem)
+-          : filesInFolder(target.folder.id);
+-      for (const file of files) out.set(file.id, file);
+-    }
+-    return [...out.values()];
+-  };
+   const selectedModel = () => {
+-    const targets = selectedTargets();
+-    const only = targets.length === 1 ? targets[0] : undefined;
++    const only = selectedTargets.length === 1 ? selectedTargets[0] : undefined;
+     return only?.kind === "item" && isModelItem(only.item) ? only.item : null;
+   };
+   const bulkChat = () => {
+     const model = selectedModel();
+     if (model) chatAbout(model);
+-    else void chatAboutItems(navigate, [...selectedFiles(), ...selectedExamples]);
++    else void chatAboutItems(navigate, [...selectedFiles, ...selectedExamples]);
+     setSelection(new Set());
+   };
+   const selectedExamples = examples.filter(({ id }) => selection.has(exampleSelectKey(id)));
+   const bulkJoin = () => {
+-    joinItems(selectedFiles());
++    joinItems(selectedFiles);
+     setSelection(new Set());
+   };
+   const bulkDownload = () => {
+-    const files = selectedFiles();
++    const files = selectedFiles;
+     setSelection(new Set());
+     void downloadLibraryItems(files, selectedExamples);
+   };
+   const bulkMove = (destination: string | null) => {
+-    void moveAll(selectedTargets(), destination);
++    void moveAll(selectedTargets, destination);
+     setSelection(new Set());
+   };
+   const deletableSelection = () =>
+-    selectedTargets().filter((t) => t.kind === "folder" || isDeletable(t.item));
++    selectedTargets.filter((t) => t.kind === "folder" || isDeletable(t.item));
+   const deleteText = pendingDelete ? deleteCopy(pendingDelete) : null;
+ 
+   const headerTabs = {
+@@ -1212,7 +1240,7 @@ function LibraryView({
+               type="button"
+               disabled={selectedModel() !== null
+                 ? selectedExamples.length > 0
+-                : selectedFiles().length === 0 && selectedExamples.length === 0}
++                : selectedFiles.length === 0 && selectedExamples.length === 0}
+               onClick={bulkChat}
+               className={cn(BAR_PILL, "bg-action text-background transition-opacity hover:opacity-85")}
+             >
+@@ -1221,7 +1249,7 @@ function LibraryView({
+             </button>
+             <button
+               type="button"
+-              disabled={selectedFiles().length === 0 && selectedExamples.length === 0}
++              disabled={selectedFiles.length === 0 && selectedExamples.length === 0}
+               onClick={bulkDownload}
+               className={cn(
+                 BAR_PILL,
+@@ -1231,7 +1259,7 @@ function LibraryView({
+               <HugeiconsIcon icon={Download01Icon} strokeWidth={1.75} className="size-4" />
+               {t("library.menu.download")}
+             </button>
+-            {selectedExamples.length === 0 && canJoin(selectedFiles()) && (
++            {selectedExamples.length === 0 && canJoin(selectedFiles) && (
+               <button
+                 type="button"
+                 onClick={bulkJoin}
+@@ -1270,7 +1298,7 @@ function LibraryView({
+               </DropdownMenuTrigger>
+               <DropdownMenuContent align="center" side="top" className="library-menu w-48">
+                 <DropdownMenuSub>
+-                  <DropdownMenuSubTrigger className="gap-2.5" disabled={selectedTargets().length === 0}>
++                  <DropdownMenuSubTrigger className="gap-2.5" disabled={selectedTargets.length === 0}>
+                     <HugeiconsIcon icon={FolderExportIcon} strokeWidth={1.75} className="size-icon" />
+                     {t("library.selection.move")}
+                   </DropdownMenuSubTrigger>
+diff --git a/studio/frontend/src/features/library/settings-store.ts b/studio/frontend/src/features/library/settings-store.ts
+index 4a26dae32a..07fa47c803 100644
+--- a/studio/frontend/src/features/library/settings-store.ts
++++ b/studio/frontend/src/features/library/settings-store.ts
+@@ -132,7 +132,13 @@ export const useLibrarySettingsStore = create<LibrarySettingsState>()(
+   ),
+ );
+ 
+-const SOURCE_SETTING: Record<string, keyof LibrarySettings> = {
++type SourceSetting =
++  | "showChatAttachments"
++  | "showChatToolFiles"
++  | "showGeneratedMedia"
++  | "showFineTunes";
++
++const SOURCE_SETTING: Record<string, SourceSetting> = {
+   attachment: "showChatAttachments",
+   sandbox: "showChatToolFiles",
+   image: "showGeneratedMedia",
+@@ -141,7 +147,7 @@ const SOURCE_SETTING: Record<string, keyof LibrarySettings> = {
+   model: "showFineTunes",
+ };
+ 
+-export function includedBySettings(itemId: string, settings: LibrarySettings, fromChat = false): boolean {
++export function includedBySettings(itemId: string, settings: Pick<LibrarySettings, SourceSetting>, fromChat = false): boolean {
+   const source = itemId.slice(0, itemId.indexOf(":"));
+   const key = SOURCE_SETTING[source];
+   if (!key || settings[key]) return true;
+diff --git a/studio/frontend/src/features/library/store.ts b/studio/frontend/src/features/library/store.ts
+index 0a309f776f..4b9d21f0fb 100644
+--- a/studio/frontend/src/features/library/store.ts
++++ b/studio/frontend/src/features/library/store.ts
+@@ -41,6 +41,8 @@ interface LibraryState {
+   error: string | null;
+   refresh: () => Promise<void>;
+   patchItem: (id: string, patch: ItemPatch) => Promise<void>;
++  /** One edit of the list for all of them, one request (and promise) each. */
++  patchItems: (ids: readonly string[], patch: ItemPatch) => Promise<void>[];
+   /** Files an edit in the folder of the picture it was made from (an item or a gallery id). */
+   keepBeside: (id: string, from: string) => void;
+   patchMedia: (
+@@ -49,6 +51,9 @@ interface LibraryState {
+     request: () => Promise<void>,
+   ) => Promise<void>;
+   removeItem: (id: string, fingerprint: string | undefined) => Promise<void>;
++  removeItems: (
++    targets: readonly Pick<LibraryItem, "id" | "fingerprint">[],
++  ) => Promise<void>[];
+   markOpened: (id: string) => void;
+   upload: (batch: LibraryUploadBatch, folderId: string | null) => Promise<string[]>;
+   addFolder: (name: string, parentId: string | null) => Promise<LibraryFolder>;
+@@ -99,56 +104,77 @@ let inTurn = takeTurns();
+ const changedGalleries = new Set<GalleryKind>();
+ 
+ export const useLibraryStore = create<LibraryState>((set, get) => {
+-  async function optimistic(
+-    apply: (state: LibraryState) => Partial<LibraryState>,
+-    request: () => Promise<void>,
+-    undoElsewhere?: () => void,
+-  ): Promise<void> {
++  // One edit of the lists for all `ids`, one request each; a failed one is undone by itself.
++  function optimisticEach(
++    ids: readonly string[],
++    apply: (state: LibraryState, ids: ReadonlySet<string>) => Partial<LibraryState>,
++    request: (id: string) => Promise<void>,
++    undoElsewhere?: (id: string) => void,
++  ): Promise<void>[] {
++    if (ids.length === 0) {
++      return [];
++    }
+     const before = get();
+-    const after = apply(before);
++    const after = apply(before, new Set(ids));
+     const epoch = getAuthSessionEpoch();
+     const started = session;
+     set(after);
+     edits += 1;
+-    inFlight += 1;
+-    try {
+-      await inTurn(() => {
+-        if (getAuthSessionEpoch() !== epoch) {
+-          throw new Error(translate("library.toast.signedOutBeforeSave"));
+-        }
+-        return request();
+-      });
+-    } catch (error) {
+-      if (started === session) {
+-        stale = true;
+-        undos.push(() => {
+-          if (getAuthSessionEpoch() !== epoch) return;
+-          set((state) => ({
+-            items: undoEdit(state.items, before.items, after.items),
+-            folders: undoEdit(state.folders, before.folders, after.folders),
+-          }));
+-          undoElsewhere?.();
+-        });
++    inFlight += ids.length;
++    // The lists right before and after this one, as if the edits had come one by one.
++    const step = (id: string, index: number): [LibraryState, Partial<LibraryState>] => {
++      if (ids.length === 1) {
++        return [before, after];
+       }
+-      throw error;
+-    } finally {
+-      if (started === session) inFlight -= 1;
+-      if (started === session && inFlight === 0) {
+-        const kinds = [...changedGalleries];
+-        changedGalleries.clear();
+-        kinds.forEach(notifyGalleryChanged);
+-      }
+-      if (started === session && inFlight === 0 && stale) {
+-        stale = false;
+-        const pending = undos;
+-        undos = [];
+-        const landed = snapshots;
+-        await get().refresh();
+-        if (snapshots === landed) for (const undo of pending.reverse()) undo();
++      const was = { ...before, ...apply(before, new Set(ids.slice(0, index))) };
++      return [was, apply(was, new Set([id]))];
++    };
++    return ids.map(async (id, index) => {
++      try {
++        await inTurn(() => {
++          if (getAuthSessionEpoch() !== epoch) {
++            throw new Error(translate("library.toast.signedOutBeforeSave"));
++          }
++          return request(id);
++        });
++      } catch (error) {
++        if (started === session) {
++          stale = true;
++          undos.push(() => {
++            if (getAuthSessionEpoch() !== epoch) return;
++            const [was, made] = step(id, index);
++            set((state) => ({
++              items: undoEdit(state.items, was.items, made.items),
++              folders: undoEdit(state.folders, was.folders, made.folders),
++            }));
++            undoElsewhere?.(id);
++          });
++        }
++        throw error;
++      } finally {
++        if (started === session) inFlight -= 1;
++        if (started === session && inFlight === 0) {
++          const kinds = [...changedGalleries];
++          changedGalleries.clear();
++          kinds.forEach(notifyGalleryChanged);
++        }
++        if (started === session && inFlight === 0 && stale) {
++          stale = false;
++          const pending = undos;
++          undos = [];
++          const landed = snapshots;
++          await get().refresh();
++          if (snapshots === landed) for (const undo of pending.reverse()) undo();
++        }
+       }
+-    }
++    });
+   }
+ 
++  const optimistic = async (
++    apply: (state: LibraryState) => Partial<LibraryState>,
++    request: () => Promise<void>,
++  ): Promise<void> => optimisticEach([""], apply, request)[0];
++
+   return {
+     items: [],
+     folders: [],
+@@ -196,19 +222,22 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
+         });
+       }
+     },
+-    patchItem: (id, patch) => {
+-      const star =
+-        patch.favorite !== undefined
+-          ? useLibraryFavoritesStore.getState().mark(id, patch.favorite)
++    patchItem: async (id, patch) => get().patchItems([id], patch)[0],
++    patchItems: (ids, patch) => {
++      const { favorite } = patch;
++      const stars =
++        favorite !== undefined
++          ? new Map(ids.map((id) => [id, useLibraryFavoritesStore.getState().mark(id, favorite)]))
+           : undefined;
+-      return optimistic(
+-        (state) => ({
++      return optimisticEach(
++        ids,
++        (state, changed) => ({
+           items: state.items.map((item) =>
+-            item.id === id ? { ...item, ...patch } : item,
++            changed.has(item.id) ? { ...item, ...patch } : item,
+           ),
+         }),
+-        () => updateLibraryItem(id, patch).finally(star?.settle),
+-        star?.undo,
++        (id) => updateLibraryItem(id, patch).finally(stars?.get(id)?.settle),
++        (id) => stars?.get(id)?.undo(),
+       );
+     },
+     patchMedia: (ids, { archived, ...media }, request) => {
+@@ -236,13 +265,24 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
+       if (folderId && made && !made.folderId) void patchItem(id, { folderId }).catch(() => undefined);
+     },
+     // A refresh since the confirmation opened may list a replacement file.
+-    removeItem: (id, fingerprint) => {
+-      const model = get().items.find((item) => item.id === id)?.model;
+-      const star = useLibraryFavoritesStore.getState().mark(id, false);
+-      stopLibraryAudioOf([id]);
+-      return optimistic(
+-        (state) => ({ items: state.items.filter((item) => item.id !== id) }),
+-        async () => {
++    removeItem: async (id, fingerprint) => get().removeItems([{ id, fingerprint }])[0],
++    removeItems: (targets) => {
++      const ids = targets.map(({ id }) => id);
++      const fingerprints = new Map(targets.map(({ id, fingerprint }) => [id, fingerprint]));
++      const models = new Map(
++        get().items.flatMap((item) =>
++          fingerprints.has(item.id) && item.model ? [[item.id, item.model] as const] : [],
++        ),
++      );
++      const stars = new Map(
++        ids.map((id) => [id, useLibraryFavoritesStore.getState().mark(id, false)]),
++      );
++      stopLibraryAudioOf(ids);
++      return optimisticEach(
++        ids,
++        (state, removed) => ({ items: state.items.filter((item) => !removed.has(item.id)) }),
++        async (id) => {
++          const model = models.get(id);
+           const epoch = getAuthSessionEpoch();
+           let versions: string[];
+           try {
+@@ -258,9 +298,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
+             if (id.startsWith("attachment:")) {
+               await prepareChatAttachmentDeletion(id.split(":").slice(2).join(":"));
+             }
+-            versions = await deleteLibraryItem(id, fingerprint);
++            versions = await deleteLibraryItem(id, fingerprints.get(id));
+           } finally {
+-            star.settle();
++            stars.get(id)?.settle();
+           }
+           // Another account's chats can hold an attachment of this id.
+           if (getAuthSessionEpoch() !== epoch) return;
+@@ -278,7 +318,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
+             });
+           }
+         },
+-        star.undo,
++        (id) => stars.get(id)?.undo(),
+       );
+     },
+     markOpened: (id) => {
+diff --git a/studio/frontend/src/features/profile/hooks/use-personalization-sync.ts b/studio/frontend/src/features/profile/hooks/use-personalization-sync.ts
+index 939a713cc8..598327c370 100644
+--- a/studio/frontend/src/features/profile/hooks/use-personalization-sync.ts
++++ b/studio/frontend/src/features/profile/hooks/use-personalization-sync.ts
+@@ -646,34 +646,35 @@ export function usePersonalizationSync(enabled: boolean): void {
+ 
+   useEffect(() => {
+     if (!enabled || hydratedGeneration !== authGenerationRef.current) return;
+-    const current = payload(
+-      {
+-        displayName,
+-        nickname,
+-        avatarDataUrl,
+-        avatarShape,
+-        showGreetingSloth,
+-        greetingStyle,
+-        greetingIcon,
+-        greetingIconDataUrl,
+-        greetingText,
+-        greetingImageDataUrl,
+-      },
+-      theme,
+-      palette,
+-      customization,
+-      language,
+-    );
+-    const currentSerialized = serialized(current);
+     const replacedRevision =
+       useAppearanceCustomStore.getState().replacedRevision;
+-    if (
+-      currentSerialized === lastSavedRef.current &&
+-      replacedRevision === savedRevisionRef.current
+-    ) {
+-      return;
+-    }
++    // Imported fonts and pictures make this megabytes: not on every step of a drag.
+     const id = window.setTimeout(() => {
++      const current = payload(
++        {
++          displayName,
++          nickname,
++          avatarDataUrl,
++          avatarShape,
++          showGreetingSloth,
++          greetingStyle,
++          greetingIcon,
++          greetingIconDataUrl,
++          greetingText,
++          greetingImageDataUrl,
++        },
++        theme,
++        palette,
++        customization,
++        language,
++      );
++      const currentSerialized = serialized(current);
++      if (
++        currentSerialized === lastSavedRef.current &&
++        replacedRevision === savedRevisionRef.current
++      ) {
++        return;
++      }
+       queuedSaveRef.current = {
+         data: current,
+         generation: authGenerationRef.current,
+diff --git a/studio/frontend/src/features/settings/components/appearance-custom-controls.tsx b/studio/frontend/src/features/settings/components/appearance-custom-controls.tsx
+index e2e08698ef..a8d83fc74c 100644
+--- a/studio/frontend/src/features/settings/components/appearance-custom-controls.tsx
++++ b/studio/frontend/src/features/settings/components/appearance-custom-controls.tsx
+@@ -332,7 +332,8 @@ function FontSelect({
+       value={font}
+       onSelect={() => select(font)}
+       data-checked={value === font}
+-      className="cursor-pointer rounded-md"
++      // Hundreds of fonts: only the rows in view are laid out. Every row is one line high.
++      className="cursor-pointer rounded-md [content-visibility:auto] [contain-intrinsic-block-size:1lh]"
+     >
+       <span
+         className="min-w-0 truncate"
+diff --git a/studio/frontend/src/features/settings/components/archived-media-dialog.tsx b/studio/frontend/src/features/settings/components/archived-media-dialog.tsx
+index da8458949c..a2680f6618 100644
+--- a/studio/frontend/src/features/settings/components/archived-media-dialog.tsx
++++ b/studio/frontend/src/features/settings/components/archived-media-dialog.tsx
+@@ -37,6 +37,7 @@ import {
+ import {
+   deleteGalleryImage,
+   fetchGalleryObjectUrl,
++  galleryThumbnailUrl,
+   getGallery,
+   setGalleryImageFlags,
+ } from "@/features/images/api";
+@@ -309,7 +310,7 @@ export function ArchivedMediaView({ kind }: { kind: ArchivedMediaKind }) {
+         try {
+           if (isImages || kind === "videos") {
+             const { url, bytes } = isImages
+-              ? await fetchGalleryObjectUrl(row.url)
++              ? await fetchGalleryObjectUrl(galleryThumbnailUrl(row.url))
+               : await videoThumbnailQueue.run(() =>
+                   fetchGalleryVideoThumbnail(row.id),
+                 );
+diff --git a/studio/frontend/src/features/settings/stores/appearance-custom-store.ts b/studio/frontend/src/features/settings/stores/appearance-custom-store.ts
+index 8759c9bf09..788e86790e 100644
+--- a/studio/frontend/src/features/settings/stores/appearance-custom-store.ts
++++ b/studio/frontend/src/features/settings/stores/appearance-custom-store.ts
+@@ -534,7 +534,20 @@ export function migrateAppearanceMenuDefault(
+ }
+ 
+ export function isDefaultCustomization(c: AppearanceCustomization): boolean {
+-  return JSON.stringify(c) === JSON.stringify(DEFAULT_CUSTOMIZATION);
++  return (
++    c.importedFonts.length === 0 &&
++    JSON.stringify(c) === JSON.stringify(DEFAULT_CUSTOMIZATION)
++  );
++}
++
++/** Every part not in `partial` stays the same object, so nothing that shows it redraws. */
++function withPatch(
++  c: AppearanceCustomization,
++  partial: Partial<AppearanceCustomization>,
++): AppearanceCustomization {
++  const clean = sanitizeCustomization({ ...c, importedFonts: [], ...partial });
++  const kept = Object.entries(c).filter(([key]) => !(key in partial));
++  return { ...clean, ...Object.fromEntries(kept) };
+ }
+ 
+ interface AppearanceCustomState {
+@@ -571,15 +584,11 @@ export const useAppearanceCustomStore = create<AppearanceCustomState>()(
+         })),
+       patch: (partial) =>
+         set((state) => ({
+-          customization: sanitizeCustomization({
+-            ...state.customization,
+-            ...partial,
+-          }),
++          customization: withPatch(state.customization, partial),
+         })),
+       addImportedFont: (font) =>
+         set((state) => ({
+-          customization: sanitizeCustomization({
+-            ...state.customization,
++          customization: withPatch(state.customization, {
+             importedFonts: [
+               ...state.customization.importedFonts.filter(
+                 (f) => f.name !== font.name,
+@@ -592,8 +601,7 @@ export const useAppearanceCustomStore = create<AppearanceCustomState>()(
+         set((state) => {
+           const c = state.customization;
+           return {
+-            customization: sanitizeCustomization({
+-              ...c,
++            customization: withPatch(c, {
+               importedFonts: c.importedFonts.filter((f) => f.name !== name),
+               uiFont: c.uiFont === name ? null : c.uiFont,
+               headingFont: c.headingFont === name ? null : c.headingFont,
+diff --git a/studio/frontend/src/features/settings/tabs/agents-tab.tsx b/studio/frontend/src/features/settings/tabs/agents-tab.tsx
+index bd39b1894e..93af0d7de5 100644
+--- a/studio/frontend/src/features/settings/tabs/agents-tab.tsx
++++ b/studio/frontend/src/features/settings/tabs/agents-tab.tsx
+@@ -52,6 +52,8 @@ import { Tick02Icon } from "@/lib/tick-icon";
+ import { cn } from "@/lib/utils";
+ import { ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
+ import { Copy01Icon } from "@/lib/copy-icon";
++import { keepSame } from "@/lib/keep-same";
++import { visibleInterval } from "@/lib/visible-interval";
+ import { HugeiconsIcon } from "@hugeicons/react";
+ import {
+   useCallback,
+@@ -879,7 +881,7 @@ export function AgentsTab() {
+     try {
+       const status = await getInferenceStatus();
+       if (seq !== statusSeq.current) return;
+-      setHealth(status);
++      setHealth((shown) => keepSame(shown, status));
+       applyStatus(status);
+       setStatusSettled(true);
+     } catch {
+@@ -890,10 +892,10 @@ export function AgentsTab() {
+ 
+   useEffect(() => {
+     void syncStatus();
+-    const timer = window.setInterval(syncStatus, STATUS_POLL_MS);
++    const stopPolling = visibleInterval(syncStatus, STATUS_POLL_MS);
+     return () => {
+       ++statusSeq.current;
+-      window.clearInterval(timer);
++      stopPolling();
+     };
+   }, [syncStatus]);
+ 
+diff --git a/studio/frontend/src/features/settings/tabs/voice-tab.tsx b/studio/frontend/src/features/settings/tabs/voice-tab.tsx
+index accae8bae6..47de9005b0 100644
+--- a/studio/frontend/src/features/settings/tabs/voice-tab.tsx
++++ b/studio/frontend/src/features/settings/tabs/voice-tab.tsx
+@@ -62,6 +62,7 @@ import { isTauri } from "@/lib/api-base";
+ import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
+ import { MicIcon } from "@/lib/mic-icon";
+ import { toast } from "@/lib/toast";
++import { visibleInterval } from "@/lib/visible-interval";
+ import {
+   Search01Icon,
+ } from "@hugeicons/core-free-icons";
+@@ -845,6 +846,7 @@ export function VoiceTab() {
+       return;
+     }
+     let cancelled = false;
++    let stopPolling: (() => void) | undefined;
+     void (async () => {
+       // Only the first poll shows "checking" so polling does not flicker.
+       setSttPhase((phase) => (phase === "idle" ? "checking" : phase));
+@@ -950,10 +952,8 @@ export function VoiceTab() {
+           setSttDevice(engineStatus.device);
+           setSttYieldedGpu(engineStatus.yielded_gpu === true);
+           setSttPhase("ready");
+-          window.setTimeout(
+-            () => {
+-              if (!cancelled) setStatusNonce((n) => n + 1);
+-            },
++          stopPolling = visibleInterval(
++            () => setStatusNonce((n) => n + 1),
+             Math.max(
+               1000,
+               Math.min(engineStatus.keep_alive_seconds * 1000, 15_000),
+@@ -970,6 +970,7 @@ export function VoiceTab() {
+     })();
+     return () => {
+       cancelled = true;
++      stopPolling?.();
+     };
+   }, [
+     isLocalEngine,
