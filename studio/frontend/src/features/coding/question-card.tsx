@@ -30,10 +30,12 @@ import {
 import type { CodingRun } from "./run-session";
 import type { NativeAnswer, NativeQuestion } from "./run-types";
 import {
+  lastApproval,
   type NumberedOption,
   NumberedOptionCard,
   type OptionPager,
   Pager,
+  SETTLE_MS,
 } from "./ui";
 
 // A pointer or digit pick on a single-choice page moves on after this beat, so
@@ -261,7 +263,7 @@ export function useQuestionWizard({
     advance,
     pick,
     confirm: (label) => {
-      if (!editable) return;
+      if (!editable || Date.now() - lastApproval.at < SETTLE_MS) return;
       cancelAdvance();
       if (question.allow_multiple) {
         if (hasAnswer(answer)) advance();

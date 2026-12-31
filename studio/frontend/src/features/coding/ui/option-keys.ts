@@ -19,6 +19,11 @@ export type OptionKeyAction =
   | { kind: "select"; index: number }
   | null;
 
+/** A new request takes the last one's place, so a double click must not answer it too. */
+export const SETTLE_MS = 500;
+/** When an approval was last answered, for a question that takes its place. */
+export const lastApproval = { at: 0 };
+
 /**
  * What a key does in a numbered option card. Digits choose their option, Enter chooses the
  * selected one, Esc chooses the cancel option, and the arrows move the selection. While the user

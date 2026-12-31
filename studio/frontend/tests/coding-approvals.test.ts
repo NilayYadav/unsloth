@@ -16,7 +16,7 @@ import type {
   NativeUserRequest,
   ToolApprovalDetails,
 } from "../src/features/coding/run-types.ts";
-import { optionKeyAction } from "../src/features/coding/ui/option-keys.ts";
+import * as optionKeys from "../src/features/coding/ui/option-keys.ts";
 import * as workspaceModel from "../src/features/coding/workspace-model.ts";
 import { loadWithStubs } from "./helpers/module-stubs.ts";
 
@@ -361,6 +361,7 @@ type CardProps = {
   options: { id: string; label: string; cancel?: boolean }[];
   defaultSelected: number;
   onChoose: (option: CardProps["options"][number], via: string) => void;
+  onMove: () => void;
   pager: {
     index: number;
     total: number;
@@ -371,6 +372,7 @@ type CardProps = {
 let card: CardProps | null = null;
 const portals: React.ReactElement[] = [];
 const allowed: [string, string][] = [];
+const { optionKeyAction } = optionKeys;
 const { PendingApproval } = loadWithStubs<typeof ApprovalView>(
   new URL("../src/features/coding/pending-approval.tsx", import.meta.url),
   {
@@ -399,6 +401,7 @@ const { PendingApproval } = loadWithStubs<typeof ApprovalView>(
     "./subagent": subagentModule,
     "./question-flow": questionFlow,
     "./ui": {
+      ...optionKeys,
       DiffCount: () => null,
       NumberedOptionCard: (props: CardProps) => {
         card = props;
@@ -485,7 +488,7 @@ function decide(
     return card as CardProps;
   };
   /** A key pressed in the empty composer input, as the card maps it. */
-  const press = async (key: string) => {
+  const press = async (key: string, afterMs = 1000) => {
     const shown = render();
     const action = optionKeyAction(
       { key, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
@@ -493,8 +496,14 @@ function decide(
       shown.defaultSelected,
       Boolean(typed),
     );
-    if (action?.kind === "choose")
-      shown.onChoose(shown.options[action.index], action.via);
+    const now = Date.now;
+    Date.now = () => now() + afterMs;
+    try {
+      if (action?.kind === "choose")
+        shown.onChoose(shown.options[action.index], action.via);
+    } finally {
+      Date.now = now;
+    }
     await new Promise((resolve) => setImmediate(resolve));
     return action;
   };
@@ -552,6 +561,22 @@ test("digits, Enter and Esc answer the approval from the empty input", async () 
   const three = decide(gitStatus());
   await three.press("3");
   assert.deepEqual(three.selected()?.selected_options, ["Deny"]);
+});
+
+test("the second half of a double click never answers the request that replaced the first", async () => {
+  for (const key of ["1", "Enter", "Escape"]) {
+    const next = decide(gitStatus());
+    await next.press(key, 350);
+    assert.equal(next.sent.length, 0, `${key} right after the card appeared`);
+    await next.press(key, 600);
+    assert.equal(next.sent.length, 1, `${key} once the card has settled`);
+  }
+  const moved = decide(gitStatus());
+  const shown = moved.render();
+  shown.onMove();
+  shown.onChoose(shown.options[0], "key");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(moved.sent.length, 1, "an arrow key shows the card was seen");
 });
 
 test("Enter on a destructive command denies, because Deny is selected", async () => {

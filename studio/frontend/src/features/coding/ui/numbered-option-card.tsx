@@ -57,6 +57,7 @@ export function NumberedOptionCard({
   options,
   defaultSelected = 0,
   onChoose,
+  onMove,
   typing = false,
   disabled = false,
   headingRef,
@@ -76,6 +77,8 @@ export function NumberedOptionCard({
   options: readonly NumberedOption[];
   defaultSelected?: number;
   onChoose: (option: NumberedOption, via: OptionChoice) => void;
+  /** An arrow key moved the selection. */
+  onMove?: () => void;
   /** The input outside the shell holds text. An input inside the shell is read on each key. */
   typing?: boolean;
   /** While an answer is on its way, nothing chooses again. */
@@ -91,8 +94,8 @@ export function NumberedOptionCard({
   const details = useId();
   const root = useRef<HTMLDivElement>(null);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
-  const latest = useRef({ options, selected, onChoose, typing, disabled });
-  latest.current = { options, selected, onChoose, typing, disabled };
+  const latest = useRef({ options, selected, onChoose, onMove, typing, disabled });
+  latest.current = { options, selected, onChoose, onMove, typing, disabled };
   useEffect(() => {
     const scope = root.current?.closest<HTMLElement>(KEY_SCOPE) ?? root.current;
     if (!scope) return;
@@ -101,6 +104,7 @@ export function NumberedOptionCard({
         options,
         selected,
         onChoose,
+        onMove,
         typing: held,
         disabled,
       } = latest.current;
@@ -127,6 +131,8 @@ export function NumberedOptionCard({
       }
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat && action.kind === "choose") return;
+      if (!event.repeat && action.kind === "select") onMove?.();
       // The selection follows every pick, so Enter confirms the option a digit picked.
       setSelected(action.index);
       // Enter and Space activate the focused button. Only move focus if

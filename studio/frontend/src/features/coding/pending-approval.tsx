@@ -32,7 +32,7 @@ import { projectFilesApi } from "./project-files-api";
 import { questionLive, requestPager } from "./question-flow";
 import type { CodingRunState } from "./run-session";
 import { agentTitle } from "./subagent";
-import { DiffCount, NumberedOptionCard } from "./ui";
+import { DiffCount, lastApproval, NumberedOptionCard, SETTLE_MS } from "./ui";
 import {
   type Approval,
   approvalDestructive,
@@ -96,6 +96,8 @@ function ApprovalDecision({
   const reason = form.answers[0]?.freeform_text ?? "";
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [shownAt] = useState(Date.now);
+  const moved = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const composerSurfaceRef = useSurfaceRef<HTMLTextAreaElement>(COMPOSER_SURFACE);
   const live = liveFor(state, decision);
@@ -136,7 +138,8 @@ function ApprovalDecision({
   };
   const deny = () => send("Deny", reason.trim() || null);
   const choose = async (choice: ApprovalChoice) => {
-    if (disabled) return;
+    if (disabled || (!moved.current && Date.now() - shownAt < SETTLE_MS)) return;
+    lastApproval.at = Date.now();
     if (choice === "deny") return void deny();
     setWorking(true);
     setError(null);
@@ -163,6 +166,9 @@ function ApprovalDecision({
       <NumberedOptionCard
         key={approval.id}
         headingRef={heading}
+        onMove={() => {
+          moved.current = true;
+        }}
         icon={
           name ? (
             <span className="grid size-5 place-items-center rounded-[6px] bg-secondary [&>svg]:size-3.5">

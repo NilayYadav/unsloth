@@ -12,6 +12,7 @@ import type * as ApprovalModule from "../src/features/coding/pending-approval.ts
 import type * as QuestionCardModule from "../src/features/coding/question-card.tsx";
 import * as approvalModule from "../src/features/coding/approval.ts";
 import * as childTypes from "../src/features/coding/child-types.ts";
+import * as optionKeys from "../src/features/coding/ui/option-keys.ts";
 import * as workspaceModel from "../src/features/coding/workspace-model.ts";
 import * as lucide from "lucide-react";
 import * as questionFlow from "../src/features/coding/question-flow.ts";
@@ -200,7 +201,7 @@ function loadQuestionCard() {
       "@/components/ui/button": { Button: "button" },
       "lucide-react": lucide,
       "./question-flow": questionFlow,
-      "./ui": optionCard(),
+      "./ui": { ...optionCard(), ...optionKeys },
     },
   );
   /** The connected composer pieces, as the composer places them. */
@@ -720,7 +721,7 @@ test("the composer presents only a host-confirmed approval with the complete eff
       "@/components/ui/button": { Button: "button" }, "@/lib/utils": { cn: (...parts: unknown[]) => parts.filter(Boolean).join(" ") },
       "lucide-react": lucide, "./api": { alwaysAllowCommand: async () => {} }, "./approval": approvalModule,
       "./child-types": childTypes, "./panel-controller": { useCodingPanel: () => ({ open() {} }) }, "./project-files-api": { projectFilesApi: {} }, "./subagent": subagentModule,
-      "./question-flow": questionFlow, "./ui": { ...optionCard(), DiffCount: () => null },
+      "./question-flow": questionFlow, "./ui": { ...optionCard(), ...optionKeys, DiffCount: () => null },
       "./workspace-model": workspaceModel },
   );
   const h = harness();
@@ -862,6 +863,34 @@ test("with several requests pending, an earlier question of this request stays o
     assert.match(html, /aria-label="Previous question"/);
     assert.match(html.replace(/<[^>]+>/g, ""), /Question 2 of 2/);
   } finally {
+    h.run.detach();
+  }
+});
+
+test("the second Enter of an approval never answers the question that follows it", async () => {
+  const card = loadQuestionCard();
+  const h = harness();
+  try {
+    await h.start(waiting());
+    const form = questionForm(h.run.getSnapshot());
+    assert.ok(form);
+    let confirm: (label: string) => void = () => {};
+    function Question() {
+      confirm = card.useQuestionWizard({ form, run: h.run, live: true, focus: false, onReleaseFocus() {} })!.confirm;
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(Question));
+    const label = form.question.questions[0].options[0].label;
+    optionKeys.lastApproval.at = Date.now();
+    confirm(label);
+    assert.deepEqual(h.calls, []);
+    assert.deepEqual(form.answers, questionForm(h.run.getSnapshot())?.answers);
+    optionKeys.lastApproval.at = 0;
+    confirm(label);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.calls.length, 1);
+  } finally {
+    optionKeys.lastApproval.at = 0;
     h.run.detach();
   }
 });
