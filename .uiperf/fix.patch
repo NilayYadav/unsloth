@@ -1,0 +1,573 @@
+diff --git a/studio/backend/core/research_runs.py b/studio/backend/core/research_runs.py
+index 5299b82f72..c02cb79d87 100644
+--- a/studio/backend/core/research_runs.py
++++ b/studio/backend/core/research_runs.py
+@@ -7,6 +7,7 @@ import weakref
+ from core.training.account_jobs import account_is_retired, account_key, job_accounts
+ from utils.account_context import arun_as, current_account, current_account_id, run_as
+ import asyncio
++import contextlib
+ import hashlib
+ import json
+ import math
+@@ -2199,12 +2200,15 @@ class ResearchSupervisor:
+     def __init__(
+         self,
+         app: Any,
+-        poll_seconds: float = 0.5,
++        poll_seconds: float = 5.0,
+     ) -> None:
+         _supervisors.add(self)
+         self.job_account = None
+         self.app = app
++        # Only the fallback for what cannot call wake(): another process, or a lease that ran out.
+         self.poll_seconds = poll_seconds
++        self._wake: asyncio.Event | None = None
++        self._wake_loop: asyncio.AbstractEventLoop | None = None
+         self.worker_id = uuid.uuid4().hex
+         self._stopping = asyncio.Event()
+         self._task: asyncio.Task | None = None
+@@ -2236,10 +2240,18 @@ class ResearchSupervisor:
+                 await asyncio.to_thread(run_as, account, db.release_worker_leases, self.worker_id)
+ 
+     def wake(self) -> None:
+-        pass
++        # Routes call this from worker threads.
++        if self._wake_loop is not None:
++            with contextlib.suppress(RuntimeError):  # The loop is closed: the server is stopping.
++                self._wake_loop.call_soon_threadsafe(self._wake.set)
++
++    async def _wait_for_wake(self, seconds: float) -> None:
++        with contextlib.suppress(asyncio.TimeoutError):
++            await asyncio.wait_for(self._wake.wait(), timeout = seconds)
+ 
+     def cancel(self, run_id: str) -> None:
+         self._cancel_events.setdefault(account_key(run_id), threading.Event()).set()
++        self.wake()
+ 
+     def _cancel_event(self, run_id: str) -> threading.Event:
+         return self._cancel_events.setdefault(account_key(run_id), threading.Event())
+@@ -2523,14 +2535,18 @@ class ResearchSupervisor:
+         self.note_server_address(getattr(request, "scope", {}).get("server"))
+ 
+     async def _loop(self) -> None:
++        self._wake = asyncio.Event()
++        self._wake_loop = asyncio.get_running_loop()
+         while not self._stopping.is_set():
++            # Cleared before looking, so a wake during this pass is not lost.
++            self._wake.clear()
+             try:
+                 if self._server_port() is None:
+-                    await asyncio.sleep(self.poll_seconds)
++                    await self._wait_for_wake(min(self.poll_seconds, 0.5))
+                     continue
+                 account, run = await asyncio.to_thread(self._claim_account_run)
+                 if run is None:
+-                    await asyncio.sleep(self.poll_seconds)
++                    await self._wait_for_wake(self.poll_seconds)
+                     continue
+                 self.job_account = account
+                 try:
+diff --git a/studio/backend/hub/services/training_downloads.py b/studio/backend/hub/services/training_downloads.py
+index 6ff0e93dca..8f5141a61d 100644
+--- a/studio/backend/hub/services/training_downloads.py
++++ b/studio/backend/hub/services/training_downloads.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import sys
+ import weakref
+ import re
+ from typing import Optional
+@@ -50,6 +51,26 @@ def claim(service, job_id: str, repo_id: Optional[str]) -> Optional[str]:
+     return key
+ 
+ 
++def expected() -> bool:
++    """Whether this account has a training download, or a run that may still start one."""
++    registry = download_registry.get_models_registry()
++    for ref in registry.active_job_refs():
++        if (
++            ref.metadata is not None
++            and ref.metadata.owner == OWNER
++            and download_lifecycle.download_belongs_to_account(registry, ref.key)
++        ):
++            return True
++    # Not imported just to ask: without the module nothing was started.
++    module = sys.modules.get("core.training.diffusion_training_service")
++    service = getattr(module, "_service", None)
++    if service is None or not service.is_active():
++        return False
++    from core.training.account_jobs import job_is_foreign
++
++    return not job_is_foreign(service)
++
++
+ def settle(
+     key: Optional[str],
+     outcome: str = "idle",
+diff --git a/studio/backend/routes/chat_history.py b/studio/backend/routes/chat_history.py
+index 11737d53d3..c40de55d85 100644
+--- a/studio/backend/routes/chat_history.py
++++ b/studio/backend/routes/chat_history.py
+@@ -1156,15 +1156,25 @@ _REVISION_THREADS_MAX = 50
+ class ChatHistoryRevisionResponse(BaseModel):
+     revision: int
+     threads: dict[str, int]
++    # Left out unless asked for.
++    trainingDownloads: Optional[bool] = None
+ 
+ 
+-@router.get("/revision", response_model = ChatHistoryRevisionResponse)
++@router.get(
++    "/revision",
++    response_model = ChatHistoryRevisionResponse,
++    response_model_exclude_none = True,
++)
+ def chat_history_revision(
+     response: Response,
+     thread_id: list[str] = Query(default_factory = list, alias = "threadId"),
++    training: bool = False,
+     current_subject: str = Depends(get_current_subject),
+ ):
+-    """Change counters other devices poll, so a chat open elsewhere picks up writes made here."""
++    """Change counters other devices poll, so a chat open elsewhere picks up writes made here.
++
++    ``training`` adds ``trainingDownloads``: whether a page should look for training downloads now.
++    """
+     if len(thread_id) > _REVISION_THREADS_MAX:
+         raise HTTPException(
+             status_code = 400,
+@@ -1175,7 +1185,14 @@ def chat_history_revision(
+         # A deleted thread and a thread predating the counters both read zero.
+         if threads[thread_id[0]] or get_chat_thread(thread_id[0]) is not None:
+             response.headers[CHAT_SOURCE_HEADER] = chat_revision_source()
+-    return ChatHistoryRevisionResponse(revision = revision, threads = threads)
++    expected = None
++    if training:
++        from hub.services import training_downloads
++
++        expected = training_downloads.expected()
++    return ChatHistoryRevisionResponse(
++        revision = revision, threads = threads, trainingDownloads = expected
++    )
+ 
+ 
+ @router.get("/threads/{thread_id}", response_model = ChatThread)
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 7dbf598101..719be7900c 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -27398,8 +27398,13 @@ async def get_api_monitor(
+     current_subject: str = Depends(get_current_subject),
+     window_seconds: int = 0,
+     since: Optional[float] = None,
++    known: Optional[str] = None,
+ ):
+-    """Return recent OpenAI-compatible API activity for Unsloth."""
++    """Return recent OpenAI-compatible API activity for Unsloth.
++
++    ``known`` is the ``entries_token`` of the entries the caller still holds, empty for none.
++    While it matches, ``entries`` stays empty and ``entries_unchanged`` is true.
++    """
+     # Off-loop: first get_inference_backend() waits on hardware detection.
+     active_model, context_length, queue, direct_busy, additional = await asyncio.to_thread(
+         lambda: (
+@@ -27425,6 +27430,13 @@ async def get_api_monitor(
+         operating_status = "ready"
+     else:
+         operating_status = "idle"
++    entries = api_monitor.snapshot(include_details = False, subject = current_subject)
++    held = {}
++    if known is not None:
++        token = _hashlib.sha256(json.dumps(entries).encode()).hexdigest()
++        held = {"entries_token": token, "entries_unchanged": token == known}
++        if token == known:
++            entries = []
+     return {
+         "status": operating_status,
+         # The browser clock may differ; the monitor dates snapshots against this.
+@@ -27435,7 +27447,8 @@ async def get_api_monitor(
+         "queue": queue,
+         "additional_models": additional,
+         "logging_enabled": api_monitor.enabled,
+-        "entries": api_monitor.snapshot(include_details = False, subject = current_subject),
++        "entries": entries,
++        **held,
+         **(
+             {"activity": api_monitor.activity(current_subject, window_seconds, since)}
+             if window_seconds > 0
+@@ -31640,6 +31653,7 @@ def _audio_cpp_runtime_status() -> dict:
+ async def stt_status(
+     model: Optional[str] = None,
+     check_transformers: bool = True,
++    resident_only: bool = False,
+     current_subject: str = Depends(get_current_subject),
+ ):
+     """Report STT availability and which model, if any, is resident.
+@@ -31648,6 +31662,7 @@ async def stt_status(
+     custom Hugging Face repository beyond the curated defaults.
+     ``check_transformers = false`` leaves out the check that imports PyTorch and
+     Transformers: Transformers ``available`` is then null, for not checked.
++    ``resident_only`` answers from memory with only what each engine holds.
+     """
+     if account_access.managed_account() and model:
+         # Transformers resolver refuses mtmd/audio.cpp keys, which would 500 a status poll.
+@@ -31674,6 +31689,24 @@ async def stt_status(
+     ggml = stt_ggml_sidecar.get_ggml_stt_sidecar()
+     mtmd = stt_mtmd_sidecar.get_mtmd_stt_sidecar()
+     audiocpp = stt_audiocpp_sidecar.get_audio_cpp_stt_sidecar()
++    if resident_only:
++        status = {
++            engine: {
++                "loaded_model": holder.loaded_model,
++                "loading": holder.is_loading(),
++                "device": holder.device,
++            }
++            for engine, holder in (
++                ("transformers", sidecar),
++                ("mtmd", mtmd),
++                ("gguf", ggml),
++                ("audiocpp", audiocpp),
++            )
++        }
++        status.update(status["transformers"])
++        if account_access.managed_account():
++            status = await asyncio.to_thread(_account_stt_status, status)
++        return status
+     audiocpp_downloaded = await asyncio.to_thread(stt_audiocpp_sidecar.downloaded_model_ids)
+     # Choosing the launch backend can run the binary's --version.
+     audio_cpp_runtime = await asyncio.to_thread(_audio_cpp_runtime_status)
+diff --git a/studio/backend/storage/chat_generation_runs_db.py b/studio/backend/storage/chat_generation_runs_db.py
+index 29c0e6e833..9ec857acae 100644
+--- a/studio/backend/storage/chat_generation_runs_db.py
++++ b/studio/backend/storage/chat_generation_runs_db.py
+@@ -1125,6 +1125,16 @@ def reconcile_runs(
+     conn = _connect()
+     settled: list[str] = []
+     try:
++        # The sweep finds nothing nearly every minute, so look before taking the writer lock.
++        if (
++            stale_after_ms is not None
++            and conn.execute(
++                "SELECT 1 FROM chat_generation_runs "
++                "WHERE status IN ('queued','running','cancelling') LIMIT 1"
++            ).fetchone()
++            is None
++        ):
++            return []
+         conn.execute("BEGIN IMMEDIATE")
+         completed = now_ms()
+         sql = """SELECT id, status, cancel_requested FROM chat_generation_runs
+diff --git a/studio/backend/storage/research_runs_db.py b/studio/backend/storage/research_runs_db.py
+index f51702f06e..5f5bf0030a 100644
+--- a/studio/backend/storage/research_runs_db.py
++++ b/studio/backend/storage/research_runs_db.py
+@@ -1009,7 +1009,7 @@ _CLAIMABLE_SQL = """SELECT r.id FROM research_runs r
+ 
+ 
+ def _has_claimable(now: int) -> bool:
+-    """Read-only so the twice-a-second idle poll never takes the writer lock; BEGIN IMMEDIATE here turned slow writers elsewhere into database is locked errors."""
++    """Read-only so the idle poll never takes the writer lock; BEGIN IMMEDIATE here turned slow writers elsewhere into database is locked errors."""
+     conn = get_connection()
+     try:
+         return conn.execute(_CLAIMABLE_SQL, (now,)).fetchone() is not None
+diff --git a/studio/frontend/src/features/chat/api/chat-api.ts b/studio/frontend/src/features/chat/api/chat-api.ts
+index 9bc9ce683c..0021309009 100644
+--- a/studio/frontend/src/features/chat/api/chat-api.ts
++++ b/studio/frontend/src/features/chat/api/chat-api.ts
+@@ -33,6 +33,7 @@ import {
+   withModelLoadNotice,
+ } from "@/lib/model-lifecycle-events";
+ import { takeSseFrame } from "@/lib/sse-framing";
++import { noteTrainingAnswer } from "@/lib/training-download-signal";
+ import type { EditedFile, NetChange } from "../lib/chat-edits";
+ import type { AgentsMdRecord } from "../utils/agents-md";
+ import { showLoadWarning } from "../utils/load-warning-toast";
+@@ -470,6 +471,8 @@ function isApiMonitorEntry(
+   return typeof entry?.id === "string" && typeof entry.endpoint === "string";
+ }
+ 
++let heldEntries: { token: string; entries: ApiMonitorEntry[] } | null = null;
++
+ // Reject truncated 2xx here: callers merge in a React state updater, where a throw replaces the page.
+ export async function getApiMonitor(
+   windowSeconds?: number,
+@@ -478,13 +481,29 @@ export async function getApiMonitor(
+   const params = new URLSearchParams();
+   if (windowSeconds) params.set("window_seconds", String(windowSeconds));
+   if (since != null) params.set("since", String(since));
+-  const response = await authFetch(
+-    `/api/inference/monitor${params.size ? `?${params}` : ""}`,
+-  );
+-  const snapshot = await parseJsonOrThrow<ApiMonitorResponse | null>(response);
+-  if (!Array.isArray(snapshot?.entries) || !snapshot.entries.every(isApiMonitorEntry)) {
++  // The token names the content, so an answer to another account or an older poll never matches.
++  const held = heldEntries;
++  params.set("known", held?.token ?? "");
++  const response = await authFetch(`/api/inference/monitor?${params}`);
++  const answer = await parseJsonOrThrow<
++    | (ApiMonitorResponse & {
++        // biome-ignore lint/style/useNamingConvention: API schema
++        entries_token?: string;
++        // biome-ignore lint/style/useNamingConvention: API schema
++        entries_unchanged?: boolean;
++      })
++    | null
++  >(response);
++  if (!Array.isArray(answer?.entries) || !answer.entries.every(isApiMonitorEntry)) {
+     throw new Error("Invalid API monitor response");
+   }
++  const {
++    entries_token: token,
++    entries_unchanged: unchanged,
++    ...snapshot
++  } = answer;
++  if (unchanged && held) return { ...snapshot, entries: held.entries };
++  if (token) heldEntries = { token, entries: snapshot.entries };
+   return snapshot;
+ }
+ 
+@@ -1347,13 +1366,14 @@ export async function getChatHistoryRevision(
+ ): Promise<ChatHistoryRevision | null> {
+   const query = new URLSearchParams();
+   for (const threadId of threadIds) query.append("threadId", threadId);
+-  const encoded = query.toString();
+-  const response = await authFetch(
+-    `/api/chat/revision${encoded ? `?${encoded}` : ""}`,
+-    { signal },
+-  );
++  query.set("training", "true");
++  const askedAt = performance.now();
++  const response = await authFetch(`/api/chat/revision?${query}`, { signal });
+   if (response.status === 404 || response.status === 405) return null;
+-  const data = await parseJsonOrThrow<ChatHistoryRevision>(response);
++  const { trainingDownloads, ...data } = await parseJsonOrThrow<
++    ChatHistoryRevision & { trainingDownloads?: boolean }
++  >(response);
++  noteTrainingAnswer(trainingDownloads, askedAt);
+   return { ...data, source: response.headers?.get(CHAT_SOURCE_HEADER) ?? undefined };
+ }
+ 
+diff --git a/studio/frontend/src/features/hub/download-manager/use-training-downloads.tsx b/studio/frontend/src/features/hub/download-manager/use-training-downloads.tsx
+index ec4a236067..687dbe9182 100644
+--- a/studio/frontend/src/features/hub/download-manager/use-training-downloads.tsx
++++ b/studio/frontend/src/features/hub/download-manager/use-training-downloads.tsx
+@@ -13,6 +13,11 @@ import {
+   MODEL_LOAD_TOAST_CLASSNAMES,
+ } from "@/features/chat/components/model-load-status";
+ import { toast } from "@/lib/toast";
++import {
++  forgetTrainingQuiet,
++  onTrainingExpected,
++  trainingQuietMs,
++} from "@/lib/training-download-signal";
+ import { formatBytes } from "../lib/format";
+ import { getAllActiveModelDownloads } from "./api";
+ import { DOWNLOAD_KIND } from "./constants";
+@@ -118,11 +123,16 @@ export function useTrainingDownloads(enabled: boolean): void {
+       },
+     });
+     const poller = startVisibilityPoll(
+-      () => discovery.poll(),
++      () => (trainingQuietMs() > 0 ? Promise.resolve(true) : discovery.poll()),
+       (hidden) =>
+-        hidden ? HIDDEN_POLL_INTERVAL_MS : VISIBLE_DISCOVERY_INTERVAL_MS,
++        Math.max(
++          trainingQuietMs(),
++          hidden ? HIDDEN_POLL_INTERVAL_MS : VISIBLE_DISCOVERY_INTERVAL_MS,
++        ),
+     );
++    const stopListening = onTrainingExpected(poller.refresh);
+     const reset = () => {
++      forgetTrainingQuiet();
+       discovery.reset();
+       for (const job of Object.values(getState().jobs)) {
+         if (isTrainingDownloadVariant(job.variant)) removeJob(job.key);
+@@ -145,6 +155,7 @@ export function useTrainingDownloads(enabled: boolean): void {
+     return () => {
+       discovery.dispose();
+       poller.stop();
++      stopListening();
+       unsubscribe();
+       clearNotices();
+       window.removeEventListener(AUTH_SESSION_CLEARED_EVENT, reset);
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index dffb7d131c..64c8210bca 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -7,6 +7,7 @@ import { dropVramBudgetRetry, loadVramBudgetSettings, settleVramBudgetSave, setV
+ import { authFetch } from "@/features/auth";
+ import { readFastApiError } from "@/lib/format-fastapi-error";
+ import { parseLoadJson } from "@/lib/multi-model-refusal";
++import { whileTrainingStarts } from "@/lib/training-download-signal";
+ import { PADDED_REPLY_HEADER, readPaddedReply } from "@/lib/padded-reply";
+ import { withAllowOversizedLoad } from "@/lib/unified-memory-load-refusal";
+ import {
+@@ -971,11 +972,13 @@ export async function startDiffusionTraining(
+   body: DiffusionTrainingStartRequest,
+ ): Promise<{ job_id: string; status: string }> {
+   return parseJson(
+-    await authFetch("/api/train/diffusion/start", {
+-      method: "POST",
+-      headers: { "Content-Type": "application/json" },
+-      body: JSON.stringify(body),
+-    }),
++    await whileTrainingStarts(
++      authFetch("/api/train/diffusion/start", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify(body),
++      }),
++    ),
+   );
+ }
+ 
+diff --git a/studio/frontend/src/features/loaded-models/loaded-models-api.ts b/studio/frontend/src/features/loaded-models/loaded-models-api.ts
+index 28d8c53602..7510ec84b8 100644
+--- a/studio/frontend/src/features/loaded-models/loaded-models-api.ts
++++ b/studio/frontend/src/features/loaded-models/loaded-models-api.ts
+@@ -59,7 +59,7 @@ async function readSttStatus(
+   signal?: AbortSignal,
+ ): Promise<SttStatusResponse | null> {
+   const response = await authFetch(
+-    "/api/inference/audio/stt/status?check_transformers=false",
++    "/api/inference/audio/stt/status?check_transformers=false&resident_only=true",
+     { signal },
+   );
+   if (!response.ok) return null;
+diff --git a/studio/frontend/src/hooks/use-tauri-backend.ts b/studio/frontend/src/hooks/use-tauri-backend.ts
+index bab78d3a9a..5045b0833a 100644
+--- a/studio/frontend/src/hooks/use-tauri-backend.ts
++++ b/studio/frontend/src/hooks/use-tauri-backend.ts
+@@ -707,7 +707,10 @@ export function useTauriBackend(shellReady = false) {
+     setBackendStatus("not-installed");
+   }, []);
+ 
++  const approvingElevationRef = useRef(false);
+   const approveElevation = useCallback(async () => {
++    if (approvingElevationRef.current) return;
++    approvingElevationRef.current = true;
+     const resume = elevationResumeRef.current ?? "install";
+     try {
+       const { invoke } = await import("@tauri-apps/api/core");
+@@ -726,6 +729,8 @@ export function useTauriBackend(shellReady = false) {
+       }
+     } catch (e) {
+       setBackendError(String(e), resume === "repair" ? "repair-error" : "install-error");
++    } finally {
++      approvingElevationRef.current = false;
+     }
+   }, [elevationPackages]);
+ 
+diff --git a/studio/frontend/src/hooks/use-tauri-update.ts b/studio/frontend/src/hooks/use-tauri-update.ts
+index e0003f9861..315b3e5b65 100644
+--- a/studio/frontend/src/hooks/use-tauri-update.ts
++++ b/studio/frontend/src/hooks/use-tauri-update.ts
+@@ -522,7 +522,6 @@ export function useTauriUpdate(externalServerPort: number | null = null) {
+   }
+ 
+   async function retryUpdate() {
+-    updatingRef.current = false;
+     await runInstall(true);
+   }
+ 
+@@ -546,9 +545,11 @@ export function useTauriUpdate(externalServerPort: number | null = null) {
+   }
+ 
+   async function skipAndRestart() {
++    if (updatingRef.current) return;
++    updatingRef.current = true;
+     const skippedError = error;
+-    if (!(await crashCleanupReady())) return;
+     try {
++      if (!(await crashCleanupReady())) return;
+       const { invoke } = await import("@tauri-apps/api/core");
+       await invoke("start_server", { port: 8888 });
+       if (skippedError) {
+@@ -565,6 +566,8 @@ export function useTauriUpdate(externalServerPort: number | null = null) {
+       retainFailure(msg, phaseRef.current ?? "backend");
+       setError(msg);
+       updateStatus("error");
++    } finally {
++      updatingRef.current = false;
+     }
+   }
+ 
+diff --git a/studio/frontend/src/lib/training-download-signal.ts b/studio/frontend/src/lib/training-download-signal.ts
+new file mode 100644
+index 0000000000..2d76a75ca5
+--- /dev/null
++++ b/studio/frontend/src/lib/training-download-signal.ts
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++/** The chat history poll says every 4 s whether a training download may appear. While it keeps saying no, nobody has to ask for the list. */
++export const QUIET_MS = 6_000;
++const CHANNEL = "unsloth.training-start";
++
++let quietUntil = 0;
++let askAfter = 0;
++let starting = 0;
++let channel: BroadcastChannel | null = null;
++const listeners = new Set<() => void>();
++
++function lookNow(): void {
++  quietUntil = 0;
++  askAfter = performance.now();
++  for (const listener of [...listeners]) listener();
++}
++
++/** How long the last "no" still holds; 0 without one, as with an older server. */
++export function trainingQuietMs(): number {
++  return Math.max(0, quietUntil - performance.now());
++}
++
++export function forgetTrainingQuiet(): void {
++  quietUntil = 0;
++  askAfter = performance.now();
++}
++
++export function noteTrainingAnswer(
++  expected: boolean | undefined,
++  askedAt: number,
++): void {
++  if (expected === undefined) return;
++  if (expected) {
++    if (trainingQuietMs() > 0) lookNow();
++    return;
++  }
++  // An answer asked for before a start says nothing about it.
++  if (starting === 0 && askedAt >= askAfter)
++    quietUntil = performance.now() + QUIET_MS;
++}
++
++/** Looks at once, and all the while the start is sent, as the server may list the download before it answers. */
++export async function whileTrainingStarts<T>(start: Promise<T>): Promise<T> {
++  starting += 1;
++  lookNow();
++  try {
++    return await start;
++  } finally {
++    starting -= 1;
++    lookNow();
++    channel?.postMessage(null);
++  }
++}
++
++/** Calls back when it is time to look: a start in this browser, or a "yes" after a "no". */
++export function onTrainingExpected(listener: () => void): () => void {
++  listeners.add(listener);
++  if (!channel && typeof BroadcastChannel !== "undefined") {
++    channel = new BroadcastChannel(CHANNEL);
++    channel.onmessage = lookNow;
++  }
++  return () => {
++    listeners.delete(listener);
++    if (listeners.size > 0) return;
++    channel?.close();
++    channel = null;
++  };
++}

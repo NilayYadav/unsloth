@@ -1,0 +1,33 @@
+name: uiperf idle1
+on: {push: {branches: ['uiperf-ws5-act-idle1']}}
+permissions: {contents: read, actions: read}
+concurrency: {group: "uiperf-${{ github.ref }}", cancel-in-progress: true}
+defaults: {run: {shell: bash}}
+jobs:
+  act:
+    strategy: {fail-fast: false, matrix: {mode: [count, time]}}
+    name: ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    env: {PYTHONUTF8: '1'}
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v5
+        with: {node-version: 24}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - run: |
+          set -x; mkdir -p out ../fix; tar c --exclude=.git . | tar x -C ../fix; (cd ../fix && patch -p1 -s < .uiperf/fix.patch)
+          (npm ci --prefix studio --no-fund --no-audit > /dev/null 2>&1; cd studio/frontend && npm ci --no-fund --no-audit > /dev/null) &
+          (pip install -q uv; uv pip install -q --system -r studio/backend/requirements/studio.txt psutil pillow numpy gguf 'playwright>=1.45,<2'; playwright install --with-deps chromium > /dev/null 2>&1) & wait
+          export SRC_base="$PWD" SRC_fix="$(cd ../fix && pwd)" DIST_base="$PWD/../dist_base" DIST_fix="$PWD/../dist_fix" WORKSPACE="$PWD"
+          (cd studio/frontend && npx vite build --config vite.long-thread.config.ts --outDir "$DIST_base" 2>&1 | tail -1)
+          rm -rf studio/frontend/src.base; mv studio/frontend/src studio/frontend/src.base; cp -r ../fix/studio/frontend/src studio/frontend/src
+          (cd studio/frontend && npx vite build --config vite.long-thread.config.ts --outDir "$DIST_fix" 2>&1 | tail -1)
+          rm -rf studio/frontend/src; mv studio/frontend/src.base studio/frontend/src
+          mkdir -p .uiperf/hook; mv .uiperf/sitecustomize.py .uiperf/hook/
+          set +ex; set -o pipefail; python -u .uiperf/idle.py ${{ matrix.mode }} $([ ${{ matrix.mode }} = time ] && echo 3 || echo 1) 2>&1 | tee out/${{ matrix.mode }}.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "act-${{ matrix.mode }}", path: out, retention-days: 5}
