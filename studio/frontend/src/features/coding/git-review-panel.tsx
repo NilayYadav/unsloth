@@ -32,6 +32,7 @@ import {
 import type { CommitAction } from "./commit-actions";
 import { CommitBox, type WriteFromDiff } from "./commit-box";
 import { GitReviewDiff } from "./git-review-diff";
+import { projectPath } from "./git-review-lines";
 import {
   type GitCapabilities,
   type GitChanges,
@@ -92,6 +93,8 @@ const comparisons: Record<GitComparison, { label: string; empty: string }> = {
 export interface GitSource {
   api: GitWorkspaceClient;
   workspace: GitWorkspace;
+  /** The chat's folder, which can be inside the checkout. */
+  project: string;
   /** The default comparison's listing, which the host reads for every surface. */
   changes: ReadState<GitChanges>;
   refreshKey: number;
@@ -319,7 +322,7 @@ export function GitReviewPanel({
   writeFromDiff: WriteFromDiff | null;
   worktree: ReactNode;
 }) {
-  const { api, workspace, refresh, can } = git;
+  const { api, workspace, project, refresh, can } = git;
   const [comparison, setComparison] = useState(defaultComparison(workspace));
   const { changes, error } = useGitChanges(git, comparison, visible);
   const [selected, setSelected] = useState<string | null | undefined>(
@@ -479,7 +482,7 @@ export function GitReviewPanel({
                   <PatchView
                     patch={patch}
                     error={patchError}
-                    path={item.path}
+                    path={projectPath(workspace.checkout, project, item.path)}
                     onReference={onReference}
                     onRefresh={refresh}
                   />
@@ -507,6 +510,7 @@ export function gitSource(host: PanelHost): GitSource | null {
   return {
     api: gitWorkspace(host.conversation),
     workspace: host.git.workspace,
+    project: host.conversation.cwd ?? host.git.workspace.checkout,
     changes: host.git.changes,
     refreshKey: host.git.refreshKey,
     refresh: host.panel.refreshGit,

@@ -66,6 +66,21 @@ export function changedLines(patch: string): Set<number> {
   return lines;
 }
 
+const parts = (path: string) => path.split(/[\\/]+/).filter(Boolean);
+
+/** Git names files from the repository's root, the agent from its project folder inside it. */
+export function projectPath(checkout: string, project: string, path: string): string {
+  const root = parts(checkout);
+  const folder = parts(project);
+  if (!root.every((name, index) => name.toLowerCase() === folder[index]?.toLowerCase()))
+    return path;
+  const inside = folder.slice(root.length);
+  const file = parts(path);
+  let shared = 0;
+  while (shared < inside.length && inside[shared] === file[shared]) shared++;
+  return [...inside.slice(shared).map(() => ".."), ...file.slice(shared)].join("/");
+}
+
 /** What "Add to chat" writes: `@path:44-46`, or the removed lines of `@path`. */
 export function lineReference(path: string, range: LineRange): string {
   const token = fileMentionToken({ path, kind: "file" }) ?? path;

@@ -34,7 +34,7 @@ import {
   gitSource,
   usePatch,
 } from "./git-review-panel";
-import { changedLines, lineReference } from "./git-review-lines";
+import { changedLines, lineReference, projectPath } from "./git-review-lines";
 import { type GitFile, addToChat } from "./git-workspace-api";
 import {
   type PanelView,
@@ -467,10 +467,18 @@ export function ProjectFilesPanel({
 
   const comparison = git ? defaultComparison(git.workspace) : "uncommitted";
   const listing = git?.changes.phase === "ready" ? git.changes.value : null;
+  const checkout = git?.workspace.checkout;
+  const project = git?.project;
   const changed = useMemo(
     () =>
-      listing ? new Map(listing.files.map((file) => [file.path, file])) : null,
-    [listing],
+      listing && checkout && project
+        ? new Map(
+            listing.files
+              .map((file) => [projectPath(checkout, project, file.path), file] as const)
+              .filter(([path]) => !path.startsWith("../")),
+          )
+        : null,
+    [listing, checkout, project],
   );
   const selected = files.activeTab();
   const treeVisible = treeOpen ?? (!selected || !compact);

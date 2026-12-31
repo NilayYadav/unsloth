@@ -6,6 +6,7 @@ import {
   changedLines,
   lineReference,
   patchRows,
+  projectPath,
   selectDiffLines,
 } from "../src/features/coding/git-review-lines.ts";
 import { changedTreeRows } from "../src/features/coding/project-files.ts";
@@ -25,6 +26,17 @@ const patch = [
   "",
 ].join("\n");
 const rows = patchRows(patch);
+
+test("a repository path is named from the project folder the agent works in", () => {
+  const named = (project: string, path: string, checkout = "/repo") =>
+    projectPath(checkout, project, path);
+  assert.equal(named("/repo", "pkg/web/w.js"), "pkg/web/w.js");
+  assert.equal(named("/repo/pkg/web", "pkg/web/src/w.js"), "src/w.js");
+  assert.equal(named("/repo/pkg/web", "pkg/api/a.py"), "../api/a.py");
+  assert.equal(named("/repo/pkg/web", "README.md"), "../../README.md");
+  assert.equal(named("C:\\Work\\repo\\pkg", "pkg/a b.ts", "c:/work/repo"), "a b.ts");
+  assert.equal(named("/elsewhere", "pkg/w.js"), "pkg/w.js");
+});
 
 test("lines picked in a diff become an @file reference in new-file numbers", () => {
   const picked = selectDiffLines(rows, 7, 5);

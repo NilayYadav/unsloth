@@ -145,6 +145,7 @@ function source(can: GitCapabilities): GitSource {
   return {
     api,
     workspace,
+    project: workspace.checkout,
     changes: { phase: "ready", value: listing },
     refreshKey: 0,
     refresh() {},
