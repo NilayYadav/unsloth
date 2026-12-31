@@ -73,6 +73,15 @@ impl Tool for WriteFileTool {
             Err(e) => return ToolResult::error(format!("Invalid input: {e}")),
         };
 
+        // Missing parents are created below. A deleted project folder must stay deleted.
+        if !ctx.working_dir.is_dir() {
+            return ToolResult::error(format!(
+                "The project folder {} no longer exists, so nothing was written. Ask the user where it is now.",
+                ctx.working_dir.display()
+            ))
+            .with_retry_policy(ToolRetryPolicy::Refused);
+        }
+
         // Never write between another tool's read and its rows.
         let access = file_access::write_files(ctx).await;
         let path = match crate::path_guidance::contained_path(&input.path, "path", ctx) {

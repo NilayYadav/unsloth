@@ -292,6 +292,23 @@ mod tests {
         assert!(!result.content.contains("outside secret"), "{label}");
     }
 
+    #[tokio::test]
+    async fn a_deleted_project_folder_is_not_recreated() {
+        let layout = layout();
+        std::fs::remove_dir_all(&layout.project).unwrap();
+        let input = json!({"path": "sub/new.txt", "content": "new"});
+        let write = crate::file_write::WriteFileTool;
+        let refused = write.execute(input.clone(), &layout.ctx).await;
+        assert!(refused.is_error, "{}", refused.content);
+        assert!(refused.content.contains("no longer exists"));
+        assert!(!layout.project.exists());
+
+        std::fs::create_dir(&layout.project).unwrap();
+        let written = write.execute(input, &layout.ctx).await;
+        assert!(!written.is_error, "{}", written.content);
+        assert!(layout.project.join("sub/new.txt").exists());
+    }
+
     fn escapes(layout: &Layout, name: &str) -> Vec<(String, PathBuf)> {
         let target = layout.outside.join(name);
         let mut paths = vec![
