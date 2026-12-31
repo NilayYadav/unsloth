@@ -15,7 +15,12 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from auth import storage
-from core.coding_connections import MESSAGES, connection_request, responses_connection_request
+from core.coding_connections import (
+    GEMINI,
+    MESSAGES,
+    connection_request,
+    responses_connection_request,
+)
 from core.inference import usage_cap
 from core.inference.openai_codex_auth import CodexAuthError
 from core.inference.openai_codex_client import CodexQuotaError, CodexTransportError
@@ -171,12 +176,24 @@ async def messages(connection_id: str, request: Request):
     )
 
 
+@router.post("/{connection_id}/v1/models/{model}:streamGenerateContent")
+async def generate_content(connection_id: str, model: str, request: Request):
+    return await _provider_response(
+        connection_id, request, partial(connection_request, api_format = GEMINI), model
+    )
+
+
 @router.post("/{connection_id}/v1/responses")
 async def responses(connection_id: str, request: Request):
     return await _provider_response(connection_id, request, responses_connection_request)
 
 
-async def _provider_response(connection_id: str, request: Request, resolve):
+async def _provider_response(
+    connection_id: str,
+    request: Request,
+    resolve,
+    model: str | None = None,
+):
     from core.coding_runtime import connection_account_for
 
     scheme, _, bearer = request.headers.get("Authorization", "").partition(" ")
@@ -191,6 +208,8 @@ async def _provider_response(connection_id: str, request: Request, resolve):
         payload = await request.json()
     except ValueError:
         raise HTTPException(400, "Invalid provider request.") from None
+    if model and isinstance(payload, dict):
+        payload = {**payload, "model": model}
     if not isinstance(payload, dict) or not isinstance(payload.get("model"), str):
         raise HTTPException(400, "Supply a model for this connection.")
     binding = bind_account(account)

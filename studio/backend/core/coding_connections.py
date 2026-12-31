@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from urllib.parse import quote, urlparse
 
 from fastapi import HTTPException
@@ -11,6 +12,10 @@ from fastapi import HTTPException
 from core.inference import usage_cap
 from core.inference.external_provider import (
     _ANTHROPIC_THINKING_BUDGETS,
+    _GEMINI3_FAMILY,
+    _GEMINI3_PRO,
+    _GEMINI_DUMMY_THOUGHT_SIGNATURE,
+    _GEMINI_RESTRICTED_GENERATION,
     _OPENAI_REASONING_SUMMARY_UNSUPPORTED,
     _anthropic_model_newer_than_specs,
     _anthropic_text_is_sendable,
@@ -32,10 +37,12 @@ from storage import providers_db
 
 
 CHAT_COMPLETIONS, MESSAGES, RESPONSES = "chat_completions", "anthropic_messages", "responses"
+GEMINI = "google_generative_ai"
 _OUTPUT_LIMITS = {
     CHAT_COMPLETIONS: ("max_completion_tokens", "max_tokens"),
     MESSAGES: ("max_tokens",),
     RESPONSES: ("max_output_tokens",),
+    GEMINI: ("maxOutputTokens",),
 }
 
 
@@ -60,18 +67,20 @@ def _api_format(row: dict | None) -> str | None:
     if kind == "openai" and _is_openai_family_cloud(base_url):
         # Azure has not been tried with Code.
         return RESPONSES if urlparse(base_url).hostname == "api.openai.com" else None
-    if info.get("openai_compatible", True) or (
-        kind == "gemini" and not speaks_native_gemini(row["base_url"])
-    ):
-        return CHAT_COMPLETIONS
-    return None
+    if kind == "gemini":
+        return GEMINI if speaks_native_gemini(base_url) else CHAT_COMPLETIONS
+    return CHAT_COMPLETIONS if info.get("openai_compatible", True) else None
 
 
 def _selected_models(row: dict) -> list[str]:
-    if row["models"]:
-        return row["models"]
-    from routes.providers import cached_catalog_models
-    return provider_default_models(row["provider_type"], cached_catalog_models())
+    models = row["models"]
+    if not models:
+        from routes.providers import cached_catalog_models
+        models = provider_default_models(row["provider_type"], cached_catalog_models())
+    if row["provider_type"] == "gemini":
+        # Picture models refuse tools.
+        models = [m for m in models if "-image" not in m and "nano-banana" not in m]
+    return models
 
 
 async def refresh_codex_catalogs(*, force: bool) -> None:
@@ -166,6 +175,22 @@ def _claude_efforts(model: str) -> list[str]:
     return efforts
 
 
+def _gemini_efforts(model: str) -> list[str]:
+    name = model.strip().lower()
+    if name.startswith("gemini-3-pro"):
+        return ["low", "high"]
+    if _GEMINI3_PRO.match(name) or name.startswith("gemini-pro-latest"):
+        return ["low", "medium", "high"]
+    if not _GEMINI3_FAMILY.match(name) and not name.startswith(
+        ("gemini-flash-latest", "gemini-flash-lite-latest")
+    ):
+        return []
+    levels = ["minimal", "low", "medium", "high"]
+    if name.startswith("gemini-flash-latest") or _GEMINI_RESTRICTED_GENERATION.match(name):
+        return levels[1:]
+    return levels
+
+
 def _chat_model(row: dict, info: dict, model: str) -> dict:
     from routes.providers import cached_catalog_model_entry
 
@@ -191,6 +216,8 @@ def _chat_model(row: dict, info: dict, model: str) -> dict:
     efforts = None
     if api_format == MESSAGES:
         efforts = _claude_efforts(model)
+    elif api_format == GEMINI:
+        efforts = _gemini_efforts(model)
     elif api_format == RESPONSES:
         efforts = entry.get("efforts")
     return {
@@ -269,6 +296,18 @@ def _messages_body(payload: dict) -> dict:
     return body
 
 
+def _gemini_body(payload: dict) -> dict:
+    contents = []
+    for content in payload.get("contents") or []:
+        parts = [dict(part) for part in content.get("parts") or []]
+        calls = [part for part in parts if "functionCall" in part]
+        # Another model's calls carry no signature, and Gemini 3 refuses them.
+        if calls and not any("thoughtSignature" in part for part in calls):
+            calls[0]["thoughtSignature"] = _GEMINI_DUMMY_THOUGHT_SIGNATURE
+        contents.append({**content, "parts": parts})
+    return {**{k: v for k, v in payload.items() if k != "model"}, "contents": contents}
+
+
 def _responses_body(payload: dict) -> dict:
     items = []
     for item in payload.get("input") or []:
@@ -329,13 +368,16 @@ async def connection_request(
         client.set_header_context(None, model)
         cap = _chat_model(row, info, model)["max_output_tokens"]
         body = payload
+        options = (payload.get("generationConfig") or {}) if api_format == GEMINI else payload
         limits = _OUTPUT_LIMITS[api_format]
-        field = next((name for name in limits if name in payload), limits[-1])
-        if cap and (row.get("max_output_tokens") or field in payload):
-            requested = payload.get(field)
+        field = next((name for name in limits if name in options), limits[-1])
+        if cap and (row.get("max_output_tokens") or field in options):
+            requested = options.get(field)
             if requested is not None and (type(requested) is not int or requested <= 0):
                 raise HTTPException(400, "The output token limit must be a positive integer.")
-            body = {**payload, field: min(requested or cap, cap)}
+            body = {**options, field: min(requested or cap, cap)}
+            if api_format == GEMINI:
+                body = {**payload, "generationConfig": body}
         return client, body
 
     async with provider_config_guard(connection_id, shared_by_owner = shared):
@@ -343,6 +385,9 @@ async def connection_request(
     if api_format == MESSAGES:
         body = _messages_body(body)
         exchange, call = client.open_messages(body), _MessagesCall
+    elif api_format == GEMINI:
+        body = _gemini_body(body)
+        exchange, call = client.open_generate_content(model, body), _GeminiCall
     elif api_format == RESPONSES:
         body = _responses_body(body)
         exchange, call = client.open_responses(body), _ResponsesCall
@@ -350,7 +395,8 @@ async def connection_request(
         exchange, call = client.open_chat_completions(body), usage_cap.ModelCall
     if not usage_cap.enabled():
         return exchange, None
-    prompt = {**body, "messages": body["input"]} if api_format == RESPONSES else body
+    messages = {RESPONSES: "input", GEMINI: "contents"}.get(api_format)
+    prompt = {**body, "messages": body[messages]} if messages else body
     return exchange, call(client.token_source(), prompt)
 
 
@@ -373,6 +419,28 @@ class _MessagesCall(usage_cap.ModelCall):
         elif kind == "content_block_delta":
             delta = event.get("delta") or {}
             self.hear(delta.get("text") or delta.get("thinking") or delta.get("partial_json"))
+
+
+class _GeminiCall(usage_cap.ModelCall):
+    def read(self, event):
+        if not isinstance(event, dict):
+            return
+        usage = event.get("usageMetadata") or {}
+        super().read(
+            {
+                "error": event.get("error"),
+                "usage": {
+                    "prompt_tokens": usage.get("promptTokenCount"),
+                    "completion_tokens": (usage.get("candidatesTokenCount") or 0)
+                    + (usage.get("thoughtsTokenCount") or 0),
+                    "total_tokens": usage.get("totalTokenCount"),
+                },
+            }
+        )
+        for candidate in event.get("candidates") or []:
+            for part in (candidate.get("content") or {}).get("parts") or []:
+                call = part.get("functionCall")
+                self.hear(part.get("text") or (json.dumps(call) if call else None))
 
 
 class _ResponsesCall(usage_cap.ModelCall):

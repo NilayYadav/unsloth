@@ -669,3 +669,59 @@ def test_claude_effort_levels_match_what_each_model_accepts(accounts):
     _key_connection(alice, "anthropic", "https://api.anthropic.com/v1", list(levels))
     [row] = run_as(alice, provider_snapshot, "http://127.0.0.1:8902", "bridge-token")
     assert {m["id"]: m.get("reasoning_efforts") for m in row["models"]} == levels
+
+
+def test_gemini_key_streams_native_requests_without_the_bridge_token(bridge):
+    alice, client, received, _ = bridge
+    models = ["gemini-3.1-pro-preview", "gemini-3-pro-image", "nano-banana-pro"]
+    url = "https://generativelanguage.googleapis.com/v1beta"
+    _key_connection(alice, "gemini", url, models)
+    run_as(alice, providers_db.update_provider, "gemini", max_output_tokens = 4096)
+    [row] = run_as(alice, provider_snapshot, "http://127.0.0.1:8902", "bridge-token")
+    assert row["api_format"] == "google_generative_ai" and "provider-secret" not in repr(row)
+    assert [model["id"] for model in row["models"]] == models[:1]
+
+    unsigned = {"functionCall": {"name": "read", "args": {}}}
+    signed = {**unsigned, "thoughtSignature": "sealed"}
+    body = {
+        "generationConfig": {"maxOutputTokens": 16384, "thinkingConfig": {"thinkingLevel": "high"}},
+        "contents": [
+            {"role": "user", "parts": [{"text": "hello"}]},
+            {"role": "model", "parts": [unsigned, unsigned]},
+            {"role": "model", "parts": [signed, unsigned]},
+        ],
+    }
+    path = "/gemini/v1/models/{}:streamGenerateContent?alt=sse"
+    reply = client.post(path.format(models[0]), json = body)
+    assert reply.status_code == 200 and reply.text == "data: {}\n\n"
+    [request] = received
+    assert request.url == f"{url}/models/{models[0]}:streamGenerateContent?alt=sse"
+    assert request.headers["x-goog-api-key"] == "provider-secret"
+    assert "bridge-token" not in repr(request.headers.raw)
+    sent = json.loads(request.content)
+    assert set(sent) == {"generationConfig", "contents"}
+    assert sent["generationConfig"] == {**body["generationConfig"], "maxOutputTokens": 4096}
+    first, second = (content["parts"] for content in sent["contents"][1:])
+    assert first[0]["thoughtSignature"] and first[1] == unsigned
+    assert second == [signed, unsigned]
+
+    assert client.post(path.format(models[1]), json = body).status_code == 404
+    assert client.post("/gemini/v1/chat/completions", json = {"model": models[0]}).status_code == 404
+    assert len(received) == 1
+
+
+def test_gemini_effort_levels_match_what_each_model_accepts(accounts):
+    alice = accounts["alice"]
+    levels = {
+        "gemini-3-pro-preview": ["low", "high"],
+        "gemini-3.1-pro-preview": ["low", "medium", "high"],
+        "gemini-3-flash-preview": ["minimal", "low", "medium", "high"],
+        "gemini-3.7-flash": ["low", "medium", "high"],
+        "gemini-flash-latest": ["low", "medium", "high"],
+        "gemini-flash-lite-latest": ["minimal", "low", "medium", "high"],
+        "gemini-2.5-pro": None,
+    }
+    url = "https://generativelanguage.googleapis.com/v1beta"
+    _key_connection(alice, "gemini", url, list(levels))
+    [row] = run_as(alice, provider_snapshot, "http://127.0.0.1:8902", "bridge-token")
+    assert {m["id"]: m.get("reasoning_efforts") for m in row["models"]} == levels

@@ -6,7 +6,7 @@ use crate::{
     sse::{SseByteStream, drive_sse},
     tool_names::ProviderToolNameMapper,
 };
-use mimir_types::{StopReason, StreamEvent, Usage};
+use mimir_types::{StopReason, StreamEvent, ThinkingKind, Usage};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -66,12 +66,14 @@ async fn parse_byte_stream_with_idle_timeout<S, B, E>(
         }
     });
 
+    close_text_block(&tx, &mut state).await;
     let _ = tx.send(StreamEvent::MessageStop).await;
 }
 
 #[derive(Default)]
 struct GeminiStreamState {
     block_index: usize,
+    open_block: Option<&'static str>,
     total_input_tokens: u64,
     total_output_tokens: u64,
 
@@ -128,6 +130,7 @@ async fn handle_chunk(
                 .get("finishReason")
                 .and_then(|value| value.as_str());
             if let Some(reason) = finish_reason {
+                close_text_block(tx, state).await;
                 let stop = if state.saw_function_calls {
                     StopReason::ToolUse
                 } else {
@@ -182,33 +185,57 @@ fn gemini_usage_metadata(state: &GeminiStreamState) -> serde_json::Value {
     serde_json::Value::Object(provider_usage)
 }
 
+async fn close_text_block(tx: &mpsc::Sender<StreamEvent>, state: &mut GeminiStreamState) {
+    if state.open_block.take().is_some() {
+        let index = state.block_index;
+        let _ = tx.send(StreamEvent::ContentBlockStop { index }).await;
+        state.block_index += 1;
+    }
+}
+
 async fn handle_part(
     tx: &mpsc::Sender<StreamEvent>,
     part: &serde_json::Value,
     state: &mut GeminiStreamState,
 ) {
-    if let Some(text) = part.get("text").and_then(|value| value.as_str()) {
+    if let Some(text) = part
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        let thought = part.get("thought").and_then(serde_json::Value::as_bool) == Some(true);
+        let block_type = if thought { "thinking" } else { "text" };
+        if state.open_block != Some(block_type) {
+            close_text_block(tx, state).await;
+            state.open_block = Some(block_type);
+            let _ = tx
+                .send(StreamEvent::ContentBlockStart {
+                    index: state.block_index,
+                    block_type: block_type.into(),
+                    id: None,
+                    name: None,
+                    provider_data: serde_json::Value::Null,
+                })
+                .await;
+        }
         let index = state.block_index;
-        let _ = tx
-            .send(StreamEvent::ContentBlockStart {
+        let delta = if thought {
+            StreamEvent::ThinkingDelta {
                 index,
-                block_type: "text".into(),
-                id: None,
-                name: None,
-                provider_data: serde_json::Value::Null,
-            })
-            .await;
-        let _ = tx
-            .send(StreamEvent::TextDelta {
+                thinking: text.to_string(),
+                kind: ThinkingKind::Summary,
+            }
+        } else {
+            StreamEvent::TextDelta {
                 index,
                 text: text.to_string(),
-            })
-            .await;
-        let _ = tx.send(StreamEvent::ContentBlockStop { index }).await;
-        state.block_index += 1;
+            }
+        };
+        let _ = tx.send(delta).await;
     }
 
     if let Some(function_call) = part.get("functionCall") {
+        close_text_block(tx, state).await;
         state.saw_function_calls = true;
         let name = function_call
             .get("name")
@@ -310,5 +337,46 @@ mod tests {
 
         assert!(saw_text);
         assert!(saw_timeout);
+    }
+
+    #[tokio::test]
+    async fn chunks_join_into_one_thought_and_one_answer() {
+        let parts = [
+            r#"{"text":"Look ","thought":true}"#,
+            r#"{"text":"first.","thought":true}"#,
+            r#"{"text":"It prints "}"#,
+            r#"{"text":"hi."}"#,
+            r#"{"functionCall":{"name":"read_file","args":{}}}"#,
+        ];
+        let stream = futures::stream::iter(parts.map(|part| {
+            Ok::<_, String>(format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{part}]}}}}]}}\n\n"
+            ))
+        }));
+        let (tx, mut rx) = mpsc::channel(32);
+        parse_byte_stream_with_idle_timeout(stream, tx, Duration::from_secs(5)).await;
+
+        let mut blocks = Vec::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                StreamEvent::ContentBlockStart { block_type, .. } => {
+                    blocks.push((block_type, String::new()));
+                }
+                StreamEvent::TextDelta { index, text } => blocks[index].1.push_str(&text),
+                StreamEvent::ThinkingDelta {
+                    index, thinking, ..
+                } => blocks[index].1.push_str(&thinking),
+                _ => {}
+            }
+        }
+        let expected = [
+            ("thinking", "Look first."),
+            ("text", "It prints hi."),
+            ("tool_use", ""),
+        ];
+        assert_eq!(
+            blocks,
+            expected.map(|(kind, text)| (kind.to_string(), text.to_string()))
+        );
     }
 }

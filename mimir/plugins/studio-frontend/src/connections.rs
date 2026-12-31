@@ -26,6 +26,7 @@ pub enum ApiFormat {
     ChatCompletions,
     Responses,
     AnthropicMessages,
+    GoogleGenerativeAi,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -126,6 +127,7 @@ impl Connection {
                 ApiFormat::ChatCompletions => catalog::NativeApiFormat::OpenaiChatCompletions,
                 ApiFormat::Responses => catalog::NativeApiFormat::OpenaiResponses,
                 ApiFormat::AnthropicMessages => catalog::NativeApiFormat::AnthropicMessages,
+                ApiFormat::GoogleGenerativeAi => catalog::NativeApiFormat::GoogleGenerativeAi,
             },
             base_url: match self.api_format {
                 // Mimir adds /v1/messages itself.
@@ -289,6 +291,22 @@ mod tests {
         assert_eq!(native.headers[0].value, "Bearer scoped-example");
         assert!(native.api_key_env.is_none());
         assert_eq!(native.models[0].thinking_levels.len(), 2);
+    }
+
+    #[test]
+    fn gemini_connections_use_the_google_api_through_the_bridge() {
+        let mut input = provider();
+        input["api_format"] = json!("google_generative_ai");
+        let base_url = input["base_url"].clone();
+        let native =
+            parse(json!({"providers":[input]})).unwrap()["studio-connection-one"].native_provider();
+        assert!(matches!(
+            native.api_format,
+            catalog::NativeApiFormat::GoogleGenerativeAi
+        ));
+        assert_eq!(native.base_url, base_url);
+        assert_eq!(native.headers[0].value, "Bearer scoped-example");
+        assert!(native.api_key_env.is_none());
     }
 
     #[test]

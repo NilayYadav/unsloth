@@ -196,6 +196,7 @@ def check_studio_connections(owner, cwd, conversation, port):
         "chat_completions",
         "responses",
         "anthropic_messages",
+        "google_generative_ai",
     ]
     model = {"id": "lab/shared", "name": "Shared model", "supports_vision": True}
 

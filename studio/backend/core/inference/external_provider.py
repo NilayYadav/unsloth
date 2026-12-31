@@ -2461,6 +2461,10 @@ class ExternalProviderClient:
         async with self._open_native("/messages", body) as response:
             yield response
 
+    def open_generate_content(self, model: str, body: dict[str, Any]):
+        path = f"/models/{quote(model, safe = '')}:streamGenerateContent?alt=sse"
+        return self._open_native(path, body)
+
     def _open_native(self, endpoint: str, body: dict[str, Any]):
         return _client().stream(
             "POST",

@@ -57,7 +57,7 @@ pub(crate) fn build_body(
                 serde_json::json!({
                     "name": ProviderToolNameMapper::to_provider_name(&tool.name),
                     "description": tool.description,
-                    "parameters": tool.input_schema,
+                    "parametersJsonSchema": tool.input_schema,
                 })
             })
             .collect::<Vec<_>>();
@@ -368,4 +368,28 @@ fn function_call_part(
         );
     }
     serde_json::Value::Object(part_obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_send_their_full_json_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "limit": { "type": ["integer", "null"] } },
+            "additionalProperties": false,
+        });
+        let mut request = CompletionRequest::new("gemini-3.1-pro-preview");
+        request.tools = vec![mimir_types::ToolDefinition {
+            name: "read".into(),
+            description: "Reads a file".into(),
+            input_schema: schema.clone(),
+        }];
+        let body = build_body(&request, None, false, &serde_json::Map::new());
+        let tool = &body["tools"][0]["functionDeclarations"][0];
+        assert_eq!(tool["parametersJsonSchema"], schema);
+        assert!(tool.get("parameters").is_none());
+    }
 }

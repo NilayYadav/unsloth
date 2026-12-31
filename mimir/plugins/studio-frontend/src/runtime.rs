@@ -1471,7 +1471,8 @@ impl Runtime {
                 json!([
                     ApiFormat::ChatCompletions,
                     ApiFormat::Responses,
-                    ApiFormat::AnthropicMessages
+                    ApiFormat::AnthropicMessages,
+                    ApiFormat::GoogleGenerativeAi
                 ])
             }
             Command::MaintenanceStatus => {
