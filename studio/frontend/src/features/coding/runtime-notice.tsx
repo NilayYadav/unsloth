@@ -18,10 +18,10 @@ const STATUS_WORDS: Record<string, string> = {
 /** Shown only when the Mimir process itself needs attention. Restart affects
  * every hosted conversation; native admission refuses it while work is busy. */
 export function RuntimeNotice({
-  maintenance,
+  onRestart,
   runtime,
 }: {
-  maintenance: RuntimeMaintenance;
+  onRestart: () => void;
   runtime: ReturnType<RuntimeMaintenance["getSnapshot"]>;
 }) {
   const status = runtime.status?.state;
@@ -75,7 +75,7 @@ export function RuntimeNotice({
           data-testid="coding-runtime-restart"
           title="Restarts Code for every chat. It won't restart while a chat is working."
           disabled={busy}
-          onClick={() => void maintenance.restart()}
+          onClick={onRestart}
         >
           Restart Code
         </Button>

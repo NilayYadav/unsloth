@@ -291,7 +291,7 @@ Coding shares New Chat's model picker, Run settings panel and per-model editor. 
 
 `GET /runtime` returns `state`, `generation` and the last `cleanup` record. `state` is `not_started`, `running`, `restarting`, `restart_prepared`, `maintenance_unconfirmed`, `disconnected`, `stopping`, `stopped` or `cleanup_failed`. In any state other than `running` and `not_started`, Coding shows a notice with **Restart Coding**.
 
-A restart asks Mimir to drain every hosted conversation, and Mimir refuses while any of them is busy. Stop the work first. Studio waits for the drain and the process exit before it starts a new process, and an unconfirmed cleanup blocks the restart. If the restart reply is lost, the state is `maintenance_unconfirmed` until the next `GET /runtime` asks Mimir. After a restart, reopen each conversation. If Mimir exits unexpectedly, the state stays `disconnected` until someone restarts it. On backend shutdown, Studio drains and closes every Mimir process.
+A restart asks Mimir to drain every hosted conversation, and Mimir refuses while any of them is busy. Stop the work first. Studio waits for the drain and the process exit before it starts a new process, and an unconfirmed cleanup blocks the restart. If the restart reply is lost, the state is `maintenance_unconfirmed` until the next `GET /runtime` asks Mimir. After a restart, Studio reopens the chat on screen. Open the others from the sidebar. If Mimir exits unexpectedly, the state stays `disconnected` until someone restarts it. On backend shutdown, Studio drains and closes every Mimir process.
 
 ### Git workspace
 

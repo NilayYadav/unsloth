@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import type { CodingRun } from "./run-session.ts";
+import type { CodingSession } from "./session.ts";
+
 export interface CodingRuntimeStatus {
   state:
     | "not_started"
@@ -160,3 +163,25 @@ export function createRuntimeMaintenance(api: CodingRuntimeApi) {
   };
 }
 export type RuntimeMaintenance = ReturnType<typeof createRuntimeMaintenance>;
+
+/** A restart ends every open chat. Reopen the one on screen, which only reads it. */
+export async function restartAndReopen(
+  maintenance: Pick<RuntimeMaintenance, "restart" | "getSnapshot">,
+  session: Pick<CodingSession, "getSnapshot" | "openConversation">,
+  run: Pick<CodingRun, "getSnapshot"> | null,
+) {
+  await maintenance.restart();
+  const { status, error } = maintenance.getSnapshot();
+  const { active, pending, draft } = session.getSnapshot();
+  if (error || status?.state !== "running" || !active || pending) return;
+  if (active.runtime_generation === status.generation) return;
+  // The old view holds a message that was not sent. Only an empty composer can take it.
+  const view = run?.getSnapshot();
+  const unsent = view?.rejectedSubmission ?? view?.overlapWarning;
+  if (unsent) {
+    const { text, images, reading } = draft.getSnapshot();
+    if (text || images.length || reading.length) return;
+    draft.restore(unsent);
+  }
+  await session.openConversation(active.id);
+}

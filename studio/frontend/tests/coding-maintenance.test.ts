@@ -25,6 +25,7 @@ import { createCodingSession } from "../src/features/coding/session.ts";
 import type { CodingApi } from "../src/features/coding/types.ts";
 import {
   createRuntimeMaintenance,
+  restartAndReopen,
   type CodingRuntimeStatus,
 } from "../src/features/coding/runtime-maintenance.ts";
 import {
@@ -142,7 +143,7 @@ const historyEdge = loadWithStubs<typeof HistoryEdge>(
   },
 );
 const showNotice = (maintenance: ReturnType<typeof createRuntimeMaintenance>) =>
-  notice.RuntimeNotice({ maintenance, runtime: maintenance.getSnapshot() });
+  notice.RuntimeNotice({ onRestart: () => void maintenance.restart(), runtime: maintenance.getSnapshot() });
 const restartButton = (rendered: unknown) =>
   nodes(rendered).find(
     (node) => node.props["data-testid"] === "coding-runtime-restart",
@@ -155,6 +156,41 @@ const recovery = loadWithStubs<typeof RecoveryControls>(
     "./run-session": { codingCanContinue, codingInterruptedRequest },
   },
 );
+
+test("a confirmed restart reopens the chat on screen once, and nothing else does", async () => {
+  const restart = async (reply: () => Promise<CodingRuntimeStatus>, active: { id: string; runtime_generation: number } | null, unsent: string | null = null, held = "rejectedSubmission", draft = codingInput.createInputDraft()) => {
+    const opened: string[] = [];
+    let status = running(1);
+    const maintenance = createRuntimeMaintenance({
+      readStatus: async () => status,
+      restart: async () => (status = await reply()),
+    });
+    await maintenance.refresh();
+    await restartAndReopen(maintenance, {
+      getSnapshot: () => ({ active, pending: null, draft }),
+      openConversation: async (id: string) => void opened.push(id),
+    } as never, { getSnapshot: () => ({ [held]: unsent && { text: unsent } }) } as never);
+    return opened;
+  };
+  const chat = { id: "open-chat", runtime_generation: 1 };
+  assert.deepEqual(await restart(async () => running(2), chat), ["open-chat"]);
+  assert.deepEqual(await restart(async () => running(2), null), []);
+  const draft = codingInput.createInputDraft();
+  assert.deepEqual(await restart(async () => running(2), chat, "not sent", "rejectedSubmission", draft), ["open-chat"]);
+  assert.equal(draft.getSnapshot().text, "not sent", "an unsent message moves to the composer");
+  assert.deepEqual(await restart(async () => running(2), chat, "another", "rejectedSubmission", draft), [], "nothing typed or unsent is lost");
+  assert.equal(draft.getSnapshot().text, "not sent");
+  const warned = codingInput.createInputDraft();
+  await restart(async () => running(2), chat, "waiting on the overlap warning", "overlapWarning", warned);
+  assert.equal(warned.getSnapshot().text, "waiting on the overlap warning");
+  assert.deepEqual(await restart(async () => running(1), chat), [], "the chat's own process still runs");
+  assert.deepEqual(
+    await restart(async () => {
+      throw new CodingHttpError(409, "A chat is still working.");
+    }, chat),
+    [],
+  );
+});
 
 test("idle restart is explicit, replaces generation and reports deliberate reopen with no owner or prompt operations", async () => {
   const calls: string[] = [];

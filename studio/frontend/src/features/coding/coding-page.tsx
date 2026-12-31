@@ -34,6 +34,7 @@ import { ProjectPicker, recentProjects } from "./project-picker";
 import type { CodingRun } from "./run-session";
 import { chatName, chatProject } from "./session";
 import { TerminalPermissionMenu } from "./terminal-permission-pill";
+import { restartAndReopen } from "./runtime-maintenance";
 import { RuntimeNotice } from "./runtime-notice";
 import {
   codingMaintenance as maintenance,
@@ -215,7 +216,7 @@ export function CodingPage() {
                 <CodingPanelToggle />
               </div>
             </header>
-            <RuntimeNotice maintenance={maintenance} runtime={runtime} />
+            <RuntimeNotice onRestart={() => void restartAndReopen(maintenance, session, run)} runtime={runtime} />
             <main
               className="flex min-h-0 min-w-0 flex-1 flex-col"
               aria-busy={Boolean(state.pending)}
