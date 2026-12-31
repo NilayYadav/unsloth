@@ -340,6 +340,9 @@ impl Tool for McpTool {
     }
 
     fn input_schema(&self) -> Value {
+        let names = self.runtime.configured_names();
+        let names = names.into_iter().collect::<Vec<_>>().join(", ");
+        let server = format!("Configured MCP server name. Configured now: {names}.");
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -351,7 +354,7 @@ impl Tool for McpTool {
                         "call_tool", "list_resources", "list_resource_templates", "read_resource"
                     ]
                 },
-                "server": { "type": "string", "description": "Configured MCP server name." },
+                "server": { "type": "string", "description": server },
                 "tool": { "type": "string", "description": "Remote tool name." },
                 "arguments": {
                     "type": "object",
@@ -728,4 +731,27 @@ fn runtime_error(error: impl Into<String>) -> ToolResult {
 
 fn contract_error(error: impl Into<String>) -> ToolResult {
     ToolResult::error(error.into()).with_retry_policy(ToolRetryPolicy::ContractRejected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_schema_names_the_configured_servers() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("mcp.json"),
+            r#"{"mcpServers":{"studio-Notes-4f2a":{"command":"notes"}}}"#,
+        )
+        .unwrap();
+        let (runtime, _, _) =
+            McpRuntime::load_for_session(temp.path(), temp.path(), false, None, Vec::new())
+                .unwrap();
+        let schema = McpTool::new(runtime).input_schema();
+        let server = schema["properties"]["server"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(server.contains("studio-Notes-4f2a"), "{server}");
+    }
 }

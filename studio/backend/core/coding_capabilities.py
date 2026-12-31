@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -37,10 +38,16 @@ def shared_server(row: dict | None) -> bool:
     return bool(row and row["is_enabled"] and mcp_coding_limit(row) is None)
 
 
+def server_name(row: dict) -> str:
+    # The ID stays last: coding_mcp_check.py finds the server by it, also after a rename.
+    label = re.sub(r"\W+", "-", row["display_name"])[:40].strip("-")
+    return "-".join(filter(None, ("studio", label, row["id"])))
+
+
 def write_catalog(path: Path) -> None:
     bridge = Path(__file__).resolve().parents[1] / "coding_mcp_bridge.py"
     servers = {
-        "studio-" + row["id"]: {
+        server_name(row): {
             "command": sys.executable,
             "args": ["-I", str(bridge), str(studio_root()), row["id"], config],
         }

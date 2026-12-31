@@ -59,6 +59,8 @@ async def serve(server_id, config):
     async def call_tool(ctx, params):
         try:
             row = connection()
+            if not visible:
+                await list_tools(ctx, None)
             if params.name not in visible or not mcp_client.tool_enabled(row, params.name):
                 raise ValueError("This tool is unavailable.")
             return await ctx.lifespan_context.call_tool_mcp(params.name, params.arguments or {})

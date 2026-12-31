@@ -16,6 +16,7 @@ def check(mode: str, server_id: str, tool: str, arguments: dict) -> tuple[int, s
     from core.inference.mcp_permissions import needs_approval
     from storage import mcp_servers_db
 
+    server_id = server_id.rpartition("-")[2]
     row = mcp_servers_db.get_server(server_id)
     if row is None:
         # Not one of Studio's servers, or a deleted one, which the bridge refuses.

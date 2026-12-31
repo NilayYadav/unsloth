@@ -40,7 +40,7 @@ def test_host_catalog_tracks_settings_without_copying_secrets(tmp_path):
     path = tmp_path / "host.json"
     write_catalog(path)
     data = json.loads(path.read_bytes())
-    assert list(data["mcpServers"]) == ["studio-remote"]
+    assert list(data["mcpServers"]) == ["studio-Remote-remote"]
     assert data["agentSkillDirectories"] == [str(tmp_path / ".agents/skills/deploy")]
     assert "private" not in path.read_text() and "example.org" not in path.read_text()
 
@@ -87,6 +87,21 @@ def test_an_mcp_tool_follows_the_permission_saved_for_chat(saved, ask, auto):
     assert _asks("full", "notes", "delete_note", arguments) == 0
     assert _asks("full", "notes", "send_note") == 125
     assert _asks("auto", "not-from-studio", "delete_note", arguments) == 0
+
+
+@pytest.mark.parametrize(
+    ("display_name", "name"),
+    [("My notes!", "studio-My-notes-4f2a"), ("メモ", "studio-メモ-4f2a"), ("!!", "studio-4f2a")],
+)
+def test_a_server_keeps_its_permission_under_its_readable_name(tmp_path, display_name, name):
+    mcp_servers_db.create_server("4f2a", display_name, "https://example.org/mcp")
+    mcp_servers_db.update_server("4f2a", {"tool_permissions_json": '{"list_notes":"ask"}'})
+    write_catalog(tmp_path / "host.json")
+    assert list(json.loads((tmp_path / "host.json").read_bytes())["mcpServers"]) == [name]
+    called = name.removeprefix("studio-")
+    assert _asks("auto", called, "list_notes") == 10
+    mcp_servers_db.update_server("4f2a", {"display_name": "Renamed"})
+    assert _asks("auto", called, "list_notes") == 10
 
 
 def test_an_mcp_check_that_fails_refuses_the_call():
@@ -153,7 +168,9 @@ async def test_saved_http_tool_round_trip_and_revocation(tmp_path):
                 )
                 catalog = tmp_path / "catalog.json"
                 write_catalog(catalog)
-                definition = json.loads(catalog.read_bytes())["mcpServers"]["studio-fixture"]
+                definition = json.loads(catalog.read_bytes())["mcpServers"][
+                    "studio-Fixture-fixture"
+                ]
                 async with Client(StdioTransport(**definition, keep_alive = False)) as client:
                     assert [tool.name for tool in await client.list_tools()] == ["twice"]
                     assert (await client.call_tool_mcp("app_only", {})).is_error
@@ -213,12 +230,11 @@ async def test_local_command_server_runs_outside_the_open_project(tmp_path, monk
 
     monkeypatch.setenv("UNSLOTH_STUDIO_ALLOW_STDIO_MCP", "1")
     write_catalog(catalog)
-    definition = json.loads(catalog.read_bytes())["mcpServers"]["studio-local"]
+    definition = json.loads(catalog.read_bytes())["mcpServers"]["studio-Local-local"]
     transport = StdioTransport(
         **definition, env = dict(os.environ), cwd = str(project), keep_alive = False
     )
     async with Client(transport) as client:
-        assert [tool.name for tool in await client.list_tools()] == ["where"]
         result = await client.call_tool_mcp("where", {})
         assert not result.is_error
         assert result.content[0].text == f"{home.resolve()}|test-only"
