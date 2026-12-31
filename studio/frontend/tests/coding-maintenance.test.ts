@@ -30,6 +30,7 @@ import {
 import {
   codingCanContinue,
   codingCanEdit,
+  codingEmptyReply,
   codingInterruptedRequest,
   codingRunCompletion,
   codingRunLabel,
@@ -643,6 +644,7 @@ for (const ownerGeneration of [1, 2, 100]) {
         codingCanEdit,
         codingRunCompletion,
         codingRunLabel,
+        codingEmptyReply,
         codingSendBlockedReason,
       },
       "./transcript": {

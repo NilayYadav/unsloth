@@ -45,6 +45,7 @@ import {
   type CodingRun,
   type CodingRunState,
   codingCanEdit,
+  codingEmptyReply,
   codingRunCompletion,
   codingRunLabel,
   codingSendBlockedReason,
@@ -672,6 +673,14 @@ export function CodingSurface({
                       )}
                     </AnswerFocus.Provider>
                   </DisclosureMemory>
+                  {!pendingUser && codingEmptyReply(state ?? null) && (
+                    <output
+                      className="text-ui-13 text-muted-foreground"
+                      data-testid="coding-empty-reply"
+                    >
+                      The model returned an empty reply. Send the message again or try another model.
+                    </output>
+                  )}
                   {state?.native?.active_request &&
                     !state.viewingEarlier &&
                     !state.native.user_requests.length && (

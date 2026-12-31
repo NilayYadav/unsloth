@@ -8,7 +8,9 @@ import {
   codingCanContinue,
   codingStopTarget,
   createCodingRun,
+  codingEmptyReply,
 } from "../src/features/coding/run-session.ts";
+import { runState } from "./helpers/coding-fixtures.ts";
 import type {
   CodingRow,
   EntryPage,
@@ -3780,4 +3782,23 @@ test("a lost acknowledgement keeps its expected local route across reload and ex
   assert.equal(await reopened.run.retrySubmission(), true);
   assert.deepEqual(reopened.submissions, [{ id: "conversation", key: "key", text: "private draft" }]);
   reopened.run.detach();
+});
+
+test("only a completed turn with no reply, tool or plan reads as an empty reply", () => {
+  const empty = (status: string, kinds: string[], extra = {}, text = "Done.") =>
+    codingEmptyReply(
+      runState(
+        { rows: kinds.map((kind, index) => ({ id: String(index), kind, request_id: "r", text })) as never },
+        { requests: [{ id: "r", status, submission_key: "k" }] as never, ...extra },
+      ),
+    );
+  assert.equal(empty("completed", ["user"]), true);
+  assert.equal(empty("completed", ["user", "reasoning"]), true, "thinking alone is no reply");
+  assert.equal(empty("completed", ["user", "assistant"], {}, "\n\n"), true, "blank lines are no reply");
+  for (const kind of ["assistant", "tool", "plan", "notice"])
+    assert.equal(empty("completed", ["user", kind]), false, kind);
+  for (const status of ["running", "cancelled", "failed", "interrupted"])
+    assert.equal(empty(status, ["user"]), false, status);
+  assert.equal(empty("completed", ["user"], { active_request: "next" }), false);
+  assert.equal(empty("completed", []), false);
 });

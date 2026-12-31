@@ -2412,6 +2412,19 @@ export function codingRunCompletion(state: CodingRunState | null) {
   return !request || request === completion.request_id ? completion : null;
 }
 
+/** The last turn completed, but the model wrote no reply, called no tool and proposed no plan. */
+export function codingEmptyReply(state: CodingRunState | null): boolean {
+  if (!state || state.viewingEarlier || state.native?.active_request || state.native?.requests.at(-1)?.status !== "completed")
+    return false;
+  const asked = state.rows.map((row) => row.kind).lastIndexOf("user");
+  return (
+    asked >= 0 &&
+    state.rows
+      .slice(asked + 1)
+      .every((row) => row.kind === "reasoning" || (row.kind === "assistant" && row.text?.trim() === ""))
+  );
+}
+
 export function codingRunLabel(state: CodingRunState): string {
   if (state.connection === "disconnected")
     return state.stopping
