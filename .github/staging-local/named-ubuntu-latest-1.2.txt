@@ -1,0 +1,9 @@
+tests/test_import_fixes_drift.py
+tests/test_longcat_lsa.py
+tests/test_merge_and_unload_keeps_light_lora.py
+tests/test_merge_keeps_lora.py
+tests/test_muon_optimizer.py
+tests/test_nemochonk_merged_save.py
+tests/test_nemochonk_native.py
+tests/test_numbered_expert_adapters.py
+tests/test_peft_moe_linear_targets.py

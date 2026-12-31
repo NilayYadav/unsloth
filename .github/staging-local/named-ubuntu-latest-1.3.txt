@@ -1,0 +1,11 @@
+tests/test_peft_weight_converter_compat.py
+tests/test_pretokenized_dataset.py
+tests/test_run_report.py
+tests/test_transformers_min_version_message.py
+tests/utils/test_unsloth_optimizer_loraplus.py
+tests/utils/test_unsloth_optimizer_trainable_token_rows.py
+tests/version_compat/test_peft_conversion_symbol_backfill.py
+tests/version_compat/test_peft_pinned_symbols.py
+tests/test_cpu_load_keeps_cpu_trainers.py
+tests/test_cpu_backend_import_fixes.py
+tests/test_triton_optional_import.py
