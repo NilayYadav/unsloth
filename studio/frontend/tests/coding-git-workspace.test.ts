@@ -77,6 +77,32 @@ test("a comparison's changed files include every page Git lists", async () => {
   assert.deepEqual(offsets, [0, 2]);
 });
 
+test("a long patch is joined from its parts, and starts again when the file changed meanwhile", async () => {
+  const parts = async (replies: object[]) => {
+    const asked: unknown[] = [];
+    const client = createGitWorkspaceClient("source", {
+      async command(conversation_id, _name, tail, operation_id) {
+        const { offset, revision } = JSON.parse(tail);
+        asked.push([offset, revision]);
+        return { conversation_id, operation_id, outcome: "display", text: JSON.stringify(replies.shift()) };
+      },
+    });
+    const patch = await client.patch("uncommitted", { path: "a.py", status: "modified", additions: 1, deletions: 0 });
+    return { patch, asked };
+  };
+  const text = (value: string, next_offset: number | null) => ({ kind: "text", text: value, revision: "r1", next_offset });
+  const whole = await parts([text("one ", 4), text("two ", 8), text("three", null)]);
+  assert.equal((whole.patch as { text: string }).text, "one two three");
+  assert.deepEqual(whole.asked, [[undefined, undefined], [4, "r1"], [8, "r1"]]);
+  const changed = { kind: "refresh_required" };
+  const again = await parts([text("old ", 4), changed, text("new ", 4), text("text", null)]);
+  assert.equal((again.patch as { text: string }).text, "new text");
+  assert.deepEqual(again.asked, [[undefined, undefined], [4, "r1"], [undefined, undefined], [4, "r1"]]);
+  const busy = await parts([1, 2, 3].flatMap(() => [text("one ", 4), changed]));
+  assert.equal(busy.patch.kind, "refresh_required");
+  assert.equal((await parts([{ kind: "too_large" }])).patch.kind, "too_large");
+});
+
 test("a clipped patch is rejected and its rename and untracked selectors reach Git", async () => {
   const client = createGitWorkspaceClient("source", {
     async command(id, _name, tail, operation_id) {

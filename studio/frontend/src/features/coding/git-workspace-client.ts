@@ -54,6 +54,9 @@ export type GitPatch = { path: string; base: string } & (
   | { kind: "binary" | "too_large" | "unchanged" | "refresh_required" }
 );
 
+/** A long patch arrives in parts of one revision. */
+type GitPatchPage = GitPatch & { next_offset?: number | null };
+
 export interface GitCapabilities {
   commit: boolean;
   amend: boolean;
@@ -178,14 +181,35 @@ export function createGitWorkspaceClient(
         );
         return { ...listing, files: [...files.values()] };
       }),
-    patch: (comparison: GitComparison, file: GitFile) =>
-      read<GitPatch>({
+    patch: (comparison: GitComparison, file: GitFile) => {
+      const request = {
         op: "patch",
         comparison,
         path: file.path,
         old_path: file.old_path,
         untracked: file.status === "untracked",
-      }),
+      };
+      return shared(JSON.stringify(request), async (): Promise<GitPatch> => {
+        let patch = await dispatch<GitPatchPage>(JSON.stringify(request));
+        let text = "";
+        let restarts = 0;
+        while (patch.kind === "text" && patch.next_offset != null) {
+          text += patch.text;
+          const { next_offset: offset, revision } = patch;
+          patch = await dispatch<GitPatchPage>(
+            JSON.stringify({ ...request, offset, revision }),
+          );
+          if (patch.kind === "text" && patch.next_offset != null && patch.next_offset <= offset)
+            throw new Error("Studio couldn't read the Git result. Try again.");
+          // The file changed between two parts, so read its current diff from the start.
+          if (patch.kind === "refresh_required" && restarts++ < 2) {
+            patch = await dispatch<GitPatchPage>(JSON.stringify(request));
+            text = "";
+          }
+        }
+        return patch.kind === "text" ? { ...patch, text: text + patch.text } : patch;
+      });
+    },
     capabilities: () =>
       dispatch<GitResult<GitCapabilities>>(
         JSON.stringify({ op: "capabilities" }),

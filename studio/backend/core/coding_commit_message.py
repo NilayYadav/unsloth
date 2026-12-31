@@ -90,6 +90,7 @@ def prompt(listing: dict, patches: list[dict]) -> list[dict]:
             if patch["kind"] in OMITTED:
                 diff.append(f"{patch['path']}: {OMITTED[patch['kind']]}")
             continue
+        incomplete |= patch.get("next_offset") is not None
         data = patch["text"].encode("utf-8")
         if len(data) > budget:
             data = data[:budget]

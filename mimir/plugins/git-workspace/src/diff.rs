@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 // Studio's command reply is a 16 KiB JSON document. Reserve room for metadata.
 const PAGE_BYTES: usize = 12 * 1024;
+const PATCH_BYTES: usize = 256 * 1024;
 const INDEX_BYTES: usize = 512 * 1024;
 const UNTRACKED_COUNT_LIMIT: usize = 200;
 
@@ -30,6 +31,10 @@ pub enum Request {
         old_path: Option<String>,
         #[serde(default)]
         untracked: bool,
+        /// Where the next part of a long patch starts, with the revision it continues.
+        #[serde(default)]
+        offset: usize,
+        revision: Option<String>,
     },
 }
 
@@ -47,7 +52,11 @@ struct File<'a> {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Patch {
-    Text { text: String, revision: String },
+    Text {
+        text: String,
+        revision: String,
+        next_offset: Option<usize>,
+    },
     Binary,
     TooLarge,
     Unchanged,
@@ -86,9 +95,31 @@ pub async fn dispatch(git: Git<'_>, cwd: &str, request: Request) -> Result<Value
             path,
             old_path,
             untracked,
+            offset,
+            revision,
             ..
         } => {
-            let patch = patch(git, root, &base, &path, old_path.as_deref(), untracked).await?;
+            let mut patch = patch(git, root, &base, &path, old_path.as_deref(), untracked).await?;
+            if let Patch::Text {
+                text,
+                revision: current,
+                next_offset,
+            } = &mut patch
+            {
+                if revision.is_some_and(|expected| expected != *current)
+                    || !text.is_char_boundary(offset)
+                {
+                    patch = Patch::RefreshRequired;
+                } else {
+                    let end = page_end(
+                        text,
+                        offset,
+                        PAGE_BYTES.saturating_sub(path.len()).max(1024),
+                    )?;
+                    *next_offset = (end < text.len()).then_some(end);
+                    *text = text[offset..end].to_owned();
+                }
+            }
             let mut result = json!(patch);
             result["path"] = json!(path);
             result["base"] = json!(base);
@@ -293,6 +324,19 @@ async fn changes(git: &Review<'_>, root: &str, base: &str, offset: usize) -> Res
     }))
 }
 
+/// The end of the part of `text` from `start` whose JSON fits in `limit` bytes.
+fn page_end(text: &str, start: usize, limit: usize) -> Result<usize, String> {
+    let mut end = text.floor_char_boundary(start.saturating_add(limit));
+    while serde_json::to_vec(&text[start..end])
+        .map_err(|e| e.to_string())?
+        .len()
+        > limit
+    {
+        end = text.floor_char_boundary(start + (end - start) / 2);
+    }
+    Ok(end)
+}
+
 fn validate_path(path: &str) -> Result<(), String> {
     if path.is_empty()
         || path.contains('\0')
@@ -337,7 +381,7 @@ async fn patch(
     let tracked = if untracked {
         None
     } else {
-        let output = git.run(root, &args, PAGE_BYTES).await?;
+        let output = git.run(root, &args, PATCH_BYTES).await?;
         if output.truncated {
             return Ok(Patch::TooLarge);
         }
@@ -379,7 +423,7 @@ async fn patch(
                     "/dev/null",
                     path,
                 ],
-                PAGE_BYTES,
+                PATCH_BYTES,
             )
             .await?;
         if out.truncated {
@@ -418,9 +462,6 @@ async fn patch(
     {
         return Ok(Patch::Binary);
     }
-    if serde_json::to_vec(&text).map_err(|e| e.to_string())?.len() + path.len() > PAGE_BYTES {
-        return Ok(Patch::TooLarge);
-    }
     let mut hash = Sha256::new();
     for field in [base, path, old_path.unwrap_or(""), text] {
         hash.update(field.as_bytes());
@@ -429,6 +470,7 @@ async fn patch(
     Ok(Patch::Text {
         revision: format!("{:x}", hash.finalize()),
         text: text.to_owned(),
+        next_offset: None,
     })
 }
 

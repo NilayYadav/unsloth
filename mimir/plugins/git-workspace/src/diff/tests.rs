@@ -100,7 +100,7 @@ fn line_endings_and_modes_count_as_the_repositorys_own_settings_say() {
 fn binary_and_oversized_files_keep_their_rows_and_return_explicit_status() {
     let dir = repo();
     fs::write(dir.path().join("bin"), [0, 255, 0]).unwrap();
-    fs::write(dir.path().join("big"), "abcd\n".repeat(20000)).unwrap();
+    fs::write(dir.path().join("big"), "abcd\n".repeat(60000)).unwrap();
     let list = request(&dir, json!({"op":"changes","comparison":"uncommitted"}));
     assert_eq!(list["total"], 2);
     for (path, kind) in [("bin", "binary"), ("big", "too_large")] {
@@ -111,6 +111,42 @@ fn binary_and_oversized_files_keep_their_rows_and_return_explicit_status() {
         assert_eq!(patch["kind"], kind);
         assert!(patch.get("text").is_none());
     }
+}
+
+#[test]
+fn a_long_patch_arrives_in_parts_of_one_revision() {
+    let dir = repo();
+    let line = "naïve = \"value\"\t# \\ comment\n";
+    fs::write(dir.path().join("long"), line.repeat(4000)).unwrap();
+    let part = |offset: usize, revision: Option<&str>| {
+        request(
+            &dir,
+            json!({"op":"patch","comparison":"uncommitted","path":"long","untracked":true,
+                "offset":offset,"revision":revision}),
+        )
+    };
+    let first = part(0, None);
+    let revision = first["revision"].as_str().unwrap().to_owned();
+    let (mut text, mut next) = (String::new(), Some(0));
+    let mut parts = 0;
+    while let Some(offset) = next {
+        let patch = part(offset as usize, Some(&revision));
+        assert!(patch.to_string().len() <= 16 * 1024);
+        assert_eq!(patch["revision"], revision);
+        text += patch["text"].as_str().unwrap();
+        next = patch["next_offset"].as_u64();
+        parts += 1;
+    }
+    assert!(parts > 5);
+    assert_eq!(text.lines().filter(|l| l.starts_with('+')).count(), 4001);
+    assert!(text.ends_with(&format!("+{line}")));
+
+    fs::write(dir.path().join("long"), line.repeat(3999)).unwrap();
+    let changed = part(
+        first["next_offset"].as_u64().unwrap() as usize,
+        Some(&revision),
+    );
+    assert_eq!(changed["kind"], "refresh_required");
 }
 
 #[test]
