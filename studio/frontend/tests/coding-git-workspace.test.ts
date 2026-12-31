@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { CodingHttpError } from "../src/features/coding/errors.ts";
 import { createGitWorkspaceClient } from "../src/features/coding/git-workspace-client.ts";
 
 test("the branch control and panel share an in-flight comparison and a later refresh reads Git again", async () => {
@@ -37,6 +38,47 @@ test("the branch control and panel share an in-flight comparison and a later ref
   assert.equal(calls, 1);
   await client.changes("task");
   assert.equal(calls, 2);
+});
+
+test("a commit whose hook outlives Studio's reply is reported by how it ended", async () => {
+  const commit = async (status: number, receipts: ({ status: string; reply?: object; error?: object } | null)[]) => {
+    const calls: string[] = [];
+    const client = createGitWorkspaceClient(
+      "source",
+      {
+        async command() {
+          calls.push("commit");
+          throw new CodingHttpError(status, "Coding didn't respond in time.");
+        },
+        async commandReceipt(conversation_id, operation_id) {
+          calls.push("receipt");
+          const next = receipts.shift();
+          if (!next) throw new Error("Failed to fetch");
+          const { reply, ...receipt } = next;
+          const result = reply && { conversation_id, operation_id, outcome: "display", text: JSON.stringify(reply) };
+          return { conversation_id, operation_id, ...receipt, result } as never;
+        },
+      },
+      0,
+    );
+    const result = await client.commit({ title: "Slow hook", body: "" }).catch((e) => e.message);
+    return [result, ...calls];
+  };
+  assert.deepEqual(
+    await commit(504, [{ status: "pending" }, { status: "completed", reply: { ok: true, head: "abc" } }]),
+    [{ ok: true, head: "abc" }, "commit", "receipt", "receipt"],
+  );
+  assert.deepEqual(
+    await commit(504, [{ status: "failed", error: { code: "failed", message: "The hook refused." } }]),
+    ["The hook refused.", "commit", "receipt"],
+  );
+  assert.deepEqual(
+    (await commit(504, [{ status: "pending" }, null, { status: "completed", reply: { ok: true } }]))[0],
+    { ok: true },
+    "one failed check says nothing about the commit",
+  );
+  assert.deepEqual(await commit(504, []), ["Coding didn't respond in time.", "commit", ...Array(5).fill("receipt")]);
+  assert.deepEqual(await commit(409, []), ["Coding didn't respond in time.", "commit"]);
 });
 
 test("a comparison's changed files include every page Git lists", async () => {

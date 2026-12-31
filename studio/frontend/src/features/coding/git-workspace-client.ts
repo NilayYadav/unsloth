@@ -2,6 +2,8 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { createNavigationNonce } from "../../lib/navigation-nonce.ts";
+import type { CommandOutcome } from "./command-types.ts";
+import { CodingHttpError } from "./errors.ts";
 import type { RunApi } from "./run-types.ts";
 
 export interface GitWorkspace {
@@ -94,8 +96,23 @@ function checkedWorkspace(workspace: GitWorkspace): GitWorkspace {
 
 export function createGitWorkspaceClient(
   id: string,
-  api: Pick<RunApi, "command" | "commands">,
+  api: Pick<RunApi, "command" | "commands" | "commandReceipt">,
+  receiptDelay = 2000,
 ) {
+  /** Git has no time limit, so a slow hook or push outlives Studio's reply. */
+  async function finished(key: string, reason: unknown): Promise<CommandOutcome> {
+    if (!api.commandReceipt || !(reason instanceof CodingHttpError) || reason.status !== 504)
+      throw reason;
+    for (let missed = 0; missed < 5; ) {
+      const receipt = await api.commandReceipt(id, key).catch(() => null);
+      missed = receipt ? 0 : missed + 1;
+      if (receipt?.status === "completed" && receipt.result) return receipt.result;
+      if (receipt && receipt.status !== "pending")
+        throw new Error(receipt.error?.message ?? reason.message);
+      await new Promise((resolve) => setTimeout(resolve, receiptDelay));
+    }
+    throw reason;
+  }
   async function dispatch<T>(tail: string): Promise<T> {
     if (new TextEncoder().encode(tail).byteLength > 16 * 1024) {
       throw new Error(
@@ -103,7 +120,9 @@ export function createGitWorkspaceClient(
       );
     }
     const key = createNavigationNonce();
-    const reply = await api.command!(id, COMMAND, tail, key);
+    const reply = await api
+      .command!(id, COMMAND, tail, key)
+      .catch((reason) => finished(key, reason));
     if (
       reply.conversation_id !== id ||
       reply.operation_id !== key ||
