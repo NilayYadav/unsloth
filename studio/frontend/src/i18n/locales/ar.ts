@@ -2257,13 +2257,11 @@ export const ar = {
         keywords: "coding agent MCP servers connections tools HTTP headers وكيل البرمجة خوادم MCP الاتصالات الأدوات ترويسات HTTP",
         description: "مشتركة مع الدردشة. يمكن لمحادثات Coding الجديدة استدعاء كل خادم مفعّل، باستثناء الخوادم المعلَّمة بـ «الدردشة فقط».",
         reach: {
-          localCommand: "الدردشة فقط: أمر محلي",
           oauth: "الدردشة فقط: تسجيل الدخول عبر OAuth",
           studioInternal: "الدردشة فقط: نقطة نهاية Studio",
           other: "الدردشة فقط",
         },
         draft: {
-          localCommand: "الدردشة فقط. لا يستطيع Coding تشغيل الأوامر المحلية.",
           oauth: "الدردشة فقط. لا يستطيع Coding إكمال تسجيل الدخول عبر OAuth؛ الترويسات الثابتة تعمل في كليهما.",
         },
       },

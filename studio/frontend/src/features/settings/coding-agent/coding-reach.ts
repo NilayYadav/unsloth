@@ -47,9 +47,7 @@ export function mcpTransportLimit(transport: {
   http: boolean;
   useOauth: boolean;
 }): McpCodingLimit | null {
-  if (!transport.http) return "local-command";
-  if (transport.useOauth) return "oauth";
-  return null;
+  return transport.http && transport.useOauth ? "oauth" : null;
 }
 
 /** A limit outranks the switch: turning a Chat-only server on would still not reach Code. */

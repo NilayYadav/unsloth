@@ -2378,13 +2378,11 @@ export const fa = {
         keywords: "coding agent MCP servers connections tools HTTP headers عامل برنامه‌نویسی سرورهای MCP اتصال‌ها ابزارها سرآیندهای HTTP",
         description: "مشترک با گفتگو. گفتگوهای جدید Coding می‌توانند هر سرور روشن را فراخوانی کنند، به‌جز سرورهای علامت‌خورده با «فقط گفتگو».",
         reach: {
-          localCommand: "فقط گفتگو: فرمان محلی",
           oauth: "فقط گفتگو: ورود با OAuth",
           studioInternal: "فقط گفتگو: نقطه پایانی Studio",
           other: "فقط گفتگو",
         },
         draft: {
-          localCommand: "فقط گفتگو. Coding نمی‌تواند فرمان‌های محلی را اجرا کند.",
           oauth: "فقط گفتگو. Coding نمی‌تواند ورود با OAuth را کامل کند؛ سرآیندهای ثابت در هر دو کار می‌کنند.",
         },
       },

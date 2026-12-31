@@ -15,7 +15,7 @@ from storage import mcp_servers_db
 from utils.paths import studio_root
 
 
-CodingLimit = Literal["local-command", "oauth", "studio-internal", "unavailable"]
+CodingLimit = Literal["oauth", "studio-internal", "unavailable"]
 
 
 def mcp_coding_limit(row: dict) -> CodingLimit | None:
@@ -25,7 +25,7 @@ def mcp_coding_limit(row: dict) -> CodingLimit | None:
     if row.get("builtin_id"):
         return "studio-internal"
     if mcp_client.is_stdio(url):
-        return "local-command"
+        return None if mcp_client.stdio_mcp_enabled() else "unavailable"
     if row.get("use_oauth"):
         return "oauth"
     if mcp_client.is_studio_tools(url) or mcp_client.is_studio_decisions(url):
@@ -33,7 +33,7 @@ def mcp_coding_limit(row: dict) -> CodingLimit | None:
     return None
 
 
-def shared_http_server(row: dict | None) -> bool:
+def shared_server(row: dict | None) -> bool:
     return bool(row and row["is_enabled"] and mcp_coding_limit(row) is None)
 
 
@@ -45,7 +45,7 @@ def write_catalog(path: Path) -> None:
             "args": ["-I", str(bridge), str(studio_root()), row["id"], config],
         }
         for row in mcp_servers_db.list_servers()
-        if shared_http_server(row) and (config := mcp_servers_db.config_digest(row))
+        if shared_server(row) and (config := mcp_servers_db.config_digest(row))
     }
     content = json.dumps(
         {

@@ -86,9 +86,7 @@ class McpServerUpdate(BaseModel):
 
 
 class McpServerResponse(BaseModel):
-    coding_limit: Optional[Literal["local-command", "oauth", "studio-internal", "unavailable"]] = (
-        None
-    )
+    coding_limit: Optional[Literal["oauth", "studio-internal", "unavailable"]] = None
     id: str
     builtin_id: Optional[str] = None
     display_name: str

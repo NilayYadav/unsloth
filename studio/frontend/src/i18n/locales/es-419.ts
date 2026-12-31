@@ -2399,13 +2399,11 @@ export const es419 = {
         keywords: "coding agent MCP servers connections tools HTTP headers agente de programación servidores MCP conexiones herramientas encabezados HTTP",
         description: "Compartidos con Chat. Las nuevas conversaciones de Coding pueden llamar a todos los servidores activados, salvo los marcados como «Solo en Chat».",
         reach: {
-          localCommand: "Solo en Chat: comando local",
           oauth: "Solo en Chat: inicio de sesión con OAuth",
           studioInternal: "Solo en Chat: endpoint de Studio",
           other: "Solo en Chat",
         },
         draft: {
-          localCommand: "Solo en Chat. Coding no puede iniciar comandos locales.",
           oauth: "Solo en Chat. Coding no puede completar el inicio de sesión con OAuth; los encabezados estáticos funcionan en ambos.",
         },
       },

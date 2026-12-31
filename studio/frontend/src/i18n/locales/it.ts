@@ -2019,13 +2019,11 @@ export const it = {
         keywords: "coding agent MCP servers connections tools HTTP headers agente di programmazione server MCP connessioni strumenti intestazioni HTTP",
         description: "Condivisi con Chat. Le nuove conversazioni di Coding possono chiamare ogni server attivo, tranne quelli contrassegnati come «Solo Chat».",
         reach: {
-          localCommand: "Solo Chat: comando locale",
           oauth: "Solo Chat: accesso con OAuth",
           studioInternal: "Solo Chat: endpoint di Studio",
           other: "Solo Chat",
         },
         draft: {
-          localCommand: "Solo Chat. Coding non può avviare comandi locali.",
           oauth: "Solo Chat. Coding non può completare l'accesso con OAuth; le intestazioni statiche funzionano in entrambi.",
         },
       },

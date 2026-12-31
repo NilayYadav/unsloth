@@ -2397,13 +2397,11 @@ export const uk = {
         keywords: "coding agent MCP servers connections tools HTTP headers агент для програмування сервери MCP підключення інструменти заголовки HTTP",
         description: "Спільні з Чатом. Нові розмови Coding можуть викликати кожен ввімкнений сервер, окрім позначених як Лише Чат.",
         reach: {
-          localCommand: "Лише Чат: локальна команда",
           oauth: "Лише Чат: вхід через OAuth",
           studioInternal: "Лише Чат: кінцева точка Studio",
           other: "Лише Чат",
         },
         draft: {
-          localCommand: "Лише Чат. Coding не може запускати локальні команди.",
           oauth: "Лише Чат. Coding не може завершити вхід через OAuth; статичні заголовки працюють в обох.",
         },
       },

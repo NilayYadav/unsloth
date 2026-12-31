@@ -2241,13 +2241,11 @@ export const ko = {
         keywords: "coding agent MCP servers connections tools HTTP headers 코딩 에이전트 MCP 서버 연결 도구 HTTP 헤더",
         description: "채팅과 공유됩니다. 새 Coding 대화는 '채팅 전용'으로 표시된 서버를 제외하고 켜져 있는 모든 서버를 호출할 수 있습니다.",
         reach: {
-          localCommand: "채팅 전용: 로컬 명령",
           oauth: "채팅 전용: OAuth 로그인",
           studioInternal: "채팅 전용: Studio 엔드포인트",
           other: "채팅 전용",
         },
         draft: {
-          localCommand: "채팅 전용. Coding은 로컬 명령을 시작할 수 없습니다.",
           oauth: "채팅 전용. Coding은 OAuth 로그인을 완료할 수 없습니다. 정적 헤더는 둘 다에서 작동합니다.",
         },
       },

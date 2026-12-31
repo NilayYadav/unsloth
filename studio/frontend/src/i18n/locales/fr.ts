@@ -2271,13 +2271,11 @@ export const fr = {
         keywords: "coding agent MCP servers connections tools HTTP headers agent de codage serveurs MCP connexions outils en-têtes HTTP",
         description: "Partagés avec Chat. Les nouvelles conversations Coding peuvent appeler tous les serveurs activés, sauf ceux marqués « Chat uniquement ».",
         reach: {
-          localCommand: "Chat uniquement : commande locale",
           oauth: "Chat uniquement : connexion OAuth",
           studioInternal: "Chat uniquement : point de terminaison Studio",
           other: "Chat uniquement",
         },
         draft: {
-          localCommand: "Chat uniquement. Coding ne peut pas lancer de commandes locales.",
           oauth: "Chat uniquement. Coding ne peut pas terminer la connexion OAuth ; les en-têtes statiques fonctionnent dans les deux.",
         },
       },

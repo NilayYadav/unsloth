@@ -2299,13 +2299,11 @@ export const he = {
         keywords: "coding agent MCP servers connections tools HTTP headers סוכן תכנות שרתי MCP חיבורים כלים כותרות HTTP",
         description: "משותפים עם צ'אט. שיחות Coding חדשות יכולות לקרוא לכל שרת שמופעל, מלבד אלה שמסומנים כ«צ'אט בלבד».",
         reach: {
-          localCommand: "צ'אט בלבד: פקודה מקומית",
           oauth: "צ'אט בלבד: התחברות עם OAuth",
           studioInternal: "צ'אט בלבד: נקודת קצה של Studio",
           other: "צ'אט בלבד",
         },
         draft: {
-          localCommand: "צ'אט בלבד. Coding לא יכול להפעיל פקודות מקומיות.",
           oauth: "צ'אט בלבד. Coding לא יכול להשלים התחברות עם OAuth; כותרות סטטיות פועלות בשניהם.",
         },
       },

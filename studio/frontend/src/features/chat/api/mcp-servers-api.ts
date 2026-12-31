@@ -42,7 +42,7 @@ export interface McpServerConfig {
   image_input_mappings?: McpImageInputMapping[];
   image_mappings_active?: boolean;
   /** Why new Code conversations cannot call this server; null when they can. */
-  coding_limit?: "local-command" | "oauth" | "studio-internal" | "unavailable" | null;
+  coding_limit?: "oauth" | "studio-internal" | "unavailable" | null;
 
   connector_id?: string | null;
   oauth_flow?: "web" | null;

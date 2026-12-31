@@ -15,13 +15,13 @@ async def serve(server_id, config):
     from mcp.server.stdio import stdio_server
     from mcp.shared.exceptions import MCPError
 
-    from core.coding_capabilities import shared_http_server
+    from core.coding_capabilities import shared_server
     from core.inference import mcp_client
     from storage import mcp_servers_db
 
     def connection():
         row = mcp_servers_db.get_server(server_id)
-        if not shared_http_server(row) or mcp_servers_db.config_digest(row) != config:
+        if not shared_server(row) or mcp_servers_db.config_digest(row) != config:
             raise ValueError("This connection changed. Open a new Coding conversation.")
         return row
 
@@ -101,4 +101,6 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     home, server_id, config = sys.argv[1:]
     os.environ["UNSLOTH_STUDIO_HOME"] = home
+    # npx and python -m would run the open project's own files first.
+    os.chdir(Path.home())
     asyncio.run(serve(server_id, config))

@@ -43,7 +43,7 @@ const server = (
     url: string;
     use_oauth: boolean;
     is_enabled: boolean;
-    coding_limit: "local-command" | "oauth" | "studio-internal" | "unavailable" | null | undefined;
+    coding_limit: "oauth" | "studio-internal" | "unavailable" | null | undefined;
   }> = {},
 ) => ({
   url: "https://mcp.example.com/mcp",
@@ -88,8 +88,7 @@ test("a saved server's Coding limit comes from the host, even when it looks like
 
 test("without the host's field, the transport stands in for it", () => {
   assert.deepEqual(mcpCodingReach(server({ url: "npx -y server", coding_limit: undefined })), {
-    state: "limited",
-    reason: "local-command",
+    state: "available",
   });
   assert.deepEqual(mcpCodingReach(server({ use_oauth: true, coding_limit: undefined })), {
     state: "limited",
@@ -101,8 +100,8 @@ test("without the host's field, the transport stands in for it", () => {
 });
 
 test("an unsaved form previews only what its transport decides", () => {
-  assert.equal(mcpTransportLimit({ http: false, useOauth: false }), "local-command");
-  assert.equal(mcpTransportLimit({ http: false, useOauth: true }), "local-command");
+  assert.equal(mcpTransportLimit({ http: false, useOauth: false }), null);
+  assert.equal(mcpTransportLimit({ http: false, useOauth: true }), null);
   assert.equal(mcpTransportLimit({ http: true, useOauth: true }), "oauth");
   assert.equal(mcpTransportLimit({ http: true, useOauth: false }), null);
 });

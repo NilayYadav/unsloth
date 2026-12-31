@@ -2243,13 +2243,11 @@ export const ja = {
         keywords: "coding agent MCP servers connections tools HTTP headers コーディングエージェント MCP サーバー 接続 ツール HTTP ヘッダー",
         description: "チャットと共有されます。新しい Coding の会話は、「チャットのみ」と表示されたものを除き、オンのサーバーをすべて呼び出せます。",
         reach: {
-          localCommand: "チャットのみ: ローカルコマンド",
           oauth: "チャットのみ: OAuth サインイン",
           studioInternal: "チャットのみ: Studio エンドポイント",
           other: "チャットのみ",
         },
         draft: {
-          localCommand: "チャットのみ。Coding はローカルコマンドを起動できません。",
           oauth: "チャットのみ。Coding は OAuth サインインを完了できません。静的ヘッダーはどちらでも使えます。",
         },
       },

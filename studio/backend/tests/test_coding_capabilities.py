@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import asyncio
 import json
+import os
 from pathlib import Path
+import shlex
 import socket
 import subprocess
 import sys
@@ -10,7 +12,7 @@ import anyio
 import pytest
 
 from auth import storage as auth_storage
-from core.coding_capabilities import shared_http_server, write_catalog
+from core.coding_capabilities import shared_server, write_catalog
 from core.inference import skills
 from storage import mcp_servers_db
 from utils.paths import auth_db_path
@@ -24,6 +26,7 @@ def isolated_studio(tmp_path, monkeypatch):
     monkeypatch.setattr(auth_storage, "_credential_encryption_key_cache", None)
     monkeypatch.setattr(skills, "_owner_home", lambda: tmp_path)
     monkeypatch.delenv("UNSLOTH_STUDIO_SKILLS_HOME", raising = False)
+    monkeypatch.delenv("UNSLOTH_STUDIO_ALLOW_STDIO_MCP", raising = False)
 
 
 def test_host_catalog_tracks_settings_without_copying_secrets(tmp_path):
@@ -95,7 +98,7 @@ def test_an_mcp_check_that_fails_refuses_the_call():
 
 @pytest.mark.parametrize("blocked", [{"refused": "Sign in again"}, {"pending_setup": True}])
 def test_incomplete_or_unreadable_server_is_not_shared(blocked):
-    assert not shared_http_server({"url": "https://example.org/mcp", "is_enabled": True, **blocked})
+    assert not shared_server({"url": "https://example.org/mcp", "is_enabled": True, **blocked})
 
 
 @pytest.mark.asyncio
@@ -176,3 +179,48 @@ async def test_saved_http_tool_round_trip_and_revocation(tmp_path):
         finally:
             server.should_exit = True
             await serving
+
+
+@pytest.mark.asyncio
+async def test_local_command_server_runs_outside_the_open_project(tmp_path, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.client.transports import StdioTransport
+
+    fixture = tmp_path / "local_server.py"
+    fixture.write_text(
+        "import os\n"
+        "from fastmcp import FastMCP\n"
+        "server = FastMCP('local')\n"
+        "@server.tool\n"
+        "def where() -> str:\n"
+        "    return os.getcwd() + '|' + os.environ['FIXTURE_KEY']\n"
+        "server.run(show_banner = False)\n"
+    )
+    project, home = tmp_path / "project", tmp_path / "home"
+    project.mkdir()
+    home.mkdir()
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
+    mcp_servers_db.create_server(
+        "local",
+        "Local",
+        shlex.join([sys.executable, str(fixture)]),
+        headers_json = '{"FIXTURE_KEY":"test-only"}',
+    )
+    catalog = tmp_path / "catalog.json"
+    write_catalog(catalog)
+    assert json.loads(catalog.read_bytes())["mcpServers"] == {}
+
+    monkeypatch.setenv("UNSLOTH_STUDIO_ALLOW_STDIO_MCP", "1")
+    write_catalog(catalog)
+    definition = json.loads(catalog.read_bytes())["mcpServers"]["studio-local"]
+    transport = StdioTransport(
+        **definition, env = dict(os.environ), cwd = str(project), keep_alive = False
+    )
+    async with Client(transport) as client:
+        assert [tool.name for tool in await client.list_tools()] == ["where"]
+        result = await client.call_tool_mcp("where", {})
+        assert not result.is_error
+        assert result.content[0].text == f"{home.resolve()}|test-only"
+        mcp_servers_db.update_server("local", {"is_enabled": False})
+        assert (await client.call_tool_mcp("where", {})).is_error

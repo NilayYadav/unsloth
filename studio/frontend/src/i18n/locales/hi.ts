@@ -2262,13 +2262,11 @@ export const hi = {
         keywords: "coding agent MCP servers connections tools HTTP headers कोडिंग एजेंट MCP सर्वर कनेक्शन टूल HTTP हेडर",
         description: "चैट के साथ साझा। नई Coding बातचीत हर चालू सर्वर को कॉल कर सकती है, सिवाय उनके जिन पर केवल चैट का निशान है।",
         reach: {
-          localCommand: "केवल चैट: लोकल कमांड",
           oauth: "केवल चैट: OAuth साइन-इन",
           studioInternal: "केवल चैट: Studio एंडपॉइंट",
           other: "केवल चैट",
         },
         draft: {
-          localCommand: "केवल चैट। Coding लोकल कमांड शुरू नहीं कर सकता।",
           oauth: "केवल चैट। Coding OAuth साइन-इन पूरा नहीं कर सकता; स्टैटिक हेडर दोनों में काम करते हैं।",
         },
       },

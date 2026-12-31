@@ -2393,13 +2393,11 @@ export const cs = {
         keywords: "coding agent MCP servers connections tools HTTP headers kódovací agent servery MCP připojení nástroje hlavičky HTTP",
         description: "Sdíleno s Chatem. Nové konverzace v Coding mohou volat každý zapnutý server, kromě těch označených Jen Chat.",
         reach: {
-          localCommand: "Jen Chat: místní příkaz",
           oauth: "Jen Chat: přihlášení přes OAuth",
           studioInternal: "Jen Chat: koncový bod Studia",
           other: "Jen Chat",
         },
         draft: {
-          localCommand: "Jen Chat. Coding nemůže spouštět místní příkazy.",
           oauth: "Jen Chat. Coding nemůže dokončit přihlášení přes OAuth; statické hlavičky fungují v obou.",
         },
       },
