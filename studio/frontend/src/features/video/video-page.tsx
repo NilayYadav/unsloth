@@ -2504,7 +2504,7 @@ function VideoGenerator({
   const importSettings = useCallback(
     async (file: File) => {
       try {
-        const { settings } = await readVideoSettings(file);
+        const { settings, notes = [] } = await readVideoSettings(file);
         if (!settings) {
           toast.error("No settings found in this video", {
             description: "Clips made in Unsloth or ComfyUI keep theirs, unless another app has saved them again.",
@@ -2512,6 +2512,9 @@ function VideoGenerator({
           return;
         }
         restoreSettings(settings);
+        if (notes.length > 0) {
+          toast.warning("Some settings in this clip were not applied", { description: `Not applied: ${notes.join(", ")}.` });
+        }
       } catch (error) {
         toast.error("Could not read the video", {
           description: error instanceof Error ? error.message : undefined,
