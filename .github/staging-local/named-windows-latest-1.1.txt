@@ -1,0 +1,3 @@
+tests/test_pinned_chat_settings.py
+tests/test_chat_history_routes.py
+tests/test_chat_reply_is_written_once_a_second.py
