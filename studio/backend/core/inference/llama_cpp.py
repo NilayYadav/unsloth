@@ -11212,8 +11212,9 @@ _MUSE_SPILL_CTX_ROOM_MIB = 250
 # Timed with 10,440 MiB free. 8 and 10 GB cards keep 32,768 tokens.
 _MUSE_SPILL_CTX_FREE_MIB = 10 * 1024
 _MUSE_SPILL_CTX_CARD_MIB = (11 * 1024, 12.5 * 1024)
-# Free RAM and free Windows commit. With less, the launch loads another way, or its saved chats get less room.
-_MUSE_SPILL_CTX_HOST_MIB = (32 * 1024, 48 * 1024)
+# RAM in all, free RAM and free Windows commit. With less, the longer context can cost the page lock of the weights in
+# RAM (up to 62,844 MiB in all), or room for saved chats.
+_MUSE_SPILL_CTX_HOST_MIB = (62 * 1024, 32 * 1024, 48 * 1024)
 # --fit-target counts neither the server's own CUDA context nor up to 512 MiB of other programs. With more than the
 # context of 70 SMs, less than 512 MiB would stay free (timed with 46 SMs: 579 MiB).
 _MUSE_SPILL_CTX_MOST_SMS = 70
@@ -11261,8 +11262,9 @@ def _muse_spill_ctx(
         and fit_target_margin_in(extra_args, os.environ) is None
         and not args_that_plan(extra_args)
         and backend() == "cuda"
-        and (LlamaCppBackend._available_system_memory_mib() or 0) >= _MUSE_SPILL_CTX_HOST_MIB[0]
-        and (commit is None or commit >= _MUSE_SPILL_CTX_HOST_MIB[1])
+        and (LlamaCppBackend._host_memory_capacity_mib() or 0) >= _MUSE_SPILL_CTX_HOST_MIB[0]
+        and (LlamaCppBackend._available_system_memory_mib() or 0) >= _MUSE_SPILL_CTX_HOST_MIB[1]
+        and (commit is None or commit >= _MUSE_SPILL_CTX_HOST_MIB[2])
         and _muse_spill_ctx_keeps_room(total_mib, cards[0][1], extra_args)
         else 0
     )

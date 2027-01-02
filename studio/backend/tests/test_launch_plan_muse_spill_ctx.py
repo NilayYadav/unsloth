@@ -28,6 +28,7 @@ def _ctx(
     name = NAME,
     cards = ((0, 11182),),
     ram = 53739,
+    ram_total = 64636,
     commit = 60000,
     cuda_free = None,
     sms = 46,
@@ -36,6 +37,9 @@ def _ctx(
     monkeypatch.setattr(lc.sys, "platform", platform)
     monkeypatch.setattr(
         lc.LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: ram)
+    )
+    monkeypatch.setattr(
+        lc.LlamaCppBackend, "_host_memory_capacity_mib", staticmethod(lambda: ram_total)
     )
     monkeypatch.setattr(lc, "_windows_host_commit_headroom_mib", lambda: commit)
     monkeypatch.setattr(nvidia, "get_cuda_free_mib", lambda: [cuda_free or cards[0][1]])
@@ -60,6 +64,7 @@ def test_only_the_timed_file_and_cards(monkeypatch):
     assert _ctx(monkeypatch, extra_args = ("--fit-target", "2048")) == 0
     assert _ctx(monkeypatch, ram = 32767) == _ctx(monkeypatch, commit = 49151) == 0
     assert _ctx(monkeypatch, commit = None) == 65536  # not read
+    assert _ctx(monkeypatch, ram_total = 63487) == 0  # a 48 GB PC could lose the page lock
     # Other programs: up to 512 MiB of them are not in --fit-target. The timed launch had 742.
     for others, want in ((67, 65536), (68, 0), (512, 0), (513, 65536), (742, 65536)):
         assert _ctx(monkeypatch, cards = ((0, 10440),), cuda_free = 10440 + others) == want
