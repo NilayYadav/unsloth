@@ -16,6 +16,7 @@ for _p in (str(_BACKEND_DIR), str(_TESTS_DIR)):
 
 import _launch_plan_harness as H  # noqa: E402
 import core.inference.llama_cpp as lc  # noqa: E402
+from utils.hardware import nvidia  # noqa: E402
 
 NAME = "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
 SWITCH = "UNSLOTH_MUSE_SPILL_CTX"
@@ -28,6 +29,8 @@ def _ctx(
     cards = ((0, 11182),),
     ram = 53739,
     commit = 60000,
+    cuda_free = None,
+    sms = 46,
     **kw,
 ):
     monkeypatch.setattr(lc.sys, "platform", platform)
@@ -35,6 +38,8 @@ def _ctx(
         lc.LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: ram)
     )
     monkeypatch.setattr(lc, "_windows_host_commit_headroom_mib", lambda: commit)
+    monkeypatch.setattr(nvidia, "get_cuda_free_mib", lambda: [cuda_free or cards[0][1]])
+    monkeypatch.setattr(nvidia, "lone_cuda_sm_count", lambda: sms)
     args = dict(total_mib = 12227, backend = lambda: "cuda", cache_type_kv = None, extra_args = ())
     return lc._muse_spill_ctx(f"/m/{name}", cards, **{**args, **kw})
 
@@ -55,8 +60,33 @@ def test_only_the_timed_file_and_cards(monkeypatch):
     assert _ctx(monkeypatch, extra_args = ("--fit-target", "2048")) == 0
     assert _ctx(monkeypatch, ram = 32767) == _ctx(monkeypatch, commit = 49151) == 0
     assert _ctx(monkeypatch, commit = None) == 65536  # not read
+    # Other programs: up to 512 MiB of them are not in --fit-target. The timed launch had 742.
+    for others, want in ((67, 65536), (68, 0), (512, 0), (513, 65536), (742, 65536)):
+        assert _ctx(monkeypatch, cards = ((0, 10440),), cuda_free = 10440 + others) == want
+    assert (
+        _ctx(monkeypatch, cuda_free = 12228) == 0
+    )  # not a reading of this card, so not in --fit-target
+    monkeypatch.setenv("LLAMA_ARG_DEVICE", "CUDA0")
+    assert _ctx(monkeypatch, cards = ((0, 10440),), cuda_free = 11182) == 0
+    monkeypatch.delenv("LLAMA_ARG_DEVICE")
+    assert _ctx(monkeypatch, sms = 70) == _ctx(monkeypatch, sms = None) == 65536
+    assert _ctx(monkeypatch, sms = 80) == 0  # RTX 3080 Ti
     monkeypatch.setenv(SWITCH, "off")
     assert _ctx(monkeypatch) == 0
+
+
+def test_a_restart_counts_the_launch_without_the_longer_context():
+    backend = lc.LlamaCppBackend()
+    backend._metal_oom_key = lambda intent: "key"
+    argv = ["llama-server", "-m", f"/m/{NAME}", "-c", "65536", "--fit-target", "1294"]
+    backend._launched_argv, backend._process_env = argv, ({}, {})
+    backend._kv_cache_context_total = 65536
+    for before, want in ((32768, ("32768", "1544")), (0, ("65536", "1294"))):
+        backend._ctx_before_muse_spill = before
+        backend._note_gpu_oom_strike(None)
+        crashed = backend._gpu_oom_crashed_launch[0]
+        assert (H.flag(crashed, "-c"), H.flag(crashed, "--fit-target")) == want
+        assert backend._gpu_oom_crashed_ctx == int(want[0])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason = "Linux launch harness")

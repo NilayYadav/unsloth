@@ -11214,9 +11214,29 @@ _MUSE_SPILL_CTX_FREE_MIB = 10 * 1024
 _MUSE_SPILL_CTX_CARD_MIB = (11 * 1024, 12.5 * 1024)
 # Free RAM and free Windows commit. With less, the launch loads another way, or its saved chats get less room.
 _MUSE_SPILL_CTX_HOST_MIB = (32 * 1024, 48 * 1024)
+# --fit-target counts neither the server's own CUDA context nor up to 512 MiB of other programs. With more than the
+# context of 70 SMs, less than 512 MiB would stay free (timed with 46 SMs: 579 MiB).
+_MUSE_SPILL_CTX_MOST_SMS = 70
 # Max reasoning-floor spill share where a dense / hybrid MTP head still pays.
 _SMALL_SPILL_MTP_FRAC = 0.06
 _REASONING_SPILL_HOST_SHARE = 0.85
+
+
+def _muse_spill_ctx_keeps_room(
+    total_mib: float, free_mib: int, extra_args: Optional[Sequence[str]]
+) -> bool:
+    from utils.hardware import nvidia
+
+    try:
+        others = max(0, int(nvidia.get_cuda_free_mib()[0]) - int(free_mib))
+        sms = nvidia.lone_cuda_sm_count() or _MUSE_SPILL_CTX_MOST_SMS
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Muse Glimmer keeps its shorter context, the card was not read: %s", exc)
+        return False
+    if others and _windows_cuda_fit_extra_mib(int(total_mib), free_mib, 0, extra_args) >= others:
+        others = 0  # --fit-target holds them
+    most = _CUDA_CONTEXT_MIB + _CUDA_CONTEXT_MIB_PER_SM * _MUSE_SPILL_CTX_MOST_SMS
+    return _CUDA_CONTEXT_MIB + _CUDA_CONTEXT_MIB_PER_SM * sms + others <= most
 
 
 def _muse_spill_ctx(
@@ -11243,6 +11263,7 @@ def _muse_spill_ctx(
         and backend() == "cuda"
         and (LlamaCppBackend._available_system_memory_mib() or 0) >= _MUSE_SPILL_CTX_HOST_MIB[0]
         and (commit is None or commit >= _MUSE_SPILL_CTX_HOST_MIB[1])
+        and _muse_spill_ctx_keeps_room(total_mib, cards[0][1], extra_args)
         else 0
     )
 
