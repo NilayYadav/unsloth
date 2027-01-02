@@ -11212,6 +11212,8 @@ _MUSE_SPILL_CTX_ROOM_MIB = 250
 # Timed with 10,440 MiB free. 8 and 10 GB cards keep 32,768 tokens.
 _MUSE_SPILL_CTX_FREE_MIB = 10 * 1024
 _MUSE_SPILL_CTX_CARD_MIB = (11 * 1024, 12.5 * 1024)
+# Free RAM and free Windows commit. With less, the launch loads another way, or its saved chats get less room.
+_MUSE_SPILL_CTX_HOST_MIB = (32 * 1024, 48 * 1024)
 # Max reasoning-floor spill share where a dense / hybrid MTP head still pays.
 _SMALL_SPILL_MTP_FRAC = 0.06
 _REASONING_SPILL_HOST_SHARE = 0.85
@@ -11226,6 +11228,7 @@ def _muse_spill_ctx(
     extra_args: Optional[Sequence[str]],
 ) -> int:
     """Context of a spilled Muse Glimmer where it was timed, else 0."""
+    commit = _windows_host_commit_headroom_mib() if sys.platform == "win32" else None
     return (
         _MUSE_SPILL_CTX
         if sys.platform == "win32"
@@ -11238,6 +11241,8 @@ def _muse_spill_ctx(
         and fit_target_margin_in(extra_args, os.environ) is None
         and not args_that_plan(extra_args)
         and backend() == "cuda"
+        and (LlamaCppBackend._available_system_memory_mib() or 0) >= _MUSE_SPILL_CTX_HOST_MIB[0]
+        and (commit is None or commit >= _MUSE_SPILL_CTX_HOST_MIB[1])
         else 0
     )
 
@@ -58171,6 +58176,7 @@ class LlamaCppBackend:
             self._dflash_small_mmproj_picked = self._dflash_small_mmproj_hit = False
             self._dflash_mmproj_in_ram = False
             self._mmproj_in_ram_plain_plan = None
+            self._ctx_before_muse_spill = 0
             self._dflash_ngram_chain_drops = ()
             _spec_canon = _canonicalize_spec_mode(speculative_type) or "auto"
             _spec_canon_requested = _spec_canon
@@ -64657,7 +64663,13 @@ class LlamaCppBackend:
                                         # Only timed as Auto plans the launch.
                                         _muse_ctx = (
                                             0
-                                            if launch_set_by_hand(intent, os.environ)
+                                            if launch_set_by_hand(
+                                                # Auto's own context in the settings keeps Auto's launch.
+                                                replace(intent, n_ctx = 0)
+                                                if intent.n_ctx == _MUSE_SPILL_CTX
+                                                else intent,
+                                                os.environ,
+                                            )
                                             or self._gpu_oom_headroom_mib(intent)
                                             else _muse_spill_ctx(
                                                 model_path,
@@ -73126,6 +73138,7 @@ class LlamaCppBackend:
                                         _fit_target_delta_by_idx[0], _slim_mib
                                     )
                 if _spill_ctx_raised and _placed_by_fitter and effective_ctx == _MUSE_SPILL_CTX:
+                    self._ctx_before_muse_spill = intent.n_ctx or _REASONING_SLOT_CTX_FLOOR
                     _fit_target_delta_mib -= _MUSE_SPILL_CTX_ROOM_MIB
                     if _fit_target_delta_by_idx:
                         _fit_target_delta_by_idx = {
@@ -87483,6 +87496,16 @@ class LlamaCppBackend:
         if before is not None:
             self._gpu_oom_crashed_ctx, *launch = before
             self._gpu_oom_crashed_launch = tuple(launch)
+        # The same for the longer context of Muse Glimmer: its smaller reserve must not shrink the restart's.
+        before = getattr(self, "_ctx_before_muse_spill", 0)
+        if before and self._gpu_oom_crashed_launch is not None:
+            argv, env = self._gpu_oom_crashed_launch
+            kept = _fit_target_entries(_last_flag_value(argv, _FIT_TARGET_FLAGS) or "", 1)
+            if kept:
+                self._gpu_oom_crashed_ctx = before
+                argv = _with_flag_value(argv, "-c", str(before))
+                target = str(int(kept[0]) + _MUSE_SPILL_CTX_ROOM_MIB)
+                self._gpu_oom_crashed_launch = (_with_flag_value(argv, "--fit-target", target), env)
         self._gpu_oom_crashed_gain = getattr(self, "_has_draft_graph_gain", False)
         # A recovery adds no drafter model the crashed child lacked.
         self._gpu_oom_crashed_drafter = str(

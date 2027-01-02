@@ -26,9 +26,15 @@ def _ctx(
     platform = "win32",
     name = NAME,
     cards = ((0, 11182),),
+    ram = 53739,
+    commit = 60000,
     **kw,
 ):
     monkeypatch.setattr(lc.sys, "platform", platform)
+    monkeypatch.setattr(
+        lc.LlamaCppBackend, "_available_system_memory_mib", staticmethod(lambda: ram)
+    )
+    monkeypatch.setattr(lc, "_windows_host_commit_headroom_mib", lambda: commit)
     args = dict(total_mib = 12227, backend = lambda: "cuda", cache_type_kv = None, extra_args = ())
     return lc._muse_spill_ctx(f"/m/{name}", cards, **{**args, **kw})
 
@@ -47,6 +53,8 @@ def test_only_the_timed_file_and_cards(monkeypatch):
     assert _ctx(monkeypatch, cache_type_kv = "f16") == 65536
     assert _ctx(monkeypatch, cache_type_kv = "q8_0") == 0
     assert _ctx(monkeypatch, extra_args = ("--fit-target", "2048")) == 0
+    assert _ctx(monkeypatch, ram = 32767) == _ctx(monkeypatch, commit = 49151) == 0
+    assert _ctx(monkeypatch, commit = None) == 65536  # not read
     monkeypatch.setenv(SWITCH, "off")
     assert _ctx(monkeypatch) == 0
 
