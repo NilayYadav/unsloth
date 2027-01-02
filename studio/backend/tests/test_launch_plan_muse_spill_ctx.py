@@ -35,9 +35,10 @@ def _ctx(
 
 def test_only_the_timed_file_and_cards(monkeypatch):
     monkeypatch.delenv(SWITCH, raising = False)
-    for free in (9217, 10240, 11182, 12226):
+    for free in (10241, 10440, 11182, 12226):
         assert _ctx(monkeypatch, cards = ((0, free),)) == 65536
-    assert _ctx(monkeypatch, cards = ((0, 9216),)) == 0
+    assert _ctx(monkeypatch, cards = ((0, 10240),)) == 0
+    assert _ctx(monkeypatch, cards = ((0, 10241),), total_mib = 10240) == 0  # an empty 10 GB card
     assert _ctx(monkeypatch, total_mib = 16303) == 0  # a 16 GB card with other programs on it
     assert _ctx(monkeypatch, platform = "linux") == 0
     assert _ctx(monkeypatch, name = "Muse-Glimmer-1.5-30B-UD-Q3_K_XL.gguf") == 0
@@ -53,8 +54,8 @@ def test_only_the_timed_file_and_cards(monkeypatch):
 @pytest.mark.skipif(sys.platform != "linux", reason = "Linux launch harness")
 def test_twice_the_context_gives_up_less_than_a_layer(tmp_path):
     cell = "cuda-{}|muse_glimmer_q4kxl|v{}|g4|r64|auto".format
-    win, moved = [cell("win", gb) for gb in (10, 12)], ("-c", "--fit-target", "--port")
-    still = [cell("linux", 12), cell("win", 8), cell("win", 16)]
+    win, moved = [cell("win", 12)], ("-c", "--fit-target", "--port")
+    still = [cell("linux", 12), cell("win", 8), cell("win", 10), cell("win", 16)]
     on, off = H.plan_variants(tmp_path, [(win + still, {}), (win + still, {SWITCH: "off"})])
 
     def rest(argv):

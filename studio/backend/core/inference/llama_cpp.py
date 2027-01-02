@@ -11203,14 +11203,15 @@ def _drafter_file_pays_ctx(ctx_without: int, ctx_with: int) -> bool:
 
 
 _REASONING_SLOT_CTX_FLOOR = 32768
-# Muse Glimmer UD-Q4_K_XL on 10 and 12 GB NVIDIA cards under Windows. On an RTX 5070, 32,768 more tokens took 217 MiB
+# Muse Glimmer UD-Q4_K_XL on a 12 GB NVIDIA card under Windows. On an RTX 5070, 32,768 more tokens took 217 MiB
 # and one layer 262 MiB, so --fit-target gives way by less than a layer and the same layers stay on the card. Writing
 # 0.994x, prompts 1.00x, the same words.
 _MUSE_SPILL_CTX_ENV = "UNSLOTH_MUSE_SPILL_CTX"
 _MUSE_SPILL_CTX = 65536
 _MUSE_SPILL_CTX_ROOM_MIB = 250
-# Free MiB. With less, 64 GB of RAM no longer hold the larger host part with --load-mode none.
-_MUSE_SPILL_CTX_FREE_MIB = (9 * 1024, 13 * 1024)
+# Timed with 10,440 MiB free. 8 and 10 GB cards keep 32,768 tokens.
+_MUSE_SPILL_CTX_FREE_MIB = 10 * 1024
+_MUSE_SPILL_CTX_CARD_MIB = (11 * 1024, 12.5 * 1024)
 # Max reasoning-floor spill share where a dense / hybrid MTP head still pays.
 _SMALL_SPILL_MTP_FRAC = 0.06
 _REASONING_SPILL_HOST_SHARE = 0.85
@@ -11231,7 +11232,8 @@ def _muse_spill_ctx(
         and _moe_switch(_MUSE_SPILL_CTX_ENV) != "off"
         and Path(model_path or "").name == "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
         and len(cards) == 1
-        and _MUSE_SPILL_CTX_FREE_MIB[0] < cards[0][1] < total_mib <= _MUSE_SPILL_CTX_FREE_MIB[1]
+        and _MUSE_SPILL_CTX_FREE_MIB < cards[0][1]
+        and _MUSE_SPILL_CTX_CARD_MIB[0] <= total_mib <= _MUSE_SPILL_CTX_CARD_MIB[1]
         and (cache_type_kv or "f16") == "f16"
         and fit_target_margin_in(extra_args, os.environ) is None
         and not args_that_plan(extra_args)
