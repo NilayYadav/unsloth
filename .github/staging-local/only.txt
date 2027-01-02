@@ -1,0 +1,4 @@
+studio/backend/tests/test_attention_facts.py::test_a_changed_setting_is_asked_again
+studio/backend/tests/test_attention_facts.py::test_one_helper_answers_every_model_and_repeats_come_from_the_cache
+studio/backend/tests/test_gpu_estimate_without_core.py::test_auto_selection_leaves_core_and_torch_out_of_the_server[1-llama-sdpa]
+studio/backend/tests/test_gpu_estimate_without_core.py::test_auto_selection_leaves_core_and_torch_out_of_the_server[2-llama-sdpa]
